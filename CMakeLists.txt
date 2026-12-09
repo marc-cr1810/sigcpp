@@ -205,13 +205,17 @@ if(SIGCPP_BUILD_TESTS)
   else()
     set(CATCH_INSTALL_DOCS   OFF CACHE BOOL "" FORCE)
     set(CATCH_INSTALL_EXTRAS OFF CACHE BOOL "" FORCE)
+    # FIND_PACKAGE_ARGS swallows every remaining argument and forwards it to
+    # find_package, so it has to stay last: with SYSTEM after it, a tree without
+    # a cached Catch2 fails to configure with
+    # `find_package called with invalid argument "SYSTEM"`.
     FetchContent_Declare(
       Catch2
       GIT_REPOSITORY https://github.com/catchorg/Catch2.git
       GIT_TAG        v3.15.0
       GIT_SHALLOW    TRUE
-      FIND_PACKAGE_ARGS 3.4
       SYSTEM
+      FIND_PACKAGE_ARGS 3.4
     )
     FetchContent_MakeAvailable(Catch2)
     if(DEFINED Catch2_SOURCE_DIR)
