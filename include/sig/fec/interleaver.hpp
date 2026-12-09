@@ -305,8 +305,19 @@ struct qpp_params_t
   uint32_t f2 = 0;
 };
 
-// Look up standard 3GPP TS 36.212 Table 5.1.3-3 contention-free QPP parameters
-// for common LTE Turbo code block sizes K in [40, 6144].
+// Look up standard 3GPP TS 36.212 Table 5.1.3-3 contention-free QPP parameters.
+//
+// This is a SUBSET of the standard's 188 block sizes: the 24 values of K in
+// [40, 6144] that callers ask for most. `configure(K, f1, f2)` takes explicit
+// parameters for any other size.
+//
+// Every (f1, f2) here is pinned to the published table by
+// `tests/fec_modern_test.cpp`. The bijection check in `qpp_interleaver_t`
+// cannot police these values: a wrong-but-coprime (f1, f2) still permutes
+// [0, K), so encode-then-decode round-trips in this library keep passing while
+// interop with a standards-compliant peer silently breaks. Any edit to the
+// table has to be checked against the specification, not against our tests
+// passing.
 [[nodiscard]] constexpr auto lookup_lte_qpp(std::size_t k) noexcept -> result_t<qpp_params_t>
 {
   constexpr std::array<qpp_params_t, 24> TABLE = {{
@@ -314,7 +325,7 @@ struct qpp_params_t
       {72, 7, 18},     {80, 11, 20},    {88, 5, 22},     {96, 11, 24},
       {104, 7, 26},    {112, 41, 84},   {120, 103, 90},  {128, 15, 32},
       {192, 23, 48},   {256, 15, 32},   {320, 21, 120},  {384, 23, 48},
-      {512, 31, 64},   {768, 217, 48},  {1024, 31, 64},  {1536, 47, 96},
+      {512, 31, 64},   {768, 217, 48},  {1024, 31, 64},  {1536, 71, 48},
       {2048, 31, 64},  {3072, 47, 96},  {4096, 31, 64},  {6144, 263, 480},
   }};
   for (const auto& entry : TABLE)

@@ -124,6 +124,49 @@ TEST_CASE("SIMD Viterbi decoder matches scalar oracle across all ISAs, K=5..9, p
   }
 }
 
+TEST_CASE("LTE QPP parameter table matches 3GPP TS 36.212 Table 5.1.3-3 entry for entry", "[fec][turbo][qpp]")
+{
+  // Transcribed independently of `lookup_lte_qpp`'s own table from the
+  // published 3GPP TS 36.212 Table 5.1.3-3 rows (cross-checked against the
+  // f1/f2 tables of an independent LTE implementation).
+  //
+  // This is a *known-answer* check, not a round-trip: a wrong (f1, f2) that
+  // happens to stay coprime with K still permutes [0, K) and still decodes
+  // under our own encoder, so only a comparison against the standard's
+  // numbers can catch a transcription slip. K = 1536 was (47, 96) -- the
+  // K = 3072 row -- which permuted 1512 of its 1536 positions differently
+  // from the standard while every self-consistency test passed.
+  struct spec_row_t
+  {
+    std::size_t k;
+    uint32_t f1;
+    uint32_t f2;
+  };
+
+  static constexpr std::array<spec_row_t, 24> SPEC = {{
+      {40, 3, 10},    {48, 7, 12},    {56, 19, 42},   {64, 7, 16},
+      {72, 7, 18},    {80, 11, 20},   {88, 5, 22},    {96, 11, 24},
+      {104, 7, 26},   {112, 41, 84},  {120, 103, 90}, {128, 15, 32},
+      {192, 23, 48},  {256, 15, 32},  {320, 21, 120}, {384, 23, 48},
+      {512, 31, 64},  {768, 217, 48}, {1024, 31, 64}, {1536, 71, 48},
+      {2048, 31, 64}, {3072, 47, 96}, {4096, 31, 64}, {6144, 263, 480},
+  }};
+
+  for (const auto& row : SPEC)
+  {
+    const auto got = lookup_lte_qpp(row.k);
+    REQUIRE(got.has_value());
+    CHECK(got->block_size == row.k);
+    CHECK(got->f1 == row.f1);
+    CHECK(got->f2 == row.f2);
+  }
+
+  // Sizes the standard defines but this subset omits must fail the lookup
+  // rather than fall back on a neighbouring row's parameters.
+  CHECK_FALSE(lookup_lte_qpp(1056).has_value());
+  CHECK_FALSE(lookup_lte_qpp(6145).has_value());
+}
+
 TEST_CASE("3GPP LTE QPP BCJR Turbo codec achieves near-capacity waterfall recovery with zero heap allocations", "[fec][turbo]")
 {
   constexpr std::size_t K = 512;
