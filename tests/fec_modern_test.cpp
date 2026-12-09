@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "alloc_guard.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -237,6 +238,135 @@ TEST_CASE("LTE QPP parameter table covers all 188 36.212 block sizes and every r
       CHECK_FALSE(lookup_lte_qpp(k).has_value());
     }
   }
+}
+
+TEST_CASE("CRC-aided early stop ends turbo iteration sooner and never fires on a wrong block", "[fec][turbo][crc]")
+{
+  // An LTE code block is [payload | gCRC24B]. Stopping when that CRC checks is
+  // both cheaper than running the iteration budget out and stronger than the
+  // hard-decision agreement criterion, which can only say the two constituent
+  // decoders stopped disagreeing -- not that they agreed on the right answer.
+  constexpr std::size_t K = 512;
+  constexpr std::size_t PAYLOAD = K - 24;
+
+  turbo_encoder_t enc(K);
+  turbo_decoder_t dec(K);
+  REQUIRE(enc.valid());
+  REQUIRE(dec.valid());
+
+  const std::size_t coded_len = enc.coded_size();
+  psk_modem_t<float, 4> qpsk;
+  prng_t rng(24024);
+
+  aligned_buffer_t<uint8_t> payload(PAYLOAD);
+  aligned_buffer_t<uint8_t> frame(K);
+  aligned_buffer_t<uint8_t> coded(coded_len);
+  aligned_buffer_t<std::complex<float>> syms(coded_len / 2);
+  aligned_buffer_t<float> llrs(coded_len);
+  aligned_buffer_t<uint8_t> rx_hook(K);
+  aligned_buffer_t<uint8_t> rx_plain(K);
+
+  const double rate = static_cast<double>(K) / static_cast<double>(coded_len);
+  const auto n0 = static_cast<float>(eb_n0_to_noise_variance(2.5, 2.0 * rate));
+  channel_sim_t<float> chan(1234);
+  chan.set_noise_variance(n0);
+
+  const auto hook = lte_crc24b_stop_hook();
+  std::size_t hook_iters = 0;
+  std::size_t plain_iters = 0;
+  std::size_t hook_stops = 0;
+  std::size_t blocks_correct = 0;
+  // Enough blocks that a hook which disagrees with the emitted block only on
+  // marginal bits -- roughly one block in ten -- cannot slip through.
+  constexpr int BLOCKS = 120;
+
+  for (int blk = 0; blk < BLOCKS; ++blk)
+  {
+    for (std::size_t i = 0; i < PAYLOAD; ++i)
+    {
+      payload[i] = static_cast<uint8_t>(rng.next_u64() & 1ULL);
+    }
+    REQUIRE(crc24b_lte_t::attach_bits(payload.span(), frame.span()).has_value());
+    REQUIRE(crc24b_lte_t::check_bits(frame.span()));
+
+    REQUIRE(enc.encode(frame.span(), coded.span()).value() == coded_len);
+    (void)qpsk.modulate_bits(coded.span(), syms.span());
+    (void)chan.apply(syms.span(), syms.span());
+    (void)qpsk.demodulate_llr(syms.span(), n0, llrs.span());
+
+    test::alloc_guard_t guard;
+    const auto st_hook = dec.decode(llrs.span(), rx_hook.span(), 12, false, hook);
+    REQUIRE(guard.allocations() == 0U);
+    const auto st_plain = dec.decode(llrs.span(), rx_plain.span(), 12, false);
+    REQUIRE(st_hook.has_value());
+    REQUIRE(st_plain.has_value());
+
+    hook_iters += st_hook->iterations_used;
+    plain_iters += st_plain->iterations_used;
+
+    // The hook may only report a stop when the emitted block really does carry
+    // a valid CRC -- that is the whole claim being made.
+    if (st_hook->stop_hook_passed)
+    {
+      ++hook_stops;
+      CHECK(st_hook->converged);
+      // The claim the hook makes is about the block the caller receives, not
+      // about some intermediate decision vector. REQUIRE, not CHECK: a single
+      // violation means the hook is reading the wrong thing.
+      REQUIRE(crc24b_lte_t::check_bits(std::span<const uint8_t>{rx_hook.data(), K}));
+    }
+
+    // Stopping early must not change the answer where both decode cleanly.
+    if (count_bit_errors(frame.span(), rx_plain.span()) == 0U)
+    {
+      ++blocks_correct;
+      CHECK(count_bit_errors(frame.span(), rx_hook.span()) == 0U);
+    }
+  }
+
+  // Guard against a vacuous pass: the channel has to be benign enough that
+  // blocks actually decode, or none of the above means anything.
+  REQUIRE(blocks_correct >= BLOCKS - 6);
+  CHECK(hook_stops >= BLOCKS - 6);
+  // And the hook has to be earning its keep rather than just tracking the
+  // existing criterion.
+  CHECK(hook_iters < plain_iters);
+  INFO("hook iterations " << hook_iters << " vs agreement-only " << plain_iters);
+}
+
+TEST_CASE("gCRC24B accepts the all-zero block, so a CRC early stop can fire on a dead channel", "[fec][turbo][crc]")
+{
+  // 3GPP gCRC24B has a zero init and zero final XOR, which makes the all-zero
+  // frame a valid codeword. This is the standard's definition rather than a
+  // defect, but it is a real limit on CRC-aided early stopping and it is
+  // documented on `lte_crc24b_stop_hook`, so pin it rather than let someone
+  // discover it in the field.
+  aligned_buffer_t<uint8_t> zeros(512);
+  std::fill_n(zeros.data(), zeros.size(), uint8_t{0});
+  CHECK(crc24b_lte_t::check_bits(zeros.span()));
+}
+
+TEST_CASE("Turbo stop hook is not consulted into a false stop on an undecodable block", "[fec][turbo][crc]")
+{
+  // Pure noise: the CRC must never pass, so the hook must never report a stop
+  // and the decoder must run its full budget.
+  constexpr std::size_t K = 256;
+  turbo_decoder_t dec(K);
+  REQUIRE(dec.valid());
+
+  const std::size_t coded_len = 3 * K + 12;
+  aligned_buffer_t<float> llrs(coded_len);
+  aligned_buffer_t<uint8_t> out(K);
+  prng_t rng(777);
+  for (std::size_t i = 0; i < coded_len; ++i)
+  {
+    llrs[i] = (static_cast<float>(rng.next_u64() % 2000U) - 1000.0f) * 0.002f;
+  }
+
+  const auto st = dec.decode(llrs.span(), out.span(), 8, false, lte_crc24b_stop_hook());
+  REQUIRE(st.has_value());
+  CHECK_FALSE(st->stop_hook_passed);
+  CHECK_FALSE(crc24b_lte_t::check_bits(std::span<const uint8_t>{out.data(), K}));
 }
 
 TEST_CASE("LTE turbo codec round-trips block sizes that only the full QPP table reaches", "[fec][turbo][qpp]")

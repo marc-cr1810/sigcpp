@@ -12,6 +12,7 @@
 #include "sig/core/config.hpp"
 #include "sig/core/error.hpp"
 #include "sig/core/types.hpp"
+#include "sig/fec/crc.hpp"
 #include "sig/fec/interleaver.hpp"
 #include "sig/simd/kernels.hpp"
 
@@ -168,7 +169,46 @@ struct turbo_decode_stats_t
 {
   std::size_t iterations_used = 0;
   bool converged = false;
+  // True when `converged` was decided by the caller's stop hook rather than by
+  // the hard-decision agreement criterion. A hook that validates a CRC makes
+  // this a statement that the block is almost certainly correct, where
+  // agreement only says the two constituent decoders stopped disagreeing.
+  bool stop_hook_passed = false;
 };
+
+// Optional per-iteration early-stop test.
+//
+// `check` is called once per full iteration with the current hard decisions in
+// natural bit order, one bit per byte, and returns true to stop. It runs in a
+// `noexcept` zero-allocation decode, so it must not allocate or throw.
+//
+// The hard-decision agreement criterion still applies when the hook returns
+// false throughout, so a block whose check never passes still stops early once
+// the two constituent decoders agree. The hook is tested first: a passing CRC
+// is stronger evidence than agreement.
+struct turbo_stop_hook_t
+{
+  bool (*check)(std::span<const uint8_t> info_bits, void* ctx) noexcept = nullptr;
+  void* ctx = nullptr;
+};
+
+// Stop as soon as the block's trailing 24 bits check out as a 3GPP gCRC24B over
+// the bits before them, which is how an LTE code block is framed. Cheaper and
+// far more reliable than waiting for the decoders to agree, and it detects the
+// residual-error case that agreement cannot.
+//
+// Note that gCRC24B has a zero init and zero final XOR, so the all-zero block
+// is a valid frame and passes this check. That is the standard's definition,
+// not a defect here, but it means a decoder driven to an all-zero decision
+// vector by a dead channel stops immediately and reports success. Callers that
+// need to tell that case apart should check for it outside the decoder.
+[[nodiscard]] inline auto lte_crc24b_stop_hook() noexcept -> turbo_stop_hook_t
+{
+  return turbo_stop_hook_t{
+      [](std::span<const uint8_t> info_bits, void*) noexcept -> bool
+      { return crc24b_lte_t::check_bits(info_bits); },
+      nullptr};
+}
 
 // Iterative BCJR SISO Turbo Decoder (Normalized Max-Log-MAP and exact Jacobian Log-MAP).
 //
@@ -292,7 +332,8 @@ public:
       std::span<const float> coded_llrs,
       std::span<uint8_t> info_out,
       std::size_t max_iterations = 6,
-      bool exact_log_map = false) noexcept -> result_t<turbo_decode_stats_t>
+      bool exact_log_map = false,
+      turbo_stop_hook_t stop_hook = {}) noexcept -> result_t<turbo_decode_stats_t>
   {
     if (!m_valid || max_iterations == 0)
     {
@@ -326,6 +367,7 @@ public:
     std::size_t agree_streak = 0;
     std::size_t iters_done = 0;
     bool converged = false;
+    bool hook_passed = false;
 
     for (std::size_t iter = 0; iter < max_iterations; ++iter)
     {
@@ -358,6 +400,24 @@ public:
         }
       }
 
+      // The hook has to be shown the decisions `info_out` will actually
+      // receive. `m_hard_b` is close but not equal: it comes from the SISO's
+      // `app` output, which carries the *unscaled* extrinsic, while the emitted
+      // decision uses the 0.75-scaled one, so bits near zero LLR differ between
+      // them. Checking a CRC against the wrong one of those reports a pass for
+      // a block that is then not emitted. Write the real decisions into
+      // `info_out` -- which is overwritten below anyway -- and check those.
+      if (stop_hook.check != nullptr)
+      {
+        write_hard_decisions(k, info_out);
+        if (stop_hook.check(std::span<const uint8_t>{info_out.data(), k}, stop_hook.ctx))
+        {
+          converged = true;
+          hook_passed = true;
+          break;
+        }
+      }
+
       if (all_match)
       {
         ++agree_streak;
@@ -373,14 +433,8 @@ public:
       }
     }
 
-    // Final hard decisions in natural bit order from Decoder 2's deinterleaved APP.
-    for (std::size_t i = 0; i < k; ++i)
-    {
-      const float total_llr = m_sys[i] + m_ext_1to2[i] + m_ext_2to1[i];
-      info_out[i] = total_llr < 0.0f ? uint8_t{1} : uint8_t{0};
-    }
-
-    return turbo_decode_stats_t{iters_done, converged};
+    write_hard_decisions(k, info_out);
+    return turbo_decode_stats_t{iters_done, converged, hook_passed};
   }
 
   // ---- Inter-frame batch decoding -------------------------------------------
@@ -534,7 +588,8 @@ public:
       std::span<uint8_t> info_out,
       std::size_t max_iterations = 6,
       bool exact_log_map = false,
-      float inv_scale = 0.125f) noexcept -> result_t<turbo_decode_stats_t>
+      float inv_scale = 0.125f,
+      turbo_stop_hook_t stop_hook = {}) noexcept -> result_t<turbo_decode_stats_t>
   {
     const std::size_t n_in = coded_size();
     if (!m_valid || coded_llrs.size() < n_in)
@@ -545,10 +600,23 @@ public:
     {
       m_f32_scratch[i] = static_cast<float>(coded_llrs[i].raw) * inv_scale;
     }
-    return decode(m_f32_scratch.span().first(n_in), info_out, max_iterations, exact_log_map);
+    return decode(m_f32_scratch.span().first(n_in), info_out, max_iterations, exact_log_map, stop_hook);
   }
 
 private:
+  // Final hard decisions in natural bit order, from the total LLR of Decoder 1's
+  // systematic input plus both extrinsics. The single definition of the
+  // decoder's output: the early-stop hook is shown this and nothing else, so a
+  // hook that accepts a block is accepting what the caller receives.
+  auto write_hard_decisions(std::size_t k, std::span<uint8_t> info_out) const noexcept -> void
+  {
+    for (std::size_t i = 0; i < k; ++i)
+    {
+      const float total_llr = m_sys[i] + m_ext_1to2[i] + m_ext_2to1[i];
+      info_out[i] = total_llr < 0.0f ? uint8_t{1} : uint8_t{0};
+    }
+  }
+
   auto init_trellis_tables() noexcept -> void
   {
     for (uint32_t st = 0; st < NUM_STATES; ++st)
