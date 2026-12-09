@@ -638,6 +638,91 @@ auto sse41_fft_radix4_stage_cf32(
   }
 }
 
+// SSE4.1 has no FMA; these keep the odd-radix stage below readable and let the
+// compiler contract them where the target does support it.
+SIG_ALWAYS_INLINE auto sse_fmadd(__m128 a, __m128 b, __m128 c) noexcept -> __m128
+{
+  return _mm_add_ps(_mm_mul_ps(a, b), c);
+}
+
+SIG_ALWAYS_INLINE auto sse_fnmadd(__m128 a, __m128 b, __m128 c) noexcept -> __m128
+{
+  return _mm_sub_ps(c, _mm_mul_ps(a, b));
+}
+
+// Vectorized odd-radix Stockham stage, k-major. See the AVX2 copy in
+// src/simd/target_avx2.cpp for the derivation; the symmetric butterfly itself is
+// `scalar::odd_radix_butterfly`. For `sub_len >= 2` each leg is contiguous
+// along k, so every step is lane-wise and both loads and stores stay unit-stride.
+//
+// Out of line on purpose: inlining it into the stage kernel next to the
+// radix-2/3/4/5 blocks doubles that kernel and slows the 5-smooth sizes that
+// never reach here.
+template <std::size_t P>
+SIG_NOINLINE auto sse41_fft_stockham_odd_stage(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    const std::complex<float>* twiddles,
+    std::size_t l,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  constexpr std::size_t H = (P - 1) / 2;
+  using consts_t = scalar::odd_radix_consts_t<P>;
+
+  const __m128 swap_neg = inverse ? _mm_setr_ps(-0.0f, 0.0f, -0.0f, 0.0f)
+                                : _mm_setr_ps(0.0f, -0.0f, 0.0f, -0.0f);
+  const auto* tw_base = reinterpret_cast<const float*>(twiddles);
+
+  for (std::size_t q = 0; q < next_stride; ++q)
+  {
+    auto* d_base = reinterpret_cast<float*>(dst + q * P * l);
+    std::size_t k = 0;
+    for (; k + 2 <= l; k += 2)
+    {
+      __m128 z[P];
+      z[0] = _mm_loadu_ps(reinterpret_cast<const float*>(src + q * l) + 2 * k);
+      for (std::size_t j = 1; j < P; ++j)
+      {
+        const __m128 v = _mm_loadu_ps(reinterpret_cast<const float*>(src + (q + j * next_stride) * l) + 2 * k);
+        const __m128 w = _mm_loadu_ps(tw_base + 2 * (j - 1) * l + 2 * k);
+        z[j] = inverse ? cconj_mul_sse(v, w) : cmul_sse(v, w);
+      }
+
+      __m128 sum[H + 1];
+      __m128 dif[H + 1];
+      __m128 total = z[0];
+      for (std::size_t j = 1; j <= H; ++j)
+      {
+        sum[j] = _mm_add_ps(z[j], z[P - j]);
+        dif[j] = _mm_sub_ps(z[j], z[P - j]);
+        total = _mm_add_ps(total, sum[j]);
+      }
+      _mm_storeu_ps(d_base + 2 * k, total);
+
+      for (std::size_t u = 1; u <= H; ++u)
+      {
+        __m128 r = z[0];
+        __m128 q_raw = _mm_setzero_ps();
+        for (std::size_t j = 1; j <= H; ++j)
+        {
+          const std::size_t m = (j * u) % P;
+          const bool lower = (2 * m) < P;
+          const std::size_t idx = (lower ? m : P - m) - 1;
+          r = sse_fmadd(_mm_set1_ps(consts_t::COS[idx]), sum[j], r);
+          const __m128 sv = _mm_set1_ps(consts_t::SIN[idx]);
+          q_raw = lower ? sse_fmadd(sv, dif[j], q_raw) : sse_fnmadd(sv, dif[j], q_raw);
+        }
+        // Multiply by sgn * i: swap re/im, then flip the sign of one of them.
+        const __m128 rot = _mm_xor_ps(_mm_shuffle_ps(q_raw, q_raw, _MM_SHUFFLE(2, 3, 0, 1)), swap_neg);
+        _mm_storeu_ps(d_base + 2 * u * l + 2 * k, _mm_add_ps(r, rot));
+        _mm_storeu_ps(d_base + 2 * (P - u) * l + 2 * k, _mm_sub_ps(r, rot));
+      }
+    }
+    scalar::fft_stockham_odd_tail<P>(src, dst, twiddles, l, next_stride, k, q, inverse);
+  }
+}
+
 auto sse41_fft_stockham_stage_cf32(
     const std::complex<float>* src,
     std::complex<float>* dst,
@@ -649,6 +734,19 @@ auto sse41_fft_stockham_stage_cf32(
 {
   const std::size_t l = sub_len;
   const std::size_t rl = radix * l;
+
+  if (l >= 2 && (radix == 7 || radix == 11))
+  {
+    if (radix == 7)
+    {
+      sse41_fft_stockham_odd_stage<7>(src, dst, twiddles, l, next_stride, inverse);
+    }
+    else
+    {
+      sse41_fft_stockham_odd_stage<11>(src, dst, twiddles, l, next_stride, inverse);
+    }
+    return;
+  }
   const auto* tw_base = reinterpret_cast<const float*>(twiddles);
   const __m128 swap_neg = inverse ? _mm_setr_ps(-0.0f, 0.0f, -0.0f, 0.0f)
                                   : _mm_setr_ps(0.0f, -0.0f, 0.0f, -0.0f);
@@ -741,7 +839,7 @@ auto sse41_fft_stockham_stage_cf32(
           _mm_storeu_ps(d3 + 2 * k, _mm_sub_ps(a1, t3));
         }
       }
-      else
+      else if (radix == 5)
       {
         const float* s0 = reinterpret_cast<const float*>(src + q * l);
         const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);

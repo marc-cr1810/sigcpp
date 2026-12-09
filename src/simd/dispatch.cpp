@@ -670,7 +670,9 @@ auto fft_stockham_l1(
     std::size_t next_stride,
     bool inverse) noexcept -> void
 {
-  if (next_stride > 0 && radix >= 2 && radix <= 5)
+  // Upper bound is the largest radix the stage kernels implement; a radix past
+  // it would otherwise be dropped here and leave the stage's output untouched.
+  if (next_stride > 0 && radix >= 2 && radix <= 13)
   {
     active_table().fft_stockham_l1_cf32(src, dst, radix, next_stride, inverse);
   }

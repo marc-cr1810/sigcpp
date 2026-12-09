@@ -5,12 +5,18 @@
 
 #if defined(_MSC_VER)
 #define SIG_ALWAYS_INLINE __forceinline
+#define SIG_NOINLINE __declspec(noinline)
 #define SIG_RESTRICT __restrict
 #elif defined(__GNUC__) || defined(__clang__)
 #define SIG_ALWAYS_INLINE inline __attribute__((always_inline))
+// For a cold branch of an otherwise hot, force-inlined kernel: inlining it would
+// grow the caller for a path that rarely runs and evict the hot loops from the
+// instruction cache.
+#define SIG_NOINLINE __attribute__((noinline))
 #define SIG_RESTRICT __restrict__
 #else
 #define SIG_ALWAYS_INLINE inline
+#define SIG_NOINLINE
 #define SIG_RESTRICT
 #endif
 

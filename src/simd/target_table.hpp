@@ -364,6 +364,131 @@ SIG_ALWAYS_INLINE auto fft_radix4_group_tail(
   }
 }
 
+// Cos/sin of 2*pi*m/P for m = 1 .. (P-1)/2, the only trig an odd-radix
+// butterfly needs. Hard-coded rather than computed so the kernels stay free of
+// runtime trig (and of <cmath> in a freestanding build).
+template <std::size_t P>
+struct odd_radix_consts_t;
+
+template <>
+struct odd_radix_consts_t<7>
+{
+  static constexpr std::array<float, 3> COS{
+      0.62348980185873359439f, -0.22252093395631433737f, -0.90096886790241903498f};
+  static constexpr std::array<float, 3> SIN{
+      0.78183148246802980363f, 0.97492791218182361934f, 0.43388373911755823142f};
+};
+
+template <>
+struct odd_radix_consts_t<11>
+{
+  static constexpr std::array<float, 5> COS{
+      0.84125353283118120551f, 0.41541501300188643508f, -0.14231483827328500480f,
+      -0.65486073394528498959f, -0.95949297361449736865f};
+  static constexpr std::array<float, 5> SIN{
+      0.54064081745559755543f, 0.90963199535451833011f, 0.98982144188093279524f,
+      0.75574957435425826890f, 0.28173255684142967104f};
+};
+
+template <>
+struct odd_radix_consts_t<13>
+{
+  static constexpr std::array<float, 6> COS{
+      0.88545602565320991051f, 0.56806474673115592289f, 0.12053668025532300601f,
+      -0.35460488704253545489f, -0.74851074817110119231f, -0.97094181742605201180f};
+  static constexpr std::array<float, 6> SIN{
+      0.46472317204376850652f, 0.82298386589365635224f, 0.99270887409805397272f,
+      0.93501624268541483342f, 0.66312265824079519305f, 0.23931566428755768339f};
+};
+
+// Symmetric butterfly for an odd radix P, with no Rader/Winograd restructuring.
+//
+// X_u = sum_j z_j W^{j u}, W = exp(sgn * 2i*pi / P). Pairing j against P - j
+// collapses the P^2 complex products into (P-1)/2 sums and differences scaled
+// by reals:
+//
+//   s_j = z_j + z_{P-j},   d_j = z_j - z_{P-j}
+//   X_0     = z_0 + sum_j s_j
+//   X_u     = (z_0 + sum_j cos(2*pi*j*u/P) s_j) + sgn*i*(sum_j sin(2*pi*j*u/P) d_j)
+//   X_{P-u} = the same with the second term negated
+//
+// Index (j*u) mod P reflects into [1, (P-1)/2] through cos(2*pi - x) = cos(x)
+// and sin(2*pi - x) = -sin(x). With P a template parameter every loop bound and
+// table index here is a constant, so the whole butterfly unrolls to straight
+// line code.
+template <std::size_t P>
+SIG_ALWAYS_INLINE auto odd_radix_butterfly(
+    const std::array<std::complex<float>, P>& z,
+    std::complex<float>* out,
+    std::size_t out_stride,
+    float sgn) noexcept -> void
+{
+  constexpr std::size_t H = (P - 1) / 2;
+  using consts_t = odd_radix_consts_t<P>;
+
+  std::array<std::complex<float>, H + 1> s{};
+  std::array<std::complex<float>, H + 1> d{};
+  std::complex<float> total = z[0];
+  for (std::size_t j = 1; j <= H; ++j)
+  {
+    s[j] = z[j] + z[P - j];
+    d[j] = z[j] - z[P - j];
+    total += s[j];
+  }
+  out[0] = total;
+
+  for (std::size_t u = 1; u <= H; ++u)
+  {
+    std::complex<float> r = z[0];
+    std::complex<float> q_raw{0.0f, 0.0f};
+    for (std::size_t j = 1; j <= H; ++j)
+    {
+      const std::size_t m = (j * u) % P;
+      const bool lower = (2 * m) < P;
+      const std::size_t idx = (lower ? m : P - m) - 1;
+      r += consts_t::COS[idx] * s[j];
+      q_raw += (lower ? consts_t::SIN[idx] : -consts_t::SIN[idx]) * d[j];
+    }
+    const std::complex<float> q{-sgn * q_raw.imag(), sgn * q_raw.real()};
+    out[u * out_stride] = r + q;
+    out[(P - u) * out_stride] = r - q;
+  }
+}
+
+// Scalar odd-radix Stockham stage over one group `q`, from element `start_k`.
+//
+// Deliberately *not* inlined. `fft_stockham_tail` is force-inlined into every
+// per-ISA stage kernel, and a fully unrolled P x P butterfly for each of P = 7,
+// 11 and 13 more than doubled the size of that kernel (1850 -> 4053
+// instructions on AVX2), which cost 2-6x on the radix-2/3/4/5 sizes that never
+// reach this code: N = 1536 went from 3.6 to 22.4 us. Out of line, those sizes
+// are unaffected.
+template <std::size_t P>
+SIG_NOINLINE auto fft_stockham_odd_tail(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    const std::complex<float>* twiddles,
+    std::size_t l,
+    std::size_t m_next,
+    std::size_t start_k,
+    std::size_t q,
+    bool inverse) noexcept -> void
+{
+  const float sgn = inverse ? 1.0f : -1.0f;
+  const auto* s0 = src + q * l;
+  auto* d0 = dst + q * P * l;
+  for (std::size_t k = start_k; k < l; ++k)
+  {
+    std::array<std::complex<float>, P> z{};
+    z[0] = s0[k];
+    for (std::size_t j = 1; j < P; ++j)
+    {
+      z[j] = tw_mul_cf32(src[(q + j * m_next) * l + k], twiddles[(j - 1) * l + k], inverse);
+    }
+    odd_radix_butterfly<P>(z, d0 + k, l, sgn);
+  }
+}
+
 SIG_ALWAYS_INLINE auto fft_stockham_tail(
     const std::complex<float>* src,
     std::complex<float>* dst,
@@ -452,7 +577,7 @@ SIG_ALWAYS_INLINE auto fft_stockham_tail(
       d3[k] = a1 - t3;
     }
   }
-  else
+  else if (radix == 5)
   {
     const auto* s0 = src + q * l;
     const auto* s1 = src + (q + m_next) * l;
@@ -492,6 +617,21 @@ SIG_ALWAYS_INLINE auto fft_stockham_tail(
       d4[k] = r1 - q1;
     }
   }
+  else if (radix == 7)
+  {
+    fft_stockham_odd_tail<7>(src, dst, twiddles, l, m_next, start_k, q, inverse);
+  }
+  else if (radix == 11)
+  {
+    fft_stockham_odd_tail<11>(src, dst, twiddles, l, m_next, start_k, q, inverse);
+  }
+  else if (radix == 13)
+  {
+    fft_stockham_odd_tail<13>(src, dst, twiddles, l, m_next, start_k, q, inverse);
+  }
+  // No trailing `else`: the planner only emits the radices above, and leaving an
+  // unknown radix to produce nothing fails visibly rather than computing a
+  // different transform than the plan intends.
 }
 
 SIG_ALWAYS_INLINE auto ldpc_qc_layer_tail(

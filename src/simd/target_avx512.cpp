@@ -634,6 +634,82 @@ auto avx512_fft_radix4_stage_cf32(
   }
 }
 
+// Vectorized odd-radix Stockham stage, k-major. See the AVX2 copy in
+// src/simd/target_avx2.cpp for the derivation; the symmetric butterfly itself is
+// `scalar::odd_radix_butterfly`. For `sub_len >= 8` each leg is contiguous
+// along k, so every step is lane-wise and both loads and stores stay unit-stride.
+//
+// Out of line on purpose: inlining it into the stage kernel next to the
+// radix-2/3/4/5 blocks doubles that kernel and slows the 5-smooth sizes that
+// never reach here.
+template <std::size_t P>
+SIG_NOINLINE auto avx512_fft_stockham_odd_stage(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    const std::complex<float>* twiddles,
+    std::size_t l,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  constexpr std::size_t H = (P - 1) / 2;
+  using consts_t = scalar::odd_radix_consts_t<P>;
+
+  const __m512 swap_neg = inverse
+      ? _mm512_setr_ps(-0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f,
+                       -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f)
+      : _mm512_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f,
+                       0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
+  const auto* tw_base = reinterpret_cast<const float*>(twiddles);
+
+  for (std::size_t q = 0; q < next_stride; ++q)
+  {
+    auto* d_base = reinterpret_cast<float*>(dst + q * P * l);
+    std::size_t k = 0;
+    for (; k + 8 <= l; k += 8)
+    {
+      __m512 z[P];
+      z[0] = _mm512_loadu_ps(reinterpret_cast<const float*>(src + q * l) + 2 * k);
+      for (std::size_t j = 1; j < P; ++j)
+      {
+        const __m512 v = _mm512_loadu_ps(reinterpret_cast<const float*>(src + (q + j * next_stride) * l) + 2 * k);
+        const __m512 w = _mm512_loadu_ps(tw_base + 2 * (j - 1) * l + 2 * k);
+        z[j] = inverse ? cconj_mul_avx512(v, w) : cmul_avx512(v, w);
+      }
+
+      __m512 sum[H + 1];
+      __m512 dif[H + 1];
+      __m512 total = z[0];
+      for (std::size_t j = 1; j <= H; ++j)
+      {
+        sum[j] = _mm512_add_ps(z[j], z[P - j]);
+        dif[j] = _mm512_sub_ps(z[j], z[P - j]);
+        total = _mm512_add_ps(total, sum[j]);
+      }
+      _mm512_storeu_ps(d_base + 2 * k, total);
+
+      for (std::size_t u = 1; u <= H; ++u)
+      {
+        __m512 r = z[0];
+        __m512 q_raw = _mm512_setzero_ps();
+        for (std::size_t j = 1; j <= H; ++j)
+        {
+          const std::size_t m = (j * u) % P;
+          const bool lower = (2 * m) < P;
+          const std::size_t idx = (lower ? m : P - m) - 1;
+          r = _mm512_fmadd_ps(_mm512_set1_ps(consts_t::COS[idx]), sum[j], r);
+          const __m512 sv = _mm512_set1_ps(consts_t::SIN[idx]);
+          q_raw = lower ? _mm512_fmadd_ps(sv, dif[j], q_raw) : _mm512_fnmadd_ps(sv, dif[j], q_raw);
+        }
+        // Multiply by sgn * i: swap re/im, then flip the sign of one of them.
+        const __m512 rot = _mm512_xor_ps(_mm512_permute_ps(q_raw, 0xB1), swap_neg);
+        _mm512_storeu_ps(d_base + 2 * u * l + 2 * k, _mm512_add_ps(r, rot));
+        _mm512_storeu_ps(d_base + 2 * (P - u) * l + 2 * k, _mm512_sub_ps(r, rot));
+      }
+    }
+    scalar::fft_stockham_odd_tail<P>(src, dst, twiddles, l, next_stride, k, q, inverse);
+  }
+}
+
 auto avx512_fft_stockham_stage_cf32(
     const std::complex<float>* src,
     std::complex<float>* dst,
@@ -645,6 +721,20 @@ auto avx512_fft_stockham_stage_cf32(
 {
   const std::size_t l = sub_len;
   const std::size_t rl = radix * l;
+
+  if (l >= 8 && (radix == 7 || radix == 11))
+  {
+    if (radix == 7)
+    {
+      avx512_fft_stockham_odd_stage<7>(src, dst, twiddles, l, next_stride, inverse);
+    }
+    else
+    {
+      avx512_fft_stockham_odd_stage<11>(src, dst, twiddles, l, next_stride, inverse);
+    }
+    return;
+  }
+
   const auto* tw_base = reinterpret_cast<const float*>(twiddles);
   const __m512i j_sgn_xor = inverse
                                 ? _mm512_set_epi32(0, static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U),
@@ -745,7 +835,7 @@ auto avx512_fft_stockham_stage_cf32(
           _mm512_storeu_ps(d3 + 2 * k, _mm512_sub_ps(a1, t3));
         }
       }
-      else
+      else if (radix == 5)
       {
         const float* s0 = reinterpret_cast<const float*>(src + q * l);
         const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);

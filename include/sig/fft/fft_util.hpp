@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <array>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -50,6 +51,30 @@ enum class fft_norm_e : uint8_t
     return false;
   }
   for (const std::size_t p : {std::size_t{2}, std::size_t{3}, std::size_t{5}})
+  {
+    while ((n % p) == 0)
+    {
+      n /= p;
+    }
+  }
+  return n == 1;
+}
+
+// Radices the Stockham stages implement directly. Anything whose prime
+// factorization stays inside this set is transformed without Bluestein.
+inline constexpr std::array<std::size_t, 6> FFT_STAGE_RADICES{2, 3, 5, 7, 11, 13};
+
+// True when n factors completely over `FFT_STAGE_RADICES`, i.e. the Stockham
+// path can transform it directly. Broader than `is_smooth_235`: 7-smooth sizes
+// such as 1400 and 3584, and 11/13 multiples such as the LTE K = 1408, are
+// common in SDR and comms and used to fall through to Bluestein.
+[[nodiscard]] constexpr auto is_fft_stage_factorable(std::size_t n) noexcept -> bool
+{
+  if (n == 0)
+  {
+    return false;
+  }
+  for (const std::size_t p : FFT_STAGE_RADICES)
   {
     while ((n % p) == 0)
     {

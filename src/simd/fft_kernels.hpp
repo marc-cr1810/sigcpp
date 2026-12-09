@@ -9,6 +9,7 @@
 
 #include "simd/target_table.hpp"
 
+#include <array>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -57,6 +58,27 @@ inline auto fft_bitrev_radix4_generic(
     d[1] = a1 + t3;
     d[2] = a0 - a2;
     d[3] = a1 - t3;
+  }
+}
+
+// `sub_len == 1` stage for an odd radix: unity twiddles, contiguous outputs.
+// Out of line for the same reason as `fft_stockham_odd_tail`.
+template <std::size_t P>
+SIG_NOINLINE auto fft_stockham_l1_odd(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    std::size_t next_stride,
+    std::size_t q_begin,
+    float sgn) noexcept -> void
+{
+  for (std::size_t q = q_begin; q < next_stride; ++q)
+  {
+    std::array<std::complex<float>, P> z{};
+    for (std::size_t j = 0; j < P; ++j)
+    {
+      z[j] = src[q + j * next_stride];
+    }
+    scalar::odd_radix_butterfly<P>(z, dst + P * q, 1, sgn);
   }
 }
 
@@ -133,6 +155,28 @@ inline auto fft_stockham_l1_generic(
       d[2] = center - rot;
     }
     return;
+  }
+
+  if (radix != 5)
+  {
+    // Odd radices 7, 11 and 13: all twiddles are unity at sub_len == 1, so the
+    // pass is a bare butterfly per group with contiguous outputs.
+    switch (radix)
+    {
+    case 7:
+      fft_stockham_l1_odd<7>(src, dst, next_stride, q_begin, sgn);
+      return;
+    case 11:
+      fft_stockham_l1_odd<11>(src, dst, next_stride, q_begin, sgn);
+      return;
+    case 13:
+      fft_stockham_l1_odd<13>(src, dst, next_stride, q_begin, sgn);
+      return;
+    default:
+      // The planner emits no other radix; produce nothing rather than silently
+      // computing a radix-5 pass over a stage that is not radix 5.
+      return;
+    }
   }
 
   constexpr float C5_1 = 0.30901699437494742410f;

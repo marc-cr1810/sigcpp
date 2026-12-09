@@ -109,9 +109,13 @@ TEST_CASE("static_fft_t executes at compile time and across all SIMD targets wit
 
 TEST_CASE("fft_plan_t matches naive DFT oracle across power-of-2, Stockham 2-3-5, and Bluestein prime sizes", "[fft][plan]")
 {
-  // Covers trivial (1), pow2 (2, 4, 8, 16, 128), Stockham 5-smooth (3, 5, 6, 12, 15, 30, 60, 120, 180),
-  // and Bluestein prime / general composite (7, 11, 17, 21, 97, 131).
-  constexpr std::array<std::size_t, 20> SIZES = {1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 15, 16, 17, 21, 30, 60, 97, 120, 128, 180};
+  // Covers trivial (1), pow2 (2, 4, 8, 16, 128), Stockham over every stage radix
+  // -- 3, 5, 7, 11, 13 alone and in combination (6, 12, 15, 21, 30, 60, 120,
+  // 180, 56, 77, 91, 143, 1400, 1408) -- and Bluestein, which now only sees
+  // lengths with a prime factor above 13 (17, 19, 97, 131, 289).
+  constexpr std::array<std::size_t, 30> SIZES = {
+      1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 15, 16, 17, 19, 21,
+      30, 56, 60, 77, 91, 97, 120, 128, 131, 143, 180, 289, 1400, 1408};
 
   std::mt19937 rng(99);
   std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -173,7 +177,7 @@ TEST_CASE("Bluestein plans honour scratch_size() on awkward lengths and match th
   // buffer untouched, and the plan returns plausible-looking garbage. Compare
   // the `const` explicit-scratch path against the internal-scratch path and
   // against the naive DFT, on lengths whose M is deliberately non-power-of-two.
-  constexpr std::array<std::size_t, 6> SIZES = {7, 448, 1008, 1344, 1400, 1009};
+  constexpr std::array<std::size_t, 6> SIZES = {17, 1009, 2039, 4093, 391, 2047};
 
   std::mt19937 rng(4242);
   std::uniform_real_distribution<float> dist(-1.0f, 1.0f);

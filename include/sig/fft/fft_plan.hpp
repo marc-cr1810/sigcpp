@@ -74,7 +74,7 @@ public:
       return init_pow2(n);
     }
 
-    if (is_smooth_235(n))
+    if (is_fft_stage_factorable(n))
     {
       return init_stockham_235(n);
     }
@@ -148,6 +148,9 @@ private:
     bluestein,
   };
 
+  // Largest radix any Stockham stage can be, i.e. max(FFT_STAGE_RADICES).
+  static constexpr std::size_t MAX_ODD_RADIX = 13;
+
   struct stockham_stage_t
   {
     uint8_t radix = 2;
@@ -211,12 +214,35 @@ private:
     m_mode = mode_e::stockham_235;
     m_stage_count = 0;
 
-    // Factorize prioritizing radix-4, then 5, 3, 2 to minimize total memory passes.
+    // Stage order. The stage *count* is fixed by the factorization, but which
+    // radix lands in which stage is not, and that matters: stage 0 runs at
+    // `sub_len == 1`, where the kernel vectorizes across butterfly groups, and
+    // later stages run k-major, where each leg is contiguous and the odd-radix
+    // kernel vectorizes along the sub-transform. Keeping radix-4 first and the
+    // odd radices later puts each where its faster kernel applies. (Emitting
+    // the odd radices first instead, to give them unity twiddles at stage 0,
+    // was measured: no change, because the butterfly rather than the twiddle
+    // multiply is the cost.)
     std::size_t rem = n;
     while ((rem % 4) == 0)
     {
       m_stages[m_stage_count++].radix = 4;
       rem /= 4;
+    }
+    while ((rem % 13) == 0)
+    {
+      m_stages[m_stage_count++].radix = 13;
+      rem /= 13;
+    }
+    while ((rem % 11) == 0)
+    {
+      m_stages[m_stage_count++].radix = 11;
+      rem /= 11;
+    }
+    while ((rem % 7) == 0)
+    {
+      m_stages[m_stage_count++].radix = 7;
+      rem /= 7;
     }
     while ((rem % 5) == 0)
     {
@@ -661,7 +687,7 @@ private:
           }
         }
       }
-      else // r == 5
+      else if (r == 5)
       {
         const std::complex<T>* tw1 = tw;
         const std::complex<T>* tw2 = tw + l;
@@ -700,6 +726,67 @@ private:
             dst[k + 2 * l + rl * q] = r2 + q2;
             dst[k + 3 * l + rl * q] = r2 - q2;
             dst[k + 4 * l + rl * q] = r1 - q1;
+          }
+        }
+      }
+      else
+      {
+        // Odd radices 7, 11 and 13 share one symmetric butterfly: pairing leg j
+        // with leg r - j turns the r^2 complex products into (r-1)/2 sums and
+        // differences scaled by cos/sin(2*pi*j*u/r), built once per stage here
+        // rather than per butterfly. The float path uses the compile-time
+        // version of this in src/simd/target_table.hpp.
+        constexpr std::size_t MAX_HALF = (MAX_ODD_RADIX - 1) / 2;
+        const std::size_t h = (r - 1) / 2;
+        std::array<T, MAX_HALF> cs{};
+        std::array<T, MAX_HALF> sn{};
+        for (std::size_t m = 1; m <= h; ++m)
+        {
+          const auto sc = cx::sincos_double(
+              TWO_PI<double> * static_cast<double>(m) / static_cast<double>(r));
+          cs[m - 1] = static_cast<T>(sc.cos);
+          sn[m - 1] = static_cast<T>(sc.sin);
+        }
+
+        for (std::size_t q = 0; q < m_next; ++q)
+        {
+          for (std::size_t k = 0; k < l; ++k)
+          {
+            std::array<std::complex<T>, MAX_ODD_RADIX> z{};
+            z[0] = src[k + l * q];
+            for (std::size_t j = 1; j < r; ++j)
+            {
+              const auto v = src[k + l * (q + j * m_next)];
+              z[j] = (k == 0) ? v : tw_mul(v, tw[(j - 1) * l + k], is_inverse);
+            }
+
+            std::array<std::complex<T>, MAX_HALF + 1> sum{};
+            std::array<std::complex<T>, MAX_HALF + 1> dif{};
+            auto total = z[0];
+            for (std::size_t j = 1; j <= h; ++j)
+            {
+              sum[j] = z[j] + z[r - j];
+              dif[j] = z[j] - z[r - j];
+              total += sum[j];
+            }
+            dst[k + rl * q] = total;
+
+            for (std::size_t u = 1; u <= h; ++u)
+            {
+              auto acc = z[0];
+              std::complex<T> q_raw{T{0}, T{0}};
+              for (std::size_t j = 1; j <= h; ++j)
+              {
+                const std::size_t mm = (j * u) % r;
+                const bool lower = (2 * mm) < r;
+                const std::size_t idx = (lower ? mm : r - mm) - 1;
+                acc += cs[idx] * sum[j];
+                q_raw += (lower ? sn[idx] : -sn[idx]) * dif[j];
+              }
+              const std::complex<T> rot{-sgn * q_raw.imag(), sgn * q_raw.real()};
+              dst[k + u * l + rl * q] = acc + rot;
+              dst[k + (r - u) * l + rl * q] = acc - rot;
+            }
           }
         }
       }
