@@ -136,6 +136,10 @@ public:
   }
 
 private:
+  // Block size for block-major staging: large enough that several radix-4 stages
+  // fit inside it, small enough to stay in the mid-level cache.
+  static constexpr std::size_t BLOCK_ELEMS = 16384;
+
   enum class mode_e : uint8_t
   {
     trivial = 0,
@@ -455,10 +459,46 @@ private:
 
   // Radix-4 (plus a trailing radix-2 when log2(N) is odd) stages after the first
   // twiddle-free pass has already placed the data in natural order.
+  //
+  // Every stage whose butterfly groups fit inside one cache-resident block is run
+  // block-major: a block is loaded once and pushed through all of them, instead of
+  // streaming the whole transform once per stage. Past L1 that is what the flat
+  // ladder is limited by - it reads and writes N complex per stage - so folding
+  // the near stages into a single pass cuts total traffic by close to half on
+  // multi-megabyte transforms. The twiddle slices depend only on the stage, not
+  // on the block, so no extra tables are needed.
   auto exec_pow2_stages(std::span<std::complex<T>> out, bool is_inverse) const noexcept -> void
   {
     std::size_t offset = 3;
     std::size_t half_m = 4;
+
+    const std::size_t block = std::min(m_n, BLOCK_ELEMS);
+    if (block < m_n && 16 * 4 <= block)
+    {
+      for (std::size_t base = 0; base < m_n; base += block)
+      {
+        std::size_t off = offset;
+        std::size_t hm = half_m;
+        while (4 * hm <= block)
+        {
+          simd::fft_radix4_stage(
+              out.data() + base,
+              m_twiddles.data() + off,
+              m_twiddles.data() + off + hm,
+              block,
+              hm,
+              is_inverse);
+          off += 3 * hm;
+          hm <<= 2;
+        }
+      }
+      while (4 * half_m <= block)
+      {
+        offset += 3 * half_m;
+        half_m <<= 2;
+      }
+    }
+
     while (4 * half_m <= m_n)
     {
       simd::fft_radix4_stage(
