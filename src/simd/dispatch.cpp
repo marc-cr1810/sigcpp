@@ -578,6 +578,79 @@ auto turbo_lte_siso_f32(
   }
 }
 
+auto polar_f_minsum(
+    const float* parent,
+    float* child,
+    std::size_t half,
+    std::size_t count) noexcept -> void
+{
+  if (count > 0)
+  {
+    active_table().polar_f_minsum_f32(parent, child, half, count);
+  }
+}
+
+auto polar_g_step(
+    const float* parent,
+    const uint8_t* left_psum,
+    float* child,
+    uint8_t* parent_psum,
+    std::size_t half,
+    std::size_t count) noexcept -> void
+{
+  if (count > 0)
+  {
+    active_table().polar_g_step_f32(parent, left_psum, child, parent_psum, half, count);
+  }
+}
+
+auto polar_node_metrics(
+    const float* llr,
+    std::size_t len,
+    float& p0_out,
+    float& p1_out) noexcept -> void
+{
+  p0_out = 0.0f;
+  p1_out = 0.0f;
+  if (len > 0)
+  {
+    active_table().polar_node_metrics_f32(llr, len, &p0_out, &p1_out);
+  }
+}
+
+auto polar_hard_decide(
+    const float* llr,
+    uint8_t* psum,
+    float* mag,
+    std::size_t len) noexcept -> uint32_t
+{
+  if (len == 0)
+  {
+    return 0U;
+  }
+  return active_table().polar_hard_decide_f32(llr, psum, mag, len);
+}
+
+auto polar_psum_combine(
+    const uint8_t* child,
+    uint8_t* parent,
+    std::size_t half,
+    std::size_t count) noexcept -> void
+{
+  if (count > 0)
+  {
+    active_table().polar_psum_combine_u8(child, parent, half, count);
+  }
+}
+
+auto polar_transform_bytes(uint8_t* bits, std::size_t n) noexcept -> void
+{
+  if (n > 1)
+  {
+    active_table().polar_transform_u8(bits, n);
+  }
+}
+
 auto viterbi_acs_step(
     const int16_t* prev_metrics,
     const int8_t* sym_lut16,

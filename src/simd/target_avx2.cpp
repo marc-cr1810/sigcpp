@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
 #include "simd/x86_fec_kernels.hpp"
 
@@ -1169,6 +1170,59 @@ auto avx2_turbo_lte_siso_f32(
   }
 }
 
+
+auto avx2_polar_f_minsum_f32(
+    const float* parent,
+    float* child,
+    std::size_t half,
+    std::size_t count) noexcept -> void
+{
+  polar_f_minsum_generic(parent, child, half, count);
+}
+
+auto avx2_polar_g_step_f32(
+    const float* parent,
+    const uint8_t* left_psum,
+    float* child,
+    uint8_t* parent_psum,
+    std::size_t half,
+    std::size_t count) noexcept -> void
+{
+  polar_g_step_generic(parent, left_psum, child, parent_psum, half, count);
+}
+
+auto avx2_polar_node_metrics_f32(
+    const float* llr,
+    std::size_t len,
+    float* p0_out,
+    float* p1_out) noexcept -> void
+{
+  polar_node_metrics_generic(llr, len, p0_out, p1_out);
+}
+
+auto avx2_polar_hard_decide_f32(
+    const float* llr,
+    uint8_t* psum,
+    float* mag,
+    std::size_t len) noexcept -> uint32_t
+{
+  return polar_hard_decide_generic(llr, psum, mag, len);
+}
+
+auto avx2_polar_psum_combine_u8(
+    const uint8_t* child,
+    uint8_t* parent,
+    std::size_t half,
+    std::size_t count) noexcept -> void
+{
+  polar_psum_combine_generic(child, parent, half, count);
+}
+
+auto avx2_polar_transform_u8(uint8_t* bits, std::size_t n) noexcept -> void
+{
+  polar_transform_bytes_generic(bits, n);
+}
+
 const target_table_t AVX2_TABLE = {
     arch_e::avx2,
     "avx2",
@@ -1201,6 +1255,12 @@ const target_table_t AVX2_TABLE = {
     avx2_crc32c,
     avx2_ldpc_qc_layer_f32,
     avx2_turbo_lte_siso_f32,
+    avx2_polar_f_minsum_f32,
+    avx2_polar_g_step_f32,
+    avx2_polar_node_metrics_f32,
+    avx2_polar_hard_decide_f32,
+    avx2_polar_psum_combine_u8,
+    avx2_polar_transform_u8,
 };
 
 } // namespace

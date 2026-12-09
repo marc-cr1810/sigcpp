@@ -192,6 +192,54 @@ auto viterbi_acs_step(
     uint8_t* decisions,
     std::size_t half_states) noexcept -> void;
 
+// Fast-SSCL polar decoder tree kernels.
+//
+// `polar_decoder_t` pads every tree level to at least 16 elements so these
+// butterflies can run a whole vector even near the leaves: pass `count >= half`
+// (rounded up to the vector width) and the padding lanes are simply ignored.
+//
+// `polar_f_minsum`: child[j] = sign(parent[j] * parent[j + half]) * min(|.|, |.|).
+auto polar_f_minsum(
+    const float* parent,
+    float* child,
+    std::size_t half,
+    std::size_t count) noexcept -> void;
+
+// `polar_g_step`: parent_psum[j] = left_psum[j] and
+// child[j] = (-1)^left_psum[j] * parent[j] + parent[j + half].
+auto polar_g_step(
+    const float* parent,
+    const uint8_t* left_psum,
+    float* child,
+    uint8_t* parent_psum,
+    std::size_t half,
+    std::size_t count) noexcept -> void;
+
+// Rate-0 / Repetition node penalties: `p0 = sum max(0, -llr)`, `p1 = sum max(0, llr)`.
+auto polar_node_metrics(
+    const float* llr,
+    std::size_t len,
+    float& p0_out,
+    float& p1_out) noexcept -> void;
+
+// Rate-1 / SPC node hard decision: `psum[j] = signbit(llr[j])`, `mag[j] = |llr[j]|`.
+// Returns the XOR parity of the hard-decided bits.
+[[nodiscard]] auto polar_hard_decide(
+    const float* llr,
+    uint8_t* psum,
+    float* mag,
+    std::size_t len) noexcept -> uint32_t;
+
+// Partial-sum combine: `parent[j] ^= child[j]`, `parent[j + half] = child[j]`.
+auto polar_psum_combine(
+    const uint8_t* child,
+    uint8_t* parent,
+    std::size_t half,
+    std::size_t count) noexcept -> void;
+
+// In-place Arikan transform `F^{\otimes log2(n)}` on 0/1 bytes (n a power of two).
+auto polar_transform_bytes(uint8_t* bits, std::size_t n) noexcept -> void;
+
 // Un-finalized reflected CRC-32 accumulators (hardware PCLMULQDQ / SSE4.2 CRC32C when available):
 // - IEEE 802.3 / Ethernet / MPEG / ZIP reflected polynomial 0xEDB88320 (normal 0x04C11DB7)
 // - Castagnoli / iSCSI / 5G-style CRC-32C reflected polynomial 0x82F63B78 (normal 0x1EDC6F41)

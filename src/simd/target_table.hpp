@@ -76,6 +76,12 @@ struct target_table_t
       float* alpha_scratch,
       float* ext_out,
       float* app_out) noexcept;
+  void (*polar_f_minsum_f32)(const float* parent, float* child, std::size_t half, std::size_t count) noexcept;
+  void (*polar_g_step_f32)(const float* parent, const uint8_t* left_psum, float* child, uint8_t* parent_psum, std::size_t half, std::size_t count) noexcept;
+  void (*polar_node_metrics_f32)(const float* llr, std::size_t len, float* p0_out, float* p1_out) noexcept;
+  uint32_t (*polar_hard_decide_f32)(const float* llr, uint8_t* psum, float* mag, std::size_t len) noexcept;
+  void (*polar_psum_combine_u8)(const uint8_t* child, uint8_t* parent, std::size_t half, std::size_t count) noexcept;
+  void (*polar_transform_u8)(uint8_t* bits, std::size_t n) noexcept;
 };
 
 auto get_scalar_table() noexcept -> const target_table_t&;
