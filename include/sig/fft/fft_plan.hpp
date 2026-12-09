@@ -156,7 +156,7 @@ private:
   {
     m_mode = mode_e::pow2;
     m_scratch_needed = 0;
-    if (!m_bitrev.resize(n) || !m_twiddles.resize(n - 1))
+    if (!m_bitrev.resize(n) || !m_twiddles.resize(n - 1) || !m_bitrev4.resize(std::max<std::size_t>(1, n / 4)))
     {
       return std::unexpected(error_e::out_of_memory);
     }
@@ -176,6 +176,14 @@ private:
         x >>= 1;
       }
       m_bitrev[i] = static_cast<uint32_t>(r);
+    }
+
+    // Destination-group table for the fused bit-reversal / radix-4 first pass:
+    // group `c` of the permuted input lands at output element `4 * bitrev(c)`,
+    // and `bitrev_{bits}(4c) == bitrev_{bits - 2}(c)`.
+    for (std::size_t c = 0; c < n / 4; ++c)
+    {
+      m_bitrev4[c] = 4 * m_bitrev[4 * c];
     }
 
     std::size_t offset = 0;
@@ -380,6 +388,18 @@ private:
       std::span<std::complex<T>> out,
       bool is_inverse) const noexcept -> void
   {
+    if constexpr (std::is_same_v<T, float>)
+    {
+      // Out-of-place: fuse the reorder into the twiddle-free radix-4 pass so no
+      // scalar gather pass runs over the transform at all.
+      if (m_n >= 4 && in.data() != out.data())
+      {
+        simd::fft_bitrev_radix4(in.data(), out.data(), m_bitrev4.data(), m_n, is_inverse);
+        exec_pow2_stages(out, is_inverse);
+        return;
+      }
+    }
+
     if (in.data() == out.data())
     {
       for (std::size_t i = 0; i < m_n; ++i)
@@ -404,26 +424,7 @@ private:
       if (m_n >= 4)
       {
         simd::fft_radix4_first_pass(out.data(), m_n, is_inverse);
-        std::size_t offset = 3;
-        std::size_t half_m = 4;
-        while (4 * half_m <= m_n)
-        {
-          const std::size_t off1 = offset;
-          const std::size_t off2 = offset + half_m;
-          simd::fft_radix4_stage(
-              out.data(),
-              m_twiddles.data() + off1,
-              m_twiddles.data() + off2,
-              m_n,
-              half_m,
-              is_inverse);
-          offset += 3 * half_m;
-          half_m <<= 2;
-        }
-        if (half_m < m_n)
-        {
-          simd::fft_radix2_stage(out.data(), m_twiddles.data() + offset, m_n, half_m, is_inverse);
-        }
+        exec_pow2_stages(out, is_inverse);
         return;
       }
     }
@@ -449,6 +450,30 @@ private:
         }
       }
       offset += half_m;
+    }
+  }
+
+  // Radix-4 (plus a trailing radix-2 when log2(N) is odd) stages after the first
+  // twiddle-free pass has already placed the data in natural order.
+  auto exec_pow2_stages(std::span<std::complex<T>> out, bool is_inverse) const noexcept -> void
+  {
+    std::size_t offset = 3;
+    std::size_t half_m = 4;
+    while (4 * half_m <= m_n)
+    {
+      simd::fft_radix4_stage(
+          out.data(),
+          m_twiddles.data() + offset,
+          m_twiddles.data() + offset + half_m,
+          m_n,
+          half_m,
+          is_inverse);
+      offset += 3 * half_m;
+      half_m <<= 2;
+    }
+    if (half_m < m_n)
+    {
+      simd::fft_radix2_stage(out.data(), m_twiddles.data() + offset, m_n, half_m, is_inverse);
     }
   }
 
@@ -501,7 +526,16 @@ private:
 
       if constexpr (std::is_same_v<T, float>)
       {
-        simd::fft_stockham_stage(src, dst, tw, r, l, m_next, is_inverse);
+        // `l == 1` has unit twiddles throughout, so it vectorizes across the
+        // butterfly groups rather than along the (length-1) sub-transform.
+        if (l == 1)
+        {
+          simd::fft_stockham_l1(src, dst, r, m_next, is_inverse);
+        }
+        else
+        {
+          simd::fft_stockham_stage(src, dst, tw, r, l, m_next, is_inverse);
+        }
       }
       else if (r == 2)
       {
@@ -706,6 +740,7 @@ private:
   bool m_valid = false;
 
   aligned_buffer_t<uint32_t> m_bitrev;
+  aligned_buffer_t<uint32_t> m_bitrev4;
   aligned_buffer_t<std::complex<T>> m_twiddles;
 
   std::array<stockham_stage_t, 32> m_stages{};

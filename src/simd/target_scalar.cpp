@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "simd/fft_kernels.hpp"
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
 
@@ -420,6 +421,27 @@ auto scalar_polar_transform_u8(uint8_t* bits, std::size_t n) noexcept -> void
   polar_transform_bytes_generic(bits, n);
 }
 
+
+auto scalar_fft_bitrev_radix4_cf32(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    const uint32_t* bitrev4,
+    std::size_t n,
+    bool inverse) noexcept -> void
+{
+  fft_bitrev_radix4_generic(in, out, bitrev4, n, inverse);
+}
+
+auto scalar_fft_stockham_l1_cf32(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    std::size_t radix,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  fft_stockham_l1_generic(src, dst, radix, next_stride, 0, inverse);
+}
+
 const target_table_t SCALAR_TABLE = {
     arch_e::scalar,
     "scalar",
@@ -458,6 +480,8 @@ const target_table_t SCALAR_TABLE = {
     scalar_polar_hard_decide_f32,
     scalar_polar_psum_combine_u8,
     scalar_polar_transform_u8,
+    scalar_fft_bitrev_radix4_cf32,
+    scalar_fft_stockham_l1_cf32,
 };
 
 } // namespace

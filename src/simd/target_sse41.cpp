@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "simd/fft_kernels.hpp"
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
 #include "simd/x86_fec_kernels.hpp"
@@ -943,6 +944,27 @@ auto sse41_polar_transform_u8(uint8_t* bits, std::size_t n) noexcept -> void
   polar_transform_bytes_generic(bits, n);
 }
 
+
+auto sse41_fft_bitrev_radix4_cf32(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    const uint32_t* bitrev4,
+    std::size_t n,
+    bool inverse) noexcept -> void
+{
+  fft_bitrev_radix4_generic(in, out, bitrev4, n, inverse);
+}
+
+auto sse41_fft_stockham_l1_cf32(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    std::size_t radix,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  fft_stockham_l1_generic(src, dst, radix, next_stride, 0, inverse);
+}
+
 const target_table_t SSE41_TABLE = {
     arch_e::sse41,
     "sse41",
@@ -981,6 +1003,8 @@ const target_table_t SSE41_TABLE = {
     sse41_polar_hard_decide_f32,
     sse41_polar_psum_combine_u8,
     sse41_polar_transform_u8,
+    sse41_fft_bitrev_radix4_cf32,
+    sse41_fft_stockham_l1_cf32,
 };
 
 } // namespace

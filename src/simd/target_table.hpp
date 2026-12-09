@@ -82,6 +82,8 @@ struct target_table_t
   uint32_t (*polar_hard_decide_f32)(const float* llr, uint8_t* psum, float* mag, std::size_t len) noexcept;
   void (*polar_psum_combine_u8)(const uint8_t* child, uint8_t* parent, std::size_t half, std::size_t count) noexcept;
   void (*polar_transform_u8)(uint8_t* bits, std::size_t n) noexcept;
+  void (*fft_bitrev_radix4_cf32)(const std::complex<float>* in, std::complex<float>* out, const uint32_t* bitrev4, std::size_t n, bool inverse) noexcept;
+  void (*fft_stockham_l1_cf32)(const std::complex<float>* src, std::complex<float>* dst, std::size_t radix, std::size_t next_stride, bool inverse) noexcept;
 };
 
 auto get_scalar_table() noexcept -> const target_table_t&;

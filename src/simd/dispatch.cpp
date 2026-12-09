@@ -578,6 +578,32 @@ auto turbo_lte_siso_f32(
   }
 }
 
+auto fft_bitrev_radix4(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    const uint32_t* bitrev4,
+    std::size_t n,
+    bool inverse) noexcept -> void
+{
+  if (n >= 4)
+  {
+    active_table().fft_bitrev_radix4_cf32(in, out, bitrev4, n, inverse);
+  }
+}
+
+auto fft_stockham_l1(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    std::size_t radix,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  if (next_stride > 0 && radix >= 2 && radix <= 5)
+  {
+    active_table().fft_stockham_l1_cf32(src, dst, radix, next_stride, inverse);
+  }
+}
+
 auto polar_f_minsum(
     const float* parent,
     float* child,

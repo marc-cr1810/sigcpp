@@ -152,6 +152,28 @@ auto fft_stockham_stage(
     std::size_t next_stride,
     bool inverse) noexcept -> void;
 
+// Fused bit-reversal permutation and twiddle-free radix-4 first pass for a
+// power-of-two transform. Iterating destination groups in bit-reversed order
+// turns the usual scalar `out[i] = in[bitrev(i)]` gather into four unit-stride
+// input streams and contiguous 4-element stores. `bitrev4[c]` must hold
+// `4 * bitrev(c)` for `c < n / 4`; `in` and `out` must not alias.
+auto fft_bitrev_radix4(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    const uint32_t* bitrev4,
+    std::size_t n,
+    bool inverse) noexcept -> void;
+
+// Stockham auto-sort stage with `sub_len == 1`, where every twiddle is unity.
+// Vectorizes across the `next_stride` butterfly groups instead of along the
+// (length-1) sub-transform, which the general stage kernel cannot do.
+auto fft_stockham_l1(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    std::size_t radix,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void;
+
 // Vectorized horizontal QC-LDPC base-row update over all `z` expansion checks simultaneously.
 // `post_rot` and `c2v_base` each contain `deg * z` contiguous floats in `[edge_j][check_z]` layout;
 // on entry `post_rot` holds rotated posterior LLRs and on exit holds updated posterior LLRs.
