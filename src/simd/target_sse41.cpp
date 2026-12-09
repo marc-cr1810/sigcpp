@@ -3,6 +3,7 @@
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
 #include "simd/x86_fec_kernels.hpp"
+#include "simd/turbo_batch_kernels.hpp"
 
 #include <immintrin.h>
 
@@ -965,6 +966,60 @@ auto sse41_fft_stockham_l1_cf32(
   fft_stockham_l1_generic(src, dst, radix, next_stride, 0, inverse);
 }
 
+
+auto sse41_polar_batch_hard_u8(const float* llr, uint8_t* psum, std::size_t count) noexcept -> void
+{
+  polar_batch_hard_generic(llr, psum, count);
+}
+
+auto sse41_polar_batch_llr_sum_f32(const float* llr, std::size_t len, std::size_t batch, float* sums) noexcept -> void
+{
+  polar_batch_llr_sum_generic(llr, len, batch, sums);
+}
+
+auto sse41_polar_batch_spc_u8(
+    const float* llr,
+    uint8_t* psum,
+    std::size_t len,
+    std::size_t batch,
+    uint8_t* parity,
+    uint32_t* argmin) noexcept -> void
+{
+  polar_batch_spc_generic(llr, psum, len, batch, parity, argmin);
+}
+
+auto sse41_polar_batch_transform_u8(uint8_t* bits, std::size_t n, std::size_t batch) noexcept -> void
+{
+  polar_batch_transform_generic(bits, n, batch);
+}
+
+auto sse41_polar_batch_interleave_f32(
+    const float* src,
+    std::size_t src_stride,
+    float* dst,
+    std::size_t n,
+    std::size_t batch,
+    std::size_t rows) noexcept -> void
+{
+  polar_batch_interleave_generic(src, src_stride, dst, 0, n, batch, rows);
+}
+
+auto sse41_turbo_lte_siso_batch_f32(
+    const float* sys,
+    const float* apriori,
+    const float* par,
+    const float* tail6,
+    std::size_t k,
+    std::size_t batch,
+    float ext_scale,
+    bool exact_log_map,
+    float* alpha_scratch,
+    float* ext_out,
+    float* app_out) noexcept -> void
+{
+  turbo_lte_siso_batch_generic(sys, apriori, par, tail6, k, batch, ext_scale, exact_log_map, alpha_scratch, ext_out, app_out);
+}
+
 const target_table_t SSE41_TABLE = {
     arch_e::sse41,
     "sse41",
@@ -1005,6 +1060,12 @@ const target_table_t SSE41_TABLE = {
     sse41_polar_transform_u8,
     sse41_fft_bitrev_radix4_cf32,
     sse41_fft_stockham_l1_cf32,
+    sse41_polar_batch_hard_u8,
+    sse41_polar_batch_llr_sum_f32,
+    sse41_polar_batch_spc_u8,
+    sse41_polar_batch_transform_u8,
+    sse41_polar_batch_interleave_f32,
+    sse41_turbo_lte_siso_batch_f32,
 };
 
 } // namespace

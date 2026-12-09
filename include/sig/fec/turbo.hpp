@@ -180,6 +180,9 @@ public:
   static constexpr std::size_t NUM_STATES = 8;
   static constexpr std::size_t TAIL_BITS = 12;
 
+  // Codewords decoded per vector lane set by `decode_batch`.
+  static constexpr std::size_t BATCH_FRAMES = 8;
+
   turbo_decoder_t() noexcept
   {
     init_trellis_tables();
@@ -197,7 +200,10 @@ public:
     (void)configure(block_size, qpp_f1, qpp_f2);
   }
 
-  [[nodiscard]] auto configure_lte(std::size_t lte_block_size) noexcept -> result_t<void>
+  // `enable_batch` additionally allocates the interleaved working set
+  // `decode_batch` needs -- roughly `BATCH_FRAMES` times the single-frame one,
+  // so it is opt-in and callers that only use `decode()` never pay for it.
+  [[nodiscard]] auto configure_lte(std::size_t lte_block_size, bool enable_batch = false) noexcept -> result_t<void>
   {
     const auto p = lookup_lte_qpp(lte_block_size);
     if (!p)
@@ -205,10 +211,14 @@ public:
       m_valid = false;
       return std::unexpected(p.error());
     }
-    return configure(p->block_size, p->f1, p->f2);
+    return configure(p->block_size, p->f1, p->f2, enable_batch);
   }
 
-  [[nodiscard]] auto configure(std::size_t block_size, uint32_t qpp_f1, uint32_t qpp_f2) noexcept -> result_t<void>
+  [[nodiscard]] auto configure(
+      std::size_t block_size,
+      uint32_t qpp_f1,
+      uint32_t qpp_f2,
+      bool enable_batch = false) noexcept -> result_t<void>
   {
     m_valid = false;
     if (const auto r = m_qpp.configure(block_size, qpp_f1, qpp_f2); !r)
@@ -231,6 +241,31 @@ public:
     {
       return std::unexpected(error_e::out_of_memory);
     }
+
+    m_batch_ready = false;
+    if (enable_batch)
+    {
+      constexpr std::size_t b = BATCH_FRAMES;
+      if (!m_bsys.resize(block_size * b) ||
+          !m_bsys_int.resize(block_size * b) ||
+          !m_bpar1.resize(block_size * b) ||
+          !m_bpar2.resize(block_size * b) ||
+          !m_bext_1to2.resize(block_size * b) ||
+          !m_bext_1to2_int.resize(block_size * b) ||
+          !m_bext_2to1_int.resize(block_size * b) ||
+          !m_bext_2to1.resize(block_size * b) ||
+          !m_bapp.resize(block_size * b) ||
+          !m_bhard_a.resize(block_size * b) ||
+          !m_bhard_b.resize(block_size * b) ||
+          !m_btail1.resize(6 * b) ||
+          !m_btail2.resize(6 * b) ||
+          !m_balpha.resize((block_size + 1) * NUM_STATES * b))
+      {
+        return std::unexpected(error_e::out_of_memory);
+      }
+      m_batch_ready = true;
+    }
+
     m_valid = true;
     return {};
   }
@@ -348,6 +383,151 @@ public:
     return turbo_decode_stats_t{iters_done, converged};
   }
 
+  // ---- Inter-frame batch decoding -------------------------------------------
+  //
+  // Decode `frames` independent blocks of the same size at once, with the frames
+  // interleaved so lane `b` of every vector operation belongs to frame `b`. The
+  // single-frame BCJR spends its eight lanes on trellis states, which fills the
+  // register but leaves the recursions latency-bound: each step is a serial
+  // chain of two cross-lane permutes, an add, a max and a normalize, and the
+  // backward step pays two horizontal reductions on top. With frames in the
+  // lanes the state index becomes a plain array index -- the permutes and the
+  // horizontal reductions disappear, and a step's eight state updates are
+  // independent of one another, so they pipeline.
+  //
+  // Requires `configure(..., enable_batch = true)`. `coded_llrs` holds
+  // `frames * coded_size()` values frame-major, `info_out` takes `frames * K`
+  // bits frame-major, and `stats_out`, if given, one record per frame. A group
+  // shares its iteration loop, so it runs until every frame in the group has
+  // converged (or `max_iterations`), while each frame's stats still report where
+  // it converged. Returns how many frames converged. Zero heap allocations.
+  [[nodiscard]] auto decode_batch(
+      std::span<const float> coded_llrs,
+      std::span<uint8_t> info_out,
+      std::size_t frames,
+      std::size_t max_iterations = 6,
+      bool exact_log_map = false,
+      std::span<turbo_decode_stats_t> stats_out = {}) noexcept -> result_t<std::size_t>
+  {
+    if (!m_valid || !m_batch_ready || max_iterations == 0)
+    {
+      return std::unexpected(error_e::invalid_argument);
+    }
+    const std::size_t k = m_qpp.size();
+    const std::size_t n_in = 3 * k + TAIL_BITS;
+    if (coded_llrs.size() < frames * n_in || info_out.size() < frames * k)
+    {
+      return std::unexpected(error_e::buffer_too_small);
+    }
+
+    constexpr std::size_t B = BATCH_FRAMES;
+    const auto perm = m_qpp.permutation();
+    const float ext_scale = exact_log_map ? 1.0f : 0.75f;
+    std::size_t converged_frames = 0;
+
+    for (std::size_t f0 = 0; f0 < frames; f0 += B)
+    {
+      const std::size_t nb = std::min(B, frames - f0);
+
+      // De-multiplex the group's systematic, parity and tail streams into the
+      // interleaved layout. Lanes past `nb` hold zero, a neutral LLR, so the
+      // tail group needs no special case anywhere below.
+      std::fill_n(m_bsys.data(), k * B, 0.0f);
+      std::fill_n(m_bpar1.data(), k * B, 0.0f);
+      std::fill_n(m_bpar2.data(), k * B, 0.0f);
+      std::fill_n(m_btail1.data(), 6 * B, 0.0f);
+      std::fill_n(m_btail2.data(), 6 * B, 0.0f);
+      for (std::size_t b = 0; b < nb; ++b)
+      {
+        const float* src = coded_llrs.data() + (f0 + b) * n_in;
+        for (std::size_t i = 0; i < k; ++i)
+        {
+          m_bsys[i * B + b] = src[3 * i + 0];
+          m_bpar1[i * B + b] = src[3 * i + 1];
+          m_bpar2[i * B + b] = src[3 * i + 2];
+        }
+        for (std::size_t t = 0; t < 6; ++t)
+        {
+          m_btail1[t * B + b] = src[3 * k + t];
+          m_btail2[t * B + b] = src[3 * k + 6 + t];
+        }
+      }
+
+      batch_interleave(m_bsys.data(), m_bsys_int.data(), perm, k);
+      std::fill_n(m_bext_2to1.data(), k * B, 0.0f);
+
+      std::array<std::size_t, B> streak{};
+      std::array<std::size_t, B> iters{};
+      std::array<uint8_t, B> done{};
+      std::size_t iter_used = 0;
+
+      for (std::size_t iter = 0; iter < max_iterations; ++iter)
+      {
+        iter_used = iter + 1;
+
+        batch_siso(m_bsys.data(), m_bext_2to1.data(), m_bpar1.data(), m_btail1.data(),
+                   k, ext_scale, exact_log_map, m_bext_1to2.data(), m_bapp.data());
+        for (std::size_t i = 0; i < k * B; ++i)
+        {
+          m_bhard_a[i] = m_bapp[i] < 0.0f ? uint8_t{1} : uint8_t{0};
+        }
+
+        batch_interleave(m_bext_1to2.data(), m_bext_1to2_int.data(), perm, k);
+
+        batch_siso(m_bsys_int.data(), m_bext_1to2_int.data(), m_bpar2.data(), m_btail2.data(),
+                   k, ext_scale, exact_log_map, m_bext_2to1_int.data(), m_bapp.data());
+        batch_deinterleave(m_bext_2to1_int.data(), m_bext_2to1.data(), perm, k);
+
+        // Cross-constituent hard-decision agreement, tracked per lane.
+        std::array<uint8_t, B> mismatch{};
+        for (std::size_t i = 0; i < k; ++i)
+        {
+          const std::size_t nat = static_cast<std::size_t>(perm[i]) * B;
+          for (std::size_t b = 0; b < B; ++b)
+          {
+            const uint8_t bit_b = m_bapp[i * B + b] < 0.0f ? uint8_t{1} : uint8_t{0};
+            m_bhard_b[nat + b] = bit_b;
+            mismatch[b] = static_cast<uint8_t>(mismatch[b] | (bit_b != m_bhard_a[nat + b] ? 1U : 0U));
+          }
+        }
+
+        bool all_done = true;
+        for (std::size_t b = 0; b < nb; ++b)
+        {
+          streak[b] = mismatch[b] != 0U ? 0U : streak[b] + 1U;
+          if (done[b] == 0U && streak[b] >= 2U)
+          {
+            done[b] = 1U;
+            iters[b] = iter_used;
+          }
+          all_done = all_done && done[b] != 0U;
+        }
+        if (all_done)
+        {
+          break;
+        }
+      }
+
+      for (std::size_t b = 0; b < nb; ++b)
+      {
+        uint8_t* out = info_out.data() + (f0 + b) * k;
+        for (std::size_t i = 0; i < k; ++i)
+        {
+          const std::size_t idx = i * B + b;
+          const float total = m_bsys[idx] + m_bext_1to2[idx] + m_bext_2to1[idx];
+          out[i] = total < 0.0f ? uint8_t{1} : uint8_t{0};
+        }
+        converged_frames += done[b] != 0U ? 1U : 0U;
+        if (f0 + b < stats_out.size())
+        {
+          stats_out[f0 + b] = turbo_decode_stats_t{done[b] != 0U ? iters[b] : iter_used, done[b] != 0U};
+        }
+      }
+    }
+
+    return converged_frames;
+  }
+
   // Decode quantized `llr8_t` soft inputs directly (zero heap allocations).
   [[nodiscard]] auto decode(
       std::span<const llr8_t> coded_llrs,
@@ -402,6 +582,47 @@ private:
     return hi + std::log1pf(std::exp(-diff));
   }
 
+  // In the interleaved layout a permutation moves whole `BATCH_FRAMES`-wide
+  // rows, so both directions are contiguous vector copies.
+  static auto batch_interleave(
+      const float* src,
+      float* dst,
+      std::span<const uint32_t> perm,
+      std::size_t k) noexcept -> void
+  {
+    for (std::size_t i = 0; i < k; ++i)
+    {
+      std::copy_n(src + static_cast<std::size_t>(perm[i]) * BATCH_FRAMES, BATCH_FRAMES, dst + i * BATCH_FRAMES);
+    }
+  }
+
+  static auto batch_deinterleave(
+      const float* src,
+      float* dst,
+      std::span<const uint32_t> perm,
+      std::size_t k) noexcept -> void
+  {
+    for (std::size_t i = 0; i < k; ++i)
+    {
+      std::copy_n(src + i * BATCH_FRAMES, BATCH_FRAMES, dst + static_cast<std::size_t>(perm[i]) * BATCH_FRAMES);
+    }
+  }
+
+  auto batch_siso(
+      const float* sys,
+      const float* apriori,
+      const float* par,
+      const float* tail6,
+      std::size_t k,
+      float ext_scale,
+      bool exact,
+      float* ext_out,
+      float* app_out) noexcept -> void
+  {
+    simd::turbo_lte_siso_batch_f32(
+        sys, apriori, par, tail6, k, BATCH_FRAMES, ext_scale, exact, m_balpha.data(), ext_out, app_out);
+  }
+
   auto bcjr_siso(
       std::span<const float> sys,
       std::span<const float> apriori,
@@ -442,6 +663,21 @@ private:
   aligned_buffer_t<uint8_t> m_hard_b;
   aligned_buffer_t<float> m_alpha;
   aligned_buffer_t<float> m_f32_scratch;
+  aligned_buffer_t<float> m_bsys;
+  aligned_buffer_t<float> m_bsys_int;
+  aligned_buffer_t<float> m_bpar1;
+  aligned_buffer_t<float> m_bpar2;
+  aligned_buffer_t<float> m_bext_1to2;
+  aligned_buffer_t<float> m_bext_1to2_int;
+  aligned_buffer_t<float> m_bext_2to1_int;
+  aligned_buffer_t<float> m_bext_2to1;
+  aligned_buffer_t<float> m_bapp;
+  aligned_buffer_t<float> m_btail1;
+  aligned_buffer_t<float> m_btail2;
+  aligned_buffer_t<float> m_balpha;
+  aligned_buffer_t<uint8_t> m_bhard_a;
+  aligned_buffer_t<uint8_t> m_bhard_b;
+  bool m_batch_ready = false;
   bool m_valid = false;
 };
 

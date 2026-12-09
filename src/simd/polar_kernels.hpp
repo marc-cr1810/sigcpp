@@ -129,6 +129,226 @@ inline auto polar_hard_decide_generic(
   return ones & 1U;
 }
 
+// ---- Inter-frame batch kernels ---------------------------------------------
+//
+// The batch decoder stores `batch` independent codewords interleaved, so element
+// `j` of frame `b` sits at `j * batch + b`. Lane `b` of every vector operation
+// therefore belongs to codeword `b`: even a one-element tree node is a full
+// vector, and the butterflies above need no batch-specific kernel at all (they
+// are the single-frame ones called with `half * batch`).
+
+// Hard decision over a whole interleaved node: psum[i] = signbit(llr[i]).
+inline auto polar_batch_hard_generic(
+    const float* llr,
+    uint8_t* psum,
+    std::size_t count) noexcept -> void
+{
+  for (std::size_t i = 0; i < count; ++i)
+  {
+    psum[i] = static_cast<uint8_t>(std::bit_cast<uint32_t>(llr[i]) >> 31);
+  }
+}
+
+// Per-frame LLR sum over an interleaved node. For a Repetition node under SC the
+// sign of this sum is the decision, since `p1 - p0 = sum_j llr[j]`.
+//
+// The lane loops here and in the SPC kernel below are specialized on the batch
+// width and carry `#pragma omp simd`: at a runtime trip count of eight GCC
+// peels and partly scalarizes them, which on these short loops costs more than
+// the vector work itself.
+template <std::size_t Batch>
+inline auto polar_batch_llr_sum_width(
+    const float* llr,
+    std::size_t len,
+    float* sums) noexcept -> void
+{
+  alignas(64) float acc[Batch];
+#pragma omp simd
+  for (std::size_t b = 0; b < Batch; ++b)
+  {
+    acc[b] = 0.0f;
+  }
+  for (std::size_t j = 0; j < len; ++j)
+  {
+    const float* row = llr + j * Batch;
+#pragma omp simd
+    for (std::size_t b = 0; b < Batch; ++b)
+    {
+      acc[b] += row[b];
+    }
+  }
+#pragma omp simd
+  for (std::size_t b = 0; b < Batch; ++b)
+  {
+    sums[b] = acc[b];
+  }
+}
+
+inline auto polar_batch_llr_sum_generic(
+    const float* llr,
+    std::size_t len,
+    std::size_t batch,
+    float* sums) noexcept -> void
+{
+  if (batch == 8)
+  {
+    polar_batch_llr_sum_width<8>(llr, len, sums);
+    return;
+  }
+  for (std::size_t b = 0; b < batch; ++b)
+  {
+    sums[b] = 0.0f;
+  }
+  for (std::size_t j = 0; j < len; ++j)
+  {
+    const float* row = llr + j * batch;
+    for (std::size_t b = 0; b < batch; ++b)
+    {
+      sums[b] += row[b];
+    }
+  }
+}
+
+// Single-parity-check node over an interleaved batch: hard decisions plus, for
+// each frame, the parity of those decisions and the index of its least reliable
+// position. The arg-min is written branchlessly so the lane loop stays a vector.
+template <std::size_t Batch>
+inline auto polar_batch_spc_width(
+    const float* llr,
+    uint8_t* psum,
+    std::size_t len,
+    uint8_t* parity,
+    uint32_t* argmin) noexcept -> void
+{
+  alignas(64) float minmag[Batch];
+  alignas(64) uint32_t best[Batch];
+  alignas(64) uint32_t par[Batch];
+#pragma omp simd
+  for (std::size_t b = 0; b < Batch; ++b)
+  {
+    minmag[b] = 3.0e38f;
+    best[b] = 0U;
+    par[b] = 0U;
+  }
+
+  for (std::size_t j = 0; j < len; ++j)
+  {
+    const float* row = llr + j * Batch;
+    uint8_t* prow = psum + j * Batch;
+#pragma omp simd
+    for (std::size_t b = 0; b < Batch; ++b)
+    {
+      const uint32_t w = std::bit_cast<uint32_t>(row[b]);
+      const uint32_t bit = w >> 31;
+      prow[b] = static_cast<uint8_t>(bit);
+      par[b] ^= bit;
+      const float m = std::bit_cast<float>(w & ~POLAR_SIGN_BIT);
+      const bool lower = m < minmag[b];
+      minmag[b] = lower ? m : minmag[b];
+      best[b] = lower ? static_cast<uint32_t>(j) : best[b];
+    }
+  }
+
+#pragma omp simd
+  for (std::size_t b = 0; b < Batch; ++b)
+  {
+    parity[b] = static_cast<uint8_t>(par[b]);
+    argmin[b] = best[b];
+  }
+}
+
+inline auto polar_batch_spc_generic(
+    const float* llr,
+    uint8_t* psum,
+    std::size_t len,
+    std::size_t batch,
+    uint8_t* parity,
+    uint32_t* argmin) noexcept -> void
+{
+  if (batch == 8)
+  {
+    polar_batch_spc_width<8>(llr, psum, len, parity, argmin);
+    return;
+  }
+
+  constexpr std::size_t MAX_LANES = 16;
+  float minmag[MAX_LANES];
+  for (std::size_t b = 0; b < batch; ++b)
+  {
+    minmag[b] = 3.0e38f;
+    argmin[b] = 0U;
+    parity[b] = 0U;
+  }
+  for (std::size_t j = 0; j < len; ++j)
+  {
+    const float* row = llr + j * batch;
+    uint8_t* prow = psum + j * batch;
+    for (std::size_t b = 0; b < batch; ++b)
+    {
+      const uint32_t w = std::bit_cast<uint32_t>(row[b]);
+      const auto bit = static_cast<uint8_t>(w >> 31);
+      prow[b] = bit;
+      parity[b] = static_cast<uint8_t>(parity[b] ^ bit);
+      const float m = std::bit_cast<float>(w & ~POLAR_SIGN_BIT);
+      const bool lower = m < minmag[b];
+      minmag[b] = lower ? m : minmag[b];
+      argmin[b] = lower ? static_cast<uint32_t>(j) : argmin[b];
+    }
+  }
+}
+
+// Interleave `rows` frames of `n` LLRs into the batch layout, transposing
+// `rows x n` into `n x batch`. Lanes at or past `rows` are zeroed, which is a
+// legal (maximally uncertain) LLR, so a short tail group needs no branches
+// anywhere in the tree below. `j_begin` lets a vectorized override finish its
+// tail here without recomputing addresses.
+inline auto polar_batch_interleave_generic(
+    const float* src,
+    std::size_t src_stride,
+    float* dst,
+    std::size_t j_begin,
+    std::size_t n,
+    std::size_t batch,
+    std::size_t rows) noexcept -> void
+{
+  for (std::size_t j = j_begin; j < n; ++j)
+  {
+    float* out = dst + j * batch;
+    for (std::size_t b = 0; b < rows; ++b)
+    {
+      out[b] = src[b * src_stride + j];
+    }
+    for (std::size_t b = rows; b < batch; ++b)
+    {
+      out[b] = 0.0f;
+    }
+  }
+}
+
+// Arikan transform over an interleaved batch. In this layout a butterfly stage
+// is a XOR over `len * batch` contiguous bytes, so one pass transforms every
+// frame in the group at full vector width -- including the `len == 1` stage,
+// which is `batch` wide rather than scalar.
+inline auto polar_batch_transform_generic(
+    uint8_t* bits,
+    std::size_t n,
+    std::size_t batch) noexcept -> void
+{
+  for (std::size_t len = 1; len < n; len <<= 1)
+  {
+    const std::size_t span = len * batch;
+    for (std::size_t i = 0; i < n; i += 2 * len)
+    {
+      uint8_t* lo = bits + i * batch;
+      const uint8_t* hi = lo + span;
+      for (std::size_t j = 0; j < span; ++j)
+      {
+        lo[j] = static_cast<uint8_t>(lo[j] ^ hi[j]);
+      }
+    }
+  }
+}
+
 // Partial-sum combine: parent[j] ^= child[j], parent[j + half] = child[j].
 inline auto polar_psum_combine_generic(
     const uint8_t* child,

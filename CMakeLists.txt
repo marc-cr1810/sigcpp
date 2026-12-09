@@ -141,6 +141,17 @@ endif()
 add_library(sigcpp ${SIGCPP_SOURCES})
 add_library(sig::sigcpp ALIAS sigcpp)
 
+# `#pragma omp simd` only, with no OpenMP runtime and no libgomp link: the batch
+# FEC kernels are short fixed-width lane loops that GCC's cost model otherwise
+# declines to vectorize, scalarizing them instead.
+if(NOT MSVC)
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag(-fopenmp-simd SIGCPP_HAS_OPENMP_SIMD)
+  if(SIGCPP_HAS_OPENMP_SIMD)
+    target_compile_options(sigcpp PRIVATE -fopenmp-simd)
+  endif()
+endif()
+
 target_sources(sigcpp PUBLIC
   FILE_SET HEADERS
   BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include

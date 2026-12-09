@@ -84,6 +84,12 @@ struct target_table_t
   void (*polar_transform_u8)(uint8_t* bits, std::size_t n) noexcept;
   void (*fft_bitrev_radix4_cf32)(const std::complex<float>* in, std::complex<float>* out, const uint32_t* bitrev4, std::size_t n, bool inverse) noexcept;
   void (*fft_stockham_l1_cf32)(const std::complex<float>* src, std::complex<float>* dst, std::size_t radix, std::size_t next_stride, bool inverse) noexcept;
+  void (*polar_batch_hard_u8)(const float* llr, uint8_t* psum, std::size_t count) noexcept;
+  void (*polar_batch_llr_sum_f32)(const float* llr, std::size_t len, std::size_t batch, float* sums) noexcept;
+  void (*polar_batch_spc_u8)(const float* llr, uint8_t* psum, std::size_t len, std::size_t batch, uint8_t* parity, uint32_t* argmin) noexcept;
+  void (*polar_batch_transform_u8)(uint8_t* bits, std::size_t n, std::size_t batch) noexcept;
+  void (*polar_batch_interleave_f32)(const float* src, std::size_t src_stride, float* dst, std::size_t n, std::size_t batch, std::size_t rows) noexcept;
+  void (*turbo_lte_siso_batch_f32)(const float* sys, const float* apriori, const float* par, const float* tail6, std::size_t k, std::size_t batch, float ext_scale, bool exact_log_map, float* alpha_scratch, float* ext_out, float* app_out) noexcept;
 };
 
 auto get_scalar_table() noexcept -> const target_table_t&;

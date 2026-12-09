@@ -578,6 +578,78 @@ auto turbo_lte_siso_f32(
   }
 }
 
+auto polar_batch_hard(const float* llr, uint8_t* psum, std::size_t count) noexcept -> void
+{
+  if (count > 0)
+  {
+    active_table().polar_batch_hard_u8(llr, psum, count);
+  }
+}
+
+auto polar_batch_llr_sum(const float* llr, std::size_t len, std::size_t batch, float* sums) noexcept -> void
+{
+  if (batch > 0)
+  {
+    active_table().polar_batch_llr_sum_f32(llr, len, batch, sums);
+  }
+}
+
+auto polar_batch_spc(
+    const float* llr,
+    uint8_t* psum,
+    std::size_t len,
+    std::size_t batch,
+    uint8_t* parity,
+    uint32_t* argmin) noexcept -> void
+{
+  if (len > 0 && batch > 0 && batch <= 16)
+  {
+    active_table().polar_batch_spc_u8(llr, psum, len, batch, parity, argmin);
+  }
+}
+
+auto turbo_lte_siso_batch_f32(
+    const float* sys,
+    const float* apriori,
+    const float* par,
+    const float* tail6,
+    std::size_t k,
+    std::size_t batch,
+    float ext_scale,
+    bool exact_log_map,
+    float* alpha_scratch,
+    float* ext_out,
+    float* app_out) noexcept -> void
+{
+  if (k > 0 && batch > 0 && batch <= 16)
+  {
+    active_table().turbo_lte_siso_batch_f32(
+        sys, apriori, par, tail6, k, batch, ext_scale, exact_log_map, alpha_scratch, ext_out, app_out);
+  }
+}
+
+auto polar_batch_interleave(
+    const float* src,
+    std::size_t src_stride,
+    float* dst,
+    std::size_t n,
+    std::size_t batch,
+    std::size_t rows) noexcept -> void
+{
+  if (n > 0 && batch > 0 && rows <= batch)
+  {
+    active_table().polar_batch_interleave_f32(src, src_stride, dst, n, batch, rows);
+  }
+}
+
+auto polar_batch_transform(uint8_t* bits, std::size_t n, std::size_t batch) noexcept -> void
+{
+  if (n > 1 && batch > 0)
+  {
+    active_table().polar_batch_transform_u8(bits, n, batch);
+  }
+}
+
 auto fft_bitrev_radix4(
     const std::complex<float>* in,
     std::complex<float>* out,

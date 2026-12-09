@@ -592,6 +592,9 @@ struct ldpc_decode_stats_t
 class ldpc_decoder_t
 {
 public:
+  // Codewords decoded per vector lane set by `decode_batch`.
+  static constexpr std::size_t BATCH_FRAMES = 8;
+
   ldpc_decoder_t() noexcept = default;
 
   explicit ldpc_decoder_t(const qc_ldpc_code_t& code) noexcept
@@ -599,7 +602,10 @@ public:
     (void)configure(code);
   }
 
-  [[nodiscard]] auto configure(const qc_ldpc_code_t& code) noexcept -> result_t<void>
+  // `enable_batch` additionally allocates the interleaved working set
+  // `decode_batch` needs -- `BATCH_FRAMES` times the single-frame one -- so it
+  // is opt-in and callers that only use `decode()` never pay for it.
+  [[nodiscard]] auto configure(const qc_ldpc_code_t& code, bool enable_batch = false) noexcept -> result_t<void>
   {
     m_valid = false;
     if (!code.valid())
@@ -616,6 +622,22 @@ public:
     {
       return std::unexpected(error_e::out_of_memory);
     }
+
+    m_batch_ready = false;
+    if (enable_batch)
+    {
+      constexpr std::size_t b = BATCH_FRAMES;
+      if (!m_bpost.resize(code.codeword_size() * b) ||
+          !m_bc2v.resize(code.num_edges() * b) ||
+          !m_bhard.resize(code.codeword_size() * b) ||
+          !m_bqc_rot.resize(qc_ldpc_code_t::MAX_ROW_DEGREE * std::max<std::size_t>(z, 1) * b) ||
+          !m_bqc_syn.resize(std::max<std::size_t>(z, 1) * b))
+      {
+        return std::unexpected(error_e::out_of_memory);
+      }
+      m_batch_ready = true;
+    }
+
     m_info_size = code.info_size();
     m_codeword_size = code.codeword_size();
     m_num_checks = code.parity_size();
@@ -627,6 +649,173 @@ public:
   [[nodiscard]] auto valid() const noexcept -> bool
   {
     return m_valid;
+  }
+
+  // ---- Inter-frame batch decoding -------------------------------------------
+  //
+  // Layered normalized min-sum over `frames` independent codewords of the same
+  // code at once, the frames interleaved so that variable `v` of frame `b` sits
+  // at `v * BATCH_FRAMES + b`.
+  //
+  // The layer kernel already vectorizes across the `z` expanded checks of a base
+  // row, but at WLAN's `z = 27` that is only three and a bit vectors wide, and
+  // the per-layer rotation and bookkeeping are amortized over too little work:
+  // the same graph at `z = 162` costs half as much per bit. Interleaving frames
+  // makes each `(expansion, frame)` pair an independent check row, so the kernel
+  // runs `z * BATCH_FRAMES` wide with no change at all -- and because a cyclic
+  // shift of `sh` block rows becomes a shift of `sh * BATCH_FRAMES` elements,
+  // the rotations stay contiguous copies.
+  //
+  // Requires `configure(code, enable_batch = true)`. `codeword_llrs` holds
+  // `frames * N` values frame-major and `bits_out` takes `frames * K` bits (or
+  // `frames * N` for full codewords) frame-major; `stats_out`, if given, takes
+  // one record per frame. A frame's bits are snapshotted the iteration its
+  // syndrome clears, so later iterations for its group cannot disturb them.
+  // Returns how many frames converged. Zero heap allocations.
+  [[nodiscard]] auto decode_batch(
+      const qc_ldpc_code_t& code,
+      std::span<const float> codeword_llrs,
+      std::span<uint8_t> bits_out,
+      std::size_t frames,
+      std::size_t max_iterations = 15,
+      float norm_factor = 0.75f,
+      float offset_beta = 0.0f,
+      std::span<ldpc_decode_stats_t> stats_out = {}) noexcept -> result_t<std::size_t>
+  {
+    if (!m_valid || !m_batch_ready || !code.valid() || max_iterations == 0 || m_z < 4 ||
+        code.codeword_size() != m_codeword_size || code.num_edges() * BATCH_FRAMES != m_bc2v.size())
+    {
+      return std::unexpected(error_e::invalid_argument);
+    }
+    const std::size_t per_frame_out = std::min(bits_out.size() / std::max<std::size_t>(frames, 1), m_codeword_size);
+    if (codeword_llrs.size() < frames * m_codeword_size || per_frame_out < m_info_size)
+    {
+      return std::unexpected(error_e::buffer_too_small);
+    }
+
+    constexpr std::size_t B = BATCH_FRAMES;
+    const std::size_t n = m_codeword_size;
+    const std::size_t zb = m_z * B;
+    const std::size_t base_rows = code.base_rows();
+    const auto qc_roff = code.qc_row_offsets();
+    const auto qc_cols = code.qc_edge_cols();
+    const auto qc_shifts = code.qc_edge_shifts();
+    std::size_t converged_frames = 0;
+
+    for (std::size_t f0 = 0; f0 < frames; f0 += B)
+    {
+      const std::size_t nb = std::min(B, frames - f0);
+      float* post = m_bpost.data();
+      uint8_t* hard = m_bhard.data();
+      float* rot = m_bqc_rot.data();
+      float* c2v = m_bc2v.data();
+
+      std::fill_n(post, n * B, 0.0f);
+      for (std::size_t b = 0; b < nb; ++b)
+      {
+        const float* src = codeword_llrs.data() + (f0 + b) * n;
+        for (std::size_t v = 0; v < n; ++v)
+        {
+          post[v * B + b] = std::clamp(src[v], -48.0f, 48.0f);
+        }
+      }
+      for (std::size_t i = 0; i < n * B; ++i)
+      {
+        hard[i] = post[i] < 0.0f ? uint8_t{1} : uint8_t{0};
+      }
+      std::fill_n(c2v, m_bc2v.size(), 0.0f);
+
+      std::array<uint8_t, B> done{};
+      std::array<std::size_t, B> iters{};
+      std::size_t group_done = 0;
+
+      // Iteration 0 tests the channel hard decisions alone.
+      for (std::size_t iter = 0; iter <= max_iterations; ++iter)
+      {
+        std::array<uint8_t, B> bad{};
+        check_qc_syndrome_batch(code, hard, bad);
+        for (std::size_t b = 0; b < nb; ++b)
+        {
+          if (done[b] != 0U || bad[b] != 0U)
+          {
+            continue;
+          }
+          done[b] = 1U;
+          iters[b] = iter;
+          ++group_done;
+          uint8_t* out = bits_out.data() + (f0 + b) * per_frame_out;
+          for (std::size_t v = 0; v < per_frame_out; ++v)
+          {
+            out[v] = hard[v * B + b];
+          }
+        }
+        if (group_done == nb || iter == max_iterations)
+        {
+          break;
+        }
+
+        for (std::size_t rb = 0; rb < base_rows; ++rb)
+        {
+          const uint32_t q0 = qc_roff[rb];
+          const std::size_t deg = qc_roff[rb + 1] - q0;
+
+          // A shift of `sh` block rows is a shift of `sh * B` elements here.
+          for (std::size_t j = 0; j < deg; ++j)
+          {
+            const std::size_t col_off = static_cast<std::size_t>(qc_cols[q0 + j]) * zb;
+            const std::size_t sh = static_cast<std::size_t>(qc_shifts[q0 + j]) * B;
+            const std::size_t tail = zb - sh;
+            float* dst = rot + j * zb;
+            std::copy_n(post + col_off + sh, tail, dst);
+            if (sh > 0)
+            {
+              std::copy_n(post + col_off, sh, dst + tail);
+            }
+          }
+
+          // Each `(expansion, frame)` pair is an independent check row, so the
+          // single-frame kernel runs `z * B` wide, unchanged.
+          simd::ldpc_qc_layer_f32(rot, c2v + static_cast<std::size_t>(q0) * zb, deg, zb, norm_factor, offset_beta);
+
+          for (std::size_t j = 0; j < deg; ++j)
+          {
+            const std::size_t col_off = static_cast<std::size_t>(qc_cols[q0 + j]) * zb;
+            const std::size_t sh = static_cast<std::size_t>(qc_shifts[q0 + j]) * B;
+            const std::size_t tail = zb - sh;
+            const float* src = rot + j * zb;
+            std::copy_n(src, tail, post + col_off + sh);
+            if (sh > 0)
+            {
+              std::copy_n(src + tail, sh, post + col_off);
+            }
+          }
+        }
+
+        for (std::size_t i = 0; i < n * B; ++i)
+        {
+          hard[i] = post[i] < 0.0f ? uint8_t{1} : uint8_t{0};
+        }
+      }
+
+      // Frames that never cleared their syndrome get their last hard decisions.
+      for (std::size_t b = 0; b < nb; ++b)
+      {
+        if (done[b] == 0U)
+        {
+          for (std::size_t v = 0; v < per_frame_out; ++v)
+          {
+            bits_out[(f0 + b) * per_frame_out + v] = hard[v * B + b];
+          }
+        }
+        converged_frames += done[b] != 0U ? 1U : 0U;
+        if (f0 + b < stats_out.size())
+        {
+          stats_out[f0 + b] = ldpc_decode_stats_t{done[b] != 0U ? iters[b] : max_iterations, done[b] != 0U};
+        }
+      }
+    }
+
+    return converged_frames;
   }
 
   // Decode floating-point codeword LLRs (`L > 0` => bit 0, `L < 0` => bit 1)
@@ -822,6 +1011,56 @@ public:
   }
 
 private:
+  // Syndrome check for a whole interleaved group: `bad[b]` comes out non-zero
+  // for each frame that still has an unsatisfied check. Same shape as the
+  // single-frame check below, with every stride and length scaled by
+  // `BATCH_FRAMES`, so the byte XORs run a vector wide instead of one frame at
+  // a time -- otherwise re-extracting and re-checking each frame every
+  // iteration costs about a fifth of the group's work.
+  auto check_qc_syndrome_batch(
+      const qc_ldpc_code_t& code,
+      const uint8_t* hard,
+      std::array<uint8_t, BATCH_FRAMES>& bad) noexcept -> void
+  {
+    constexpr std::size_t B = BATCH_FRAMES;
+    const std::size_t zb = m_z * B;
+    const std::size_t base_rows = code.base_rows();
+    const auto qc_roff = code.qc_row_offsets();
+    const auto qc_cols = code.qc_edge_cols();
+    const auto qc_shifts = code.qc_edge_shifts();
+    uint8_t* syn = m_bqc_syn.data();
+
+    bad.fill(0U);
+    for (std::size_t rb = 0; rb < base_rows; ++rb)
+    {
+      std::fill_n(syn, zb, uint8_t{0});
+      const uint32_t q0 = qc_roff[rb];
+      const uint32_t q1 = qc_roff[rb + 1];
+      for (uint32_t q = q0; q < q1; ++q)
+      {
+        const uint8_t* col_bits = hard + static_cast<std::size_t>(qc_cols[q]) * zb;
+        const std::size_t sh = static_cast<std::size_t>(qc_shifts[q]) * B;
+        const std::size_t tail = zb - sh;
+        for (std::size_t t = 0; t < tail; ++t)
+        {
+          syn[t] = static_cast<uint8_t>(syn[t] ^ col_bits[sh + t]);
+        }
+        for (std::size_t t = 0; t < sh; ++t)
+        {
+          syn[tail + t] = static_cast<uint8_t>(syn[tail + t] ^ col_bits[t]);
+        }
+      }
+      for (std::size_t zi = 0; zi < m_z; ++zi)
+      {
+        const uint8_t* row = syn + zi * B;
+        for (std::size_t b = 0; b < B; ++b)
+        {
+          bad[b] = static_cast<uint8_t>(bad[b] | row[b]);
+        }
+      }
+    }
+  }
+
   [[nodiscard]] auto check_qc_syndrome(const qc_ldpc_code_t& code) noexcept -> bool
   {
     const std::size_t base_rows = code.base_rows();
@@ -871,6 +1110,12 @@ private:
   std::size_t m_codeword_size = 0;
   std::size_t m_num_checks = 0;
   std::size_t m_z = 0;
+  aligned_buffer_t<float> m_bpost;
+  aligned_buffer_t<float> m_bc2v;
+  aligned_buffer_t<float> m_bqc_rot;
+  aligned_buffer_t<uint8_t> m_bhard;
+  aligned_buffer_t<uint8_t> m_bqc_syn;
+  bool m_batch_ready = false;
   bool m_valid = false;
 };
 

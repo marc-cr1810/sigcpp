@@ -174,6 +174,74 @@ auto fft_stockham_l1(
     std::size_t next_stride,
     bool inverse) noexcept -> void;
 
+// Inter-frame batch polar kernels. The batch decoder interleaves `batch`
+// independent codewords, element `j` of frame `b` at `j * batch + b`, so lane `b`
+// of every vector operation belongs to codeword `b`. The tree butterflies reuse
+// the single-frame kernels above with `half * batch`; these cover the node types
+// whose result is per frame rather than per element.
+
+// Hard decision over a whole interleaved node: psum[i] = signbit(llr[i]).
+auto polar_batch_hard(
+    const float* llr,
+    uint8_t* psum,
+    std::size_t count) noexcept -> void;
+
+// Per-frame LLR sum over an interleaved node (Repetition node decision under SC).
+auto polar_batch_llr_sum(
+    const float* llr,
+    std::size_t len,
+    std::size_t batch,
+    float* sums) noexcept -> void;
+
+// Interleaved single-parity-check node: hard decisions, plus each frame's parity
+// and the index of its least reliable position. `batch` must be at most 16.
+auto polar_batch_spc(
+    const float* llr,
+    uint8_t* psum,
+    std::size_t len,
+    std::size_t batch,
+    uint8_t* parity,
+    uint32_t* argmin) noexcept -> void;
+
+// Inter-frame batch BCJR for the LTE 8-state turbo constituent code. `sys`,
+// `apriori`, `par`, `ext_out` and `app_out` hold `k * batch` floats with frame
+// `b` of symbol `i` at `i * batch + b`; `tail6` holds `6 * batch` the same way.
+// `alpha_scratch` needs `(k + 1) * 8 * batch` floats. `batch` must be at most 16.
+//
+// The single-frame kernel spends the eight lanes on trellis states, which fills
+// the register but leaves the serial recursion latency-bound. Spending them on
+// independent frames makes the eight state updates of a step independent of one
+// another, and removes every cross-lane permute and horizontal reduction.
+auto turbo_lte_siso_batch_f32(
+    const float* sys,
+    const float* apriori,
+    const float* par,
+    const float* tail6,
+    std::size_t k,
+    std::size_t batch,
+    float ext_scale,
+    bool exact_log_map,
+    float* alpha_scratch,
+    float* ext_out,
+    float* app_out) noexcept -> void;
+
+// Transpose `rows` frames of `n` LLRs into the batch layout, element `j` of
+// frame `b` landing at `j * batch + b`. Lanes at or past `rows` are zeroed.
+auto polar_batch_interleave(
+    const float* src,
+    std::size_t src_stride,
+    float* dst,
+    std::size_t n,
+    std::size_t batch,
+    std::size_t rows) noexcept -> void;
+
+// Arikan transform `F^{\otimes log2(n)}` over an interleaved batch of `batch`
+// frames of `n` 0/1 bytes each (`n` a power of two).
+auto polar_batch_transform(
+    uint8_t* bits,
+    std::size_t n,
+    std::size_t batch) noexcept -> void;
+
 // Vectorized horizontal QC-LDPC base-row update over all `z` expansion checks simultaneously.
 // `post_rot` and `c2v_base` each contain `deg * z` contiguous floats in `[edge_j][check_z]` layout;
 // on entry `post_rot` holds rotated posterior LLRs and on exit holds updated posterior LLRs.

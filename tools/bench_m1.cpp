@@ -409,6 +409,143 @@ auto main() -> int
     std::printf("Polar-256 SC(L=1): %8.1f info Mbps | CA-SCL(L=8): %8.1f info Mbps\n", sc_mbps, scl8_mbps);
   }
 
+  std::printf("\nsigcpp Inter-Frame Batch Decoders (frames in vector lanes, info Mbps)\n");
+  std::printf("--------------------------------------------------------------------------------\n");
+  {
+    (void)simd::reset_arch();
+    constexpr std::size_t FRAMES = 64;
+
+    // Polar SC, N=256 K=128.
+    {
+      constexpr std::size_t PN = 256;
+      constexpr std::size_t PK = 128;
+      polar_code_t code(PN, PK, polar_crc_e::crc11);
+      polar_decoder_t dec(code, 8);
+      aligned_buffer_t<uint8_t> info(PK, 0U);
+      aligned_buffer_t<uint8_t> cw(PN);
+      aligned_buffer_t<float> llrs(FRAMES * PN);
+      aligned_buffer_t<uint8_t> out(FRAMES * PK);
+      for (std::size_t i = 0; i < PK; ++i)
+      {
+        info[i] = static_cast<uint8_t>((i * 7U + 3U) & 1U);
+      }
+      (void)code.encode(info.span(), cw.span());
+      for (std::size_t f = 0; f < FRAMES; ++f)
+      {
+        for (std::size_t j = 0; j < PN; ++j)
+        {
+          llrs[f * PN + j] = (cw[j] != 0U) ? -4.0f : 4.0f;
+        }
+        llrs[f * PN + (17 + f) % PN] = -llrs[f * PN + (17 + f) % PN];
+        llrs[f * PN + (93 + f) % PN] = -llrs[f * PN + (93 + f) % PN];
+      }
+      const double one = measure_msps(FRAMES * PK, 60, [&]()
+                                      {
+                                        for (std::size_t f = 0; f < FRAMES; ++f)
+                                        {
+                                          (void)dec.decode(code, llrs.span().subspan(f * PN, PN), out.span().subspan(f * PK, PK), 1);
+                                        }
+                                        sink += static_cast<float>(out[0]);
+                                      });
+      const double bat = measure_msps(FRAMES * PK, 60, [&]()
+                                      {
+                                        (void)dec.decode_batch(code, llrs.span(), out.span(), FRAMES);
+                                        sink += static_cast<float>(out[0]);
+                                      });
+      std::printf("Polar-256 SC   per-frame %8.1f | batch(8) %8.1f  (%.2fx)\n", one, bat, bat / one);
+    }
+
+    // QC-LDPC 802.11n N=648 R=1/2, z=27.
+    {
+      qc_ldpc_code_t code;
+      (void)code.configure_ieee80211_n648(wlan_ldpc_rate_e::r1_2);
+      ldpc_decoder_t dec;
+      (void)dec.configure(code, /*enable_batch=*/true);
+      const std::size_t n = code.codeword_size();
+      const std::size_t k = code.info_size();
+      aligned_buffer_t<uint8_t> info(k, 0U);
+      aligned_buffer_t<uint8_t> cw(n);
+      aligned_buffer_t<float> llrs(FRAMES * n);
+      aligned_buffer_t<uint8_t> out(FRAMES * k);
+      for (std::size_t i = 0; i < k; ++i)
+      {
+        info[i] = static_cast<uint8_t>((i * 5U + 1U) & 1U);
+      }
+      (void)code.encode(info.span(), cw.span());
+      for (std::size_t f = 0; f < FRAMES; ++f)
+      {
+        for (std::size_t j = 0; j < n; ++j)
+        {
+          llrs[f * n + j] = (cw[j] != 0U) ? -3.0f : 3.0f;
+        }
+        for (std::size_t e = 0; e < 12; ++e)
+        {
+          const std::size_t idx = f * n + (e * 53 + f * 7) % n;
+          llrs[idx] = -llrs[idx];
+        }
+      }
+      const double one = measure_msps(FRAMES * k, 30, [&]()
+                                      {
+                                        for (std::size_t f = 0; f < FRAMES; ++f)
+                                        {
+                                          (void)dec.decode(code, llrs.span().subspan(f * n, n), out.span().subspan(f * k, k), 15, 0.75f);
+                                        }
+                                        sink += static_cast<float>(out[0]);
+                                      });
+      const double bat = measure_msps(FRAMES * k, 30, [&]()
+                                      {
+                                        (void)dec.decode_batch(code, llrs.span(), out.span(), FRAMES, 15, 0.75f);
+                                        sink += static_cast<float>(out[0]);
+                                      });
+      std::printf("LDPC-648 r1/2  per-frame %8.1f | batch(8) %8.1f  (%.2fx)\n", one, bat, bat / one);
+    }
+
+    // LTE turbo K=512, 6 iterations.
+    {
+      turbo_encoder_t enc;
+      (void)enc.configure_lte(512);
+      turbo_decoder_t dec;
+      (void)dec.configure_lte(512, /*enable_batch=*/true);
+      const std::size_t k = dec.block_size();
+      const std::size_t n = dec.coded_size();
+      aligned_buffer_t<uint8_t> info(k, 0U);
+      aligned_buffer_t<uint8_t> coded(n);
+      aligned_buffer_t<float> llrs(FRAMES * n);
+      aligned_buffer_t<uint8_t> out(FRAMES * k);
+      for (std::size_t i = 0; i < k; ++i)
+      {
+        info[i] = static_cast<uint8_t>((i * 3U + 2U) & 1U);
+      }
+      (void)enc.encode(info.span(), coded.span());
+      for (std::size_t f = 0; f < FRAMES; ++f)
+      {
+        for (std::size_t j = 0; j < n; ++j)
+        {
+          llrs[f * n + j] = (coded[j] != 0U) ? -2.5f : 2.5f;
+        }
+        for (std::size_t e = 0; e < 20; ++e)
+        {
+          const std::size_t idx = f * n + (e * 71 + f * 11) % n;
+          llrs[idx] = -llrs[idx];
+        }
+      }
+      const double one = measure_msps(FRAMES * k, 20, [&]()
+                                      {
+                                        for (std::size_t f = 0; f < FRAMES; ++f)
+                                        {
+                                          (void)dec.decode(llrs.span().subspan(f * n, n), out.span().subspan(f * k, k), 6);
+                                        }
+                                        sink += static_cast<float>(out[0]);
+                                      });
+      const double bat = measure_msps(FRAMES * k, 20, [&]()
+                                      {
+                                        (void)dec.decode_batch(llrs.span(), out.span(), FRAMES, 6);
+                                        sink += static_cast<float>(out[0]);
+                                      });
+      std::printf("Turbo-512 i=6  per-frame %8.1f | batch(8) %8.1f  (%.2fx)\n", one, bat, bat / one);
+    }
+  }
+
   std::printf("\nsigcpp Layer 2 Pipelines & Layer 3 Double-Mapped VM Ring Throughput\n");
   std::printf("--------------------------------------------------------------------------------\n");
   {

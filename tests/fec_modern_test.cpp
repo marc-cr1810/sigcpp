@@ -389,3 +389,174 @@ TEST_CASE("CRC-Aided Successive Cancellation List (CA-SCL) Polar codec outperfor
   REQUIRE(scl8_bit_errors == 0U);
   REQUIRE(scl8_bit_errors <= sc_bit_errors);
 }
+
+TEST_CASE("Inter-frame batch decoders reproduce per-frame output bit for bit on every ISA with zero allocations", "[fec][batch]")
+{
+  // `decode_batch` interleaves independent codewords so that a vector lane is a
+  // frame rather than an element of one frame. That is purely a data-layout
+  // change, so each batch path must agree with its single-frame counterpart on
+  // every bit, on every ISA, and still allocate nothing.
+  constexpr std::size_t FRAMES = 19;  // deliberately not a multiple of 8
+
+  SECTION("polar SC")
+  {
+    constexpr std::size_t N = 256;
+    constexpr std::size_t K = 128;
+    polar_code_t code(N, K, polar_crc_e::crc11, /*design_snr_db=*/2.5);
+    polar_decoder_t dec(code, /*max_list_size=*/8);
+    REQUIRE(code.valid());
+    REQUIRE(dec.valid());
+
+    prng_t rng(90125);
+    std::size_t uncoded_errs = 0;
+    aligned_buffer_t<uint8_t> info(FRAMES * K);
+    aligned_buffer_t<uint8_t> cw(N);
+    aligned_buffer_t<float> llrs(FRAMES * N);
+    for (std::size_t f = 0; f < FRAMES; ++f)
+    {
+      for (std::size_t i = 0; i < K; ++i)
+      {
+        info[f * K + i] = static_cast<uint8_t>(rng.next_u64() & 1U);
+      }
+      REQUIRE(code.encode(info.span().subspan(f * K, K), cw.span()).has_value());
+      for (std::size_t j = 0; j < N; ++j)
+      {
+        const float x = cw[j] != 0U ? -1.0f : 1.0f;
+        llrs[f * N + j] = 2.0f * (x + 1.05f * rng.complex_normal_unit<float>().real());
+        uncoded_errs += ((llrs[f * N + j] < 0.0f ? 1U : 0U) != cw[j]) ? 1U : 0U;
+      }
+    }
+
+    // Guards against the comparison going vacuous: the channel must be noisy
+    // enough that the decoders have real work to do.
+    REQUIRE(uncoded_errs > 100U);
+
+    aligned_buffer_t<uint8_t> ref(FRAMES * K);
+    aligned_buffer_t<uint8_t> bat(FRAMES * K);
+    for (const auto arch : simd::supported_archs())
+    {
+      (void)simd::select_arch(arch);
+      for (std::size_t f = 0; f < FRAMES; ++f)
+      {
+        const auto st = dec.decode(code, llrs.span().subspan(f * N, N), ref.span().subspan(f * K, K), /*list_size=*/1);
+        REQUIRE(st.has_value());
+      }
+
+      test::alloc_guard_t guard;
+      const auto got = dec.decode_batch(code, llrs.span(), bat.span(), FRAMES);
+      REQUIRE(guard.allocations() == 0U);
+      REQUIRE(got.has_value());
+      for (std::size_t i = 0; i < FRAMES * K; ++i)
+      {
+        REQUIRE(bat[i] == ref[i]);
+      }
+    }
+    (void)simd::reset_arch();
+  }
+
+  SECTION("QC-LDPC layered min-sum")
+  {
+    qc_ldpc_code_t code;
+    REQUIRE(code.configure_ieee80211_n648(wlan_ldpc_rate_e::r1_2).has_value());
+    ldpc_decoder_t dec;
+    REQUIRE(dec.configure(code, /*enable_batch=*/true).has_value());
+    const std::size_t n = code.codeword_size();
+    const std::size_t k = code.info_size();
+
+    prng_t rng(4711);
+    std::size_t uncoded_errs = 0;
+    aligned_buffer_t<uint8_t> info(FRAMES * k);
+    aligned_buffer_t<uint8_t> cw(n);
+    aligned_buffer_t<float> llrs(FRAMES * n);
+    for (std::size_t f = 0; f < FRAMES; ++f)
+    {
+      for (std::size_t i = 0; i < k; ++i)
+      {
+        info[f * k + i] = static_cast<uint8_t>(rng.next_u64() & 1U);
+      }
+      REQUIRE(code.encode(info.span().subspan(f * k, k), cw.span()).has_value());
+      for (std::size_t j = 0; j < n; ++j)
+      {
+        const float x = cw[j] != 0U ? -1.0f : 1.0f;
+        llrs[f * n + j] = 2.0f * (x + 0.98f * rng.complex_normal_unit<float>().real());
+        uncoded_errs += ((llrs[f * n + j] < 0.0f ? 1U : 0U) != cw[j]) ? 1U : 0U;
+      }
+    }
+    REQUIRE(uncoded_errs > 100U);
+
+    aligned_buffer_t<uint8_t> ref(FRAMES * k);
+    aligned_buffer_t<uint8_t> bat(FRAMES * k);
+    for (const auto arch : simd::supported_archs())
+    {
+      (void)simd::select_arch(arch);
+      for (std::size_t f = 0; f < FRAMES; ++f)
+      {
+        const auto st = dec.decode(code, llrs.span().subspan(f * n, n), ref.span().subspan(f * k, k), 15, 0.75f);
+        REQUIRE(st.has_value());
+      }
+
+      test::alloc_guard_t guard;
+      const auto got = dec.decode_batch(code, llrs.span(), bat.span(), FRAMES, 15, 0.75f);
+      REQUIRE(guard.allocations() == 0U);
+      REQUIRE(got.has_value());
+      for (std::size_t i = 0; i < FRAMES * k; ++i)
+      {
+        REQUIRE(bat[i] == ref[i]);
+      }
+    }
+    (void)simd::reset_arch();
+  }
+
+  SECTION("LTE turbo BCJR")
+  {
+    turbo_encoder_t enc;
+    REQUIRE(enc.configure_lte(512).has_value());
+    turbo_decoder_t dec;
+    REQUIRE(dec.configure_lte(512, /*enable_batch=*/true).has_value());
+    const std::size_t k = dec.block_size();
+    const std::size_t n = dec.coded_size();
+
+    prng_t rng(10203);
+    std::size_t uncoded_errs = 0;
+    aligned_buffer_t<uint8_t> info(FRAMES * k);
+    aligned_buffer_t<uint8_t> coded(n);
+    aligned_buffer_t<float> llrs(FRAMES * n);
+    for (std::size_t f = 0; f < FRAMES; ++f)
+    {
+      for (std::size_t i = 0; i < k; ++i)
+      {
+        info[f * k + i] = static_cast<uint8_t>(rng.next_u64() & 1U);
+      }
+      REQUIRE(enc.encode(info.span().subspan(f * k, k), coded.span()).has_value());
+      for (std::size_t j = 0; j < n; ++j)
+      {
+        const float x = coded[j] != 0U ? -1.0f : 1.0f;
+        llrs[f * n + j] = 2.0f * (x + 1.25f * rng.complex_normal_unit<float>().real());
+        uncoded_errs += ((llrs[f * n + j] < 0.0f ? 1U : 0U) != coded[j]) ? 1U : 0U;
+      }
+    }
+    REQUIRE(uncoded_errs > 100U);
+
+    aligned_buffer_t<uint8_t> ref(FRAMES * k);
+    aligned_buffer_t<uint8_t> bat(FRAMES * k);
+    for (const auto arch : simd::supported_archs())
+    {
+      (void)simd::select_arch(arch);
+      for (std::size_t f = 0; f < FRAMES; ++f)
+      {
+        const auto st = dec.decode(llrs.span().subspan(f * n, n), ref.span().subspan(f * k, k), /*max_iterations=*/6);
+        REQUIRE(st.has_value());
+      }
+
+      test::alloc_guard_t guard;
+      const auto got = dec.decode_batch(llrs.span(), bat.span(), FRAMES, /*max_iterations=*/6);
+      REQUIRE(guard.allocations() == 0U);
+      REQUIRE(got.has_value());
+      for (std::size_t i = 0; i < FRAMES * k; ++i)
+      {
+        REQUIRE(bat[i] == ref[i]);
+      }
+    }
+    (void)simd::reset_arch();
+  }
+}

@@ -438,6 +438,9 @@ public:
   // Maximum Fast-SSCL split count per Rate-1 / SPC node (covers `L` up to 32).
   static constexpr std::size_t MAX_SPLITS = 5;
 
+  // Codewords decoded per vector lane set by `decode_batch`.
+  static constexpr std::size_t BATCH_FRAMES = 8;
+
   polar_decoder_t() noexcept = default;
 
   polar_decoder_t(const polar_code_t& code, std::size_t max_list_size = 8) noexcept
@@ -481,7 +484,9 @@ public:
         !m_mag.resize(n) ||
         !m_xhat.resize(n) ||
         !m_cand_extract.resize(n) ||
-        !m_f32_scratch.resize(n))
+        !m_f32_scratch.resize(n) ||
+        !m_bllr.resize(2 * n * BATCH_FRAMES, 0.0f) ||
+        !m_bpsum.resize(2 * n * BATCH_FRAMES, 0U))
     {
       return std::unexpected(error_e::out_of_memory);
     }
@@ -584,7 +589,171 @@ public:
     return decode(code, m_f32_scratch.span(), info_out, list_size);
   }
 
+  // ---- Inter-frame batch decoding -------------------------------------------
+  //
+  // Successive-cancellation decode of `frames` independent codewords of the same
+  // code. The LLR and partial-sum trees are interleaved by frame -- element `j`
+  // of frame `b` lives at `j * BATCH_FRAMES + b` -- so lane `b` of every vector
+  // operation belongs to codeword `b`. Two things follow: the butterflies run
+  // `half * BATCH_FRAMES` wide, and even a one-element node fills a vector,
+  // where the single-frame decoder has to fall back to scalar code near the
+  // leaves. This is the throughput path for BER simulation and multi-packet
+  // frames; the tree is walked once per group of `BATCH_FRAMES`, so latency is
+  // that of a whole group. List decoding branches per frame and is deliberately
+  // not batched -- call `decode()` in a loop when `list_size > 1`.
+  //
+  // `codeword_llrs` holds `frames * N` LLRs frame-major, `info_out` takes
+  // `frames * K` bits frame-major, and `crc_out`, if given, one flag per frame.
+  // Returns how many frames passed CRC. Zero heap allocations.
+  [[nodiscard]] auto decode_batch(
+      const polar_code_t& code,
+      std::span<const float> codeword_llrs,
+      std::span<uint8_t> info_out,
+      std::size_t frames,
+      std::span<uint8_t> crc_out = {}) noexcept -> result_t<std::size_t>
+  {
+    if (!m_valid || !code.valid() || code.codeword_size() != m_n)
+    {
+      return std::unexpected(error_e::invalid_argument);
+    }
+    const std::size_t k_info = code.info_size();
+    if (codeword_llrs.size() < frames * m_n || info_out.size() < frames * k_info)
+    {
+      return std::unexpected(error_e::buffer_too_small);
+    }
+
+    const auto unfrozen = code.unfrozen_indices();
+    const std::size_t k_total = code.unfrozen_size();
+    std::size_t crc_passed = 0;
+
+    for (std::size_t f0 = 0; f0 < frames; f0 += BATCH_FRAMES)
+    {
+      const std::size_t nb = std::min(BATCH_FRAMES, frames - f0);
+
+      // Interleave the group's LLRs. Lanes past `nb` are zeroed, which is a
+      // legal (maximally uncertain) LLR, so a short tail costs no branches
+      // anywhere below this point.
+      simd::polar_batch_interleave(
+          codeword_llrs.data() + f0 * m_n, m_n, batch_llr(m_n), m_n, BATCH_FRAMES, nb);
+
+      decode_batch_subtree(code, /*base_idx=*/0, /*len=*/m_n);
+
+      // `F^{\otimes n}` is self-inverse over GF(2), so one transform of the
+      // codeword estimates recovers `u` -- and interleaved it is one vectorized
+      // pass for the whole group, after which only the `K` unfrozen coordinates
+      // need de-interleaving per frame instead of all `N`.
+      uint8_t* est = batch_psum(m_n);
+      simd::polar_batch_transform(est, m_n, BATCH_FRAMES);
+      for (std::size_t b = 0; b < nb; ++b)
+      {
+        for (std::size_t j = 0; j < k_total; ++j)
+        {
+          m_cand_extract[j] = est[unfrozen[j] * BATCH_FRAMES + b];
+        }
+        const bool ok = code.check_crc(std::span<const uint8_t>{m_cand_extract.data(), k_total});
+        crc_passed += ok ? 1U : 0U;
+        if (f0 + b < crc_out.size())
+        {
+          crc_out[f0 + b] = ok ? uint8_t{1} : uint8_t{0};
+        }
+        std::copy_n(m_cand_extract.data(), k_info, info_out.data() + (f0 + b) * k_info);
+      }
+    }
+
+    return crc_passed;
+  }
+
 private:
+  // ---- Interleaved batch tree -----------------------------------------------
+  //
+  // One buffer per decoder, levels laid end to end: level `d` holds
+  // `(N >> d) * BATCH_FRAMES` elements, so the level holding `len` starts at
+  // `BATCH_FRAMES * (2N - 2 * len)`. Every offset is a multiple of
+  // `2 * BATCH_FRAMES`, keeping each level vector-aligned.
+
+  [[nodiscard]] SIG_ALWAYS_INLINE auto batch_llr(std::size_t len) noexcept -> float*
+  {
+    return m_bllr.data() + BATCH_FRAMES * 2 * (m_n - len);
+  }
+
+  [[nodiscard]] SIG_ALWAYS_INLINE auto batch_psum(std::size_t len) noexcept -> uint8_t*
+  {
+    return m_bpsum.data() + BATCH_FRAMES * 2 * (m_n - len);
+  }
+
+  auto decode_batch_subtree(
+      const polar_code_t& code,
+      std::size_t base_idx,
+      std::size_t len) noexcept -> void
+  {
+    const std::size_t n_frozen = code.frozen_count(base_idx, len);
+    const std::size_t wide = len * BATCH_FRAMES;
+
+    // Rate-0: every leaf frozen to 0, and SC keeps no path metric to penalize.
+    if (n_frozen == len)
+    {
+      std::fill_n(batch_psum(len), wide, uint8_t{0});
+      return;
+    }
+
+    // Repetition (and the unfrozen leaf, `len == 1`): under SC the decision is
+    // the sign of the node's LLR sum, since `p1 - p0 = sum_j llr[j]`.
+    if (n_frozen == len - 1 && code.frozen_mask()[base_idx + len - 1] == 0U)
+    {
+      std::array<float, BATCH_FRAMES> sums{};
+      simd::polar_batch_llr_sum(batch_llr(len), len, BATCH_FRAMES, sums.data());
+      std::array<uint8_t, BATCH_FRAMES> bits{};
+      for (std::size_t b = 0; b < BATCH_FRAMES; ++b)
+      {
+        bits[b] = static_cast<uint8_t>(sums[b] < 0.0f ? 1U : 0U);
+      }
+      uint8_t* ps = batch_psum(len);
+      for (std::size_t j = 0; j < len; ++j)
+      {
+        std::copy_n(bits.data(), BATCH_FRAMES, ps + j * BATCH_FRAMES);
+      }
+      return;
+    }
+
+    // Rate-1: hard decisions, nothing to check.
+    if (n_frozen == 0)
+    {
+      simd::polar_batch_hard(batch_llr(len), batch_psum(len), wide);
+      return;
+    }
+
+    // SPC: hard decisions, then each frame flips its own least reliable
+    // position if its own parity came out wrong.
+    if (n_frozen == 1 && code.frozen_mask()[base_idx] == 1U)
+    {
+      std::array<uint8_t, BATCH_FRAMES> parity{};
+      std::array<uint32_t, BATCH_FRAMES> argmin{};
+      uint8_t* ps = batch_psum(len);
+      simd::polar_batch_spc(batch_llr(len), ps, len, BATCH_FRAMES, parity.data(), argmin.data());
+      for (std::size_t b = 0; b < BATCH_FRAMES; ++b)
+      {
+        ps[static_cast<std::size_t>(argmin[b]) * BATCH_FRAMES + b] ^= parity[b];
+      }
+      return;
+    }
+
+    // Interior node. Because frames are the minor axis, the butterflies are the
+    // single-frame kernels run `half * BATCH_FRAMES` wide.
+    const std::size_t half = len >> 1;
+    const std::size_t hw = half * BATCH_FRAMES;
+    const float* p_llr = batch_llr(len);
+    float* c_llr = batch_llr(half);
+
+    simd::polar_f_minsum(p_llr, c_llr, hw, hw);
+    decode_batch_subtree(code, base_idx, half);
+
+    uint8_t* p_psum = batch_psum(len);
+    simd::polar_g_step(p_llr, batch_psum(half), c_llr, p_psum, hw, hw);
+    decode_batch_subtree(code, base_idx + half, half);
+
+    simd::polar_psum_combine(batch_psum(half), p_psum, hw, hw);
+  }
+
   // ---- Pooled per-depth path memory -----------------------------------------
 
   [[nodiscard]] SIG_ALWAYS_INLINE auto level_of(std::size_t len) const noexcept -> std::size_t
@@ -1089,6 +1258,8 @@ private:
   aligned_buffer_t<uint8_t> m_xhat;
   aligned_buffer_t<uint8_t> m_cand_extract;
   aligned_buffer_t<float> m_f32_scratch;
+  aligned_buffer_t<float> m_bllr;
+  aligned_buffer_t<uint8_t> m_bpsum;
   std::array<float, MAX_LIST_LIMIT> m_pm{};
 
   std::array<std::size_t, MAX_LEVELS> m_level_off{};
