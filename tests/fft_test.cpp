@@ -163,6 +163,73 @@ TEST_CASE("fft_plan_t matches naive DFT oracle across power-of-2, Stockham 2-3-5
   (void)simd::reset_arch();
 }
 
+TEST_CASE("Bluestein plans honour scratch_size() on awkward lengths and match the internal-scratch path", "[fft][plan][bluestein]")
+{
+  // `bluestein_conv_size` picks the cyclic-convolution length M, which is no
+  // longer always a power of two. A 5-smooth M builds a *Stockham* sub-plan,
+  // and that sub-plan needs scratch of its own where a power-of-two sub-plan
+  // needed none -- so `scratch_size()` has to account for it. Getting this
+  // wrong does not throw: the sub-transform fails its size check, leaves the
+  // buffer untouched, and the plan returns plausible-looking garbage. Compare
+  // the `const` explicit-scratch path against the internal-scratch path and
+  // against the naive DFT, on lengths whose M is deliberately non-power-of-two.
+  constexpr std::array<std::size_t, 6> SIZES = {7, 448, 1008, 1344, 1400, 1009};
+
+  std::mt19937 rng(4242);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  for (const std::size_t n : SIZES)
+  {
+    const std::size_t conv_m = bluestein_conv_size(2 * n - 1);
+    INFO("n=" << n << " M=" << conv_m);
+    REQUIRE(conv_m >= 2 * n - 1);
+
+    aligned_buffer_t<std::complex<float>> in(n);
+    aligned_buffer_t<std::complex<float>> internal(n);
+    aligned_buffer_t<std::complex<float>> external(n);
+    aligned_buffer_t<std::complex<float>> rec(n);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      in[i] = {dist(rng), dist(rng)};
+    }
+
+    const fft_plan_t<float> plan(n);
+    REQUIRE(plan.valid());
+    REQUIRE(plan.scratch_size() >= conv_m);
+
+    aligned_buffer_t<std::complex<float>> scratch(plan.scratch_size());
+    REQUIRE(scratch.size() == plan.scratch_size());
+
+    {
+      test::alloc_guard_t guard;
+      REQUIRE(plan.forward(in.span(), external.span(), scratch.span()).has_value());
+      REQUIRE(plan.inverse(external.span(), rec.span(), scratch.span()).has_value());
+      REQUIRE(guard.allocations() == 0u);
+    }
+
+    fft_plan_t<float> owning(n);
+    REQUIRE(owning.valid());
+    REQUIRE(owning.forward(in.span(), internal.span()).has_value());
+
+    // One short scratch span must be rejected outright rather than silently
+    // producing a wrong transform.
+    aligned_buffer_t<std::complex<float>> too_small(plan.scratch_size() - 1);
+    REQUIRE_FALSE(plan.forward(in.span(), external.span(), too_small.span()).has_value());
+
+    const auto oracle = naive_dft(in.span(), false);
+    const float tol = 2e-4f * static_cast<float>(n);
+    for (std::size_t k = 0; k < n; ++k)
+    {
+      REQUIRE_THAT(external[k].real(), WithinAbs(internal[k].real(), tol));
+      REQUIRE_THAT(external[k].imag(), WithinAbs(internal[k].imag(), tol));
+      REQUIRE_THAT(external[k].real(), WithinAbs(static_cast<float>(oracle[k].real()), tol));
+      REQUIRE_THAT(external[k].imag(), WithinAbs(static_cast<float>(oracle[k].imag()), tol));
+      REQUIRE_THAT(rec[k].real(), WithinAbs(in[k].real(), 1e-4f));
+      REQUIRE_THAT(rec[k].imag(), WithinAbs(in[k].imag(), 1e-4f));
+    }
+  }
+}
+
 TEST_CASE("fft_plan_t preserves Parseval energy under ortho scaling and executes concurrently across threads", "[fft][threads]")
 {
   // 1200 subcarriers = 100 LTE / 5G NR resource blocks (2^4 * 3 * 5^2 Stockham).

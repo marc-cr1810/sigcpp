@@ -282,7 +282,12 @@ private:
   auto init_bluestein(std::size_t n) noexcept -> result_t<void>
   {
     m_mode = mode_e::bluestein;
-    const std::size_t conv_m = next_power_of_two(2 * n - 1);
+    // Bluestein needs *any* cyclic-convolution length M >= 2N - 1; nothing in the
+    // chirp construction below requires a power of two. `bluestein_conv_size`
+    // weighs the next power of two against the smallest 5-smooth length, which
+    // is often far shorter: N = 1400 convolves at M = 2880 rather than 4096,
+    // N = 2240 at 4500 rather than 8192.
+    const std::size_t conv_m = bluestein_conv_size(2 * n - 1);
     m_bluestein_m = conv_m;
 
     m_sub_fft = std::make_unique<fft_plan_t<T>>();
@@ -327,7 +332,10 @@ private:
       m_chirp_fft[i] *= inv_m;
     }
 
-    m_scratch_needed = conv_m;
+    // `conv_m` for the convolution buffer, plus whatever the sub-plan needs: a
+    // 5-smooth M selects a Stockham sub-plan, which (unlike the power-of-two
+    // plans this path used to build) requires 2*M scratch of its own.
+    m_scratch_needed = conv_m + m_sub_fft->scratch_size();
     if (!m_scratch.resize(m_scratch_needed))
     {
       return std::unexpected(error_e::out_of_memory);
@@ -365,7 +373,10 @@ private:
       exec_stockham(in, out.subspan(0, m_n), scratch, is_inverse);
       break;
     case mode_e::bluestein:
-      exec_bluestein(in, out.subspan(0, m_n), scratch.subspan(0, m_bluestein_m), is_inverse);
+      if (const auto r = exec_bluestein(in, out.subspan(0, m_n), scratch.subspan(0, m_scratch_needed), is_inverse); !r)
+      {
+        return r;
+      }
       break;
     }
 
@@ -706,22 +717,31 @@ private:
     }
   }
 
+  // `work` is the plan's full scratch: `m_bluestein_m` convolution elements
+  // followed by the sub-plan's own scratch requirement. The sub-plan is only a
+  // power-of-two (and so scratch-free) when `m_bluestein_m` happens to be one,
+  // so its scratch has to be handed in explicitly -- passing an empty span here
+  // makes the sub-transform fail its size check and leave `work` untouched,
+  // which turns into silently wrong output rather than an error.
   auto exec_bluestein(
       std::span<const std::complex<T>> in,
       std::span<std::complex<T>> out,
       std::span<std::complex<T>> work,
-      bool is_inverse) const noexcept -> void
+      bool is_inverse) const noexcept -> result_t<void>
   {
+    const auto conv = work.first(m_bluestein_m);
+    const auto sub_scratch = work.subspan(m_bluestein_m);
+
     // Inverse DFT via conj(DFT(conj(x))): keeps one pre-transformed forward chirp spectrum.
     if constexpr (std::is_same_v<T, float>)
     {
       if (!is_inverse)
       {
-        simd::complex_mul(in.first(m_n), m_chirp.span(), work.first(m_n));
+        simd::complex_mul(in.first(m_n), m_chirp.span(), conv.first(m_n));
       }
       else
       {
-        simd::complex_conj_mul(m_chirp.span(), in.first(m_n), work.first(m_n));
+        simd::complex_conj_mul(m_chirp.span(), in.first(m_n), conv.first(m_n));
       }
     }
     else
@@ -729,38 +749,44 @@ private:
       for (std::size_t k = 0; k < m_n; ++k)
       {
         const auto x = is_inverse ? std::conj(in[k]) : in[k];
-        work[k] = x * m_chirp[k];
+        conv[k] = x * m_chirp[k];
       }
     }
-    std::fill(work.begin() + static_cast<std::ptrdiff_t>(m_n), work.end(), std::complex<T>{T{0}, T{0}});
+    std::fill(conv.begin() + static_cast<std::ptrdiff_t>(m_n), conv.end(), std::complex<T>{T{0}, T{0}});
 
-    (void)m_sub_fft->forward(work, work, std::span<std::complex<T>>{}, fft_norm_e::none);
+    if (const auto r = m_sub_fft->forward(conv, conv, sub_scratch, fft_norm_e::none); !r)
+    {
+      return r;
+    }
 
     if constexpr (std::is_same_v<T, float>)
     {
-      simd::complex_mul(work, m_chirp_fft.span(), work);
+      simd::complex_mul(conv, m_chirp_fft.span(), conv);
     }
     else
     {
       for (std::size_t i = 0; i < m_bluestein_m; ++i)
       {
-        work[i] *= m_chirp_fft[i];
+        conv[i] *= m_chirp_fft[i];
       }
     }
 
-    (void)m_sub_fft->inverse(work, work, std::span<std::complex<T>>{}, fft_norm_e::none);
+    if (const auto r = m_sub_fft->inverse(conv, conv, sub_scratch, fft_norm_e::none); !r)
+    {
+      return r;
+    }
 
     if constexpr (std::is_same_v<T, float>)
     {
       if (!is_inverse)
       {
-        simd::complex_mul(work.first(m_n), m_chirp.span(), out.first(m_n));
+        simd::complex_mul(conv.first(m_n), m_chirp.span(), out.first(m_n));
       }
       else
       {
         for (std::size_t k = 0; k < m_n; ++k)
         {
-          out[k] = std::conj(work[k] * m_chirp[k]);
+          out[k] = std::conj(conv[k] * m_chirp[k]);
         }
       }
     }
@@ -768,10 +794,11 @@ private:
     {
       for (std::size_t k = 0; k < m_n; ++k)
       {
-        const auto y = work[k] * m_chirp[k];
+        const auto y = conv[k] * m_chirp[k];
         out[k] = is_inverse ? std::conj(y) : y;
       }
     }
+    return {};
   }
 
   std::size_t m_n = 0;
