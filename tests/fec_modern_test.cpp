@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 #include <catch2/catch_test_macros.hpp>
 
 #include "sig/fec.hpp"
@@ -124,47 +125,166 @@ TEST_CASE("SIMD Viterbi decoder matches scalar oracle across all ISAs, K=5..9, p
   }
 }
 
-TEST_CASE("LTE QPP parameter table matches 3GPP TS 36.212 Table 5.1.3-3 entry for entry", "[fec][turbo][qpp]")
+TEST_CASE("LTE QPP parameter table covers all 188 36.212 block sizes and every row is a valid permutation", "[fec][turbo][qpp]")
 {
-  // Transcribed independently of `lookup_lte_qpp`'s own table from the
-  // published 3GPP TS 36.212 Table 5.1.3-3 rows (cross-checked against the
-  // f1/f2 tables of an independent LTE implementation).
-  //
-  // This is a *known-answer* check, not a round-trip: a wrong (f1, f2) that
-  // happens to stay coprime with K still permutes [0, K) and still decodes
-  // under our own encoder, so only a comparison against the standard's
-  // numbers can catch a transcription slip. K = 1536 was (47, 96) -- the
-  // K = 3072 row -- which permuted 1512 of its 1536 positions differently
-  // from the standard while every self-consistency test passed.
-  struct spec_row_t
-  {
-    std::size_t k;
-    uint32_t f1;
-    uint32_t f2;
-  };
+  // The standard's K sequence: 40..512 step 8, 528..1024 step 16,
+  // 1056..2048 step 32, 2112..6144 step 64. 188 values.
+  std::vector<std::size_t> sizes;
+  for (std::size_t k = 40; k <= 512; k += 8) { sizes.push_back(k); }
+  for (std::size_t k = 528; k <= 1024; k += 16) { sizes.push_back(k); }
+  for (std::size_t k = 1056; k <= 2048; k += 32) { sizes.push_back(k); }
+  for (std::size_t k = 2112; k <= 6144; k += 64) { sizes.push_back(k); }
+  REQUIRE(sizes.size() == 188U);
 
-  static constexpr std::array<spec_row_t, 24> SPEC = {{
-      {40, 3, 10},    {48, 7, 12},    {56, 19, 42},   {64, 7, 16},
-      {72, 7, 18},    {80, 11, 20},   {88, 5, 22},    {96, 11, 24},
-      {104, 7, 26},   {112, 41, 84},  {120, 103, 90}, {128, 15, 32},
-      {192, 23, 48},  {256, 15, 32},  {320, 21, 120}, {384, 23, 48},
-      {512, 31, 64},  {768, 217, 48}, {1024, 31, 64}, {1536, 71, 48},
-      {2048, 31, 64}, {3072, 47, 96}, {4096, 31, 64}, {6144, 263, 480},
-  }};
-
-  for (const auto& row : SPEC)
+  SECTION("every standard block size resolves to its own row")
   {
-    const auto got = lookup_lte_qpp(row.k);
-    REQUIRE(got.has_value());
-    CHECK(got->block_size == row.k);
-    CHECK(got->f1 == row.f1);
-    CHECK(got->f2 == row.f2);
+    for (const std::size_t k : sizes)
+    {
+      INFO("K=" << k);
+      const auto p = lookup_lte_qpp(k);
+      REQUIRE(p.has_value());
+      CHECK(p->block_size == k);
+      CHECK(p->f1 > 0U);
+      CHECK(p->f2 > 0U);
+    }
   }
 
-  // Sizes the standard defines but this subset omits must fail the lookup
-  // rather than fall back on a neighbouring row's parameters.
-  CHECK_FALSE(lookup_lte_qpp(1056).has_value());
-  CHECK_FALSE(lookup_lte_qpp(6145).has_value());
+  SECTION("every row satisfies the QPP conditions and permutes [0, K) exactly")
+  {
+    // pi(i) = (f1*i + f2*i^2) mod K is a bijection iff gcd(f1, K) == 1 and
+    // every prime factor of K divides f2. Both are checked, and then the
+    // permutation is verified exhaustively -- a typo in f1 or f2 that breaks
+    // either property is caught here rather than showing up as a decode
+    // failure. (A typo that happens to preserve both is not: see the
+    // known-answer section below, and the comment on `lookup_lte_qpp`.)
+    for (const std::size_t k : sizes)
+    {
+      INFO("K=" << k);
+      const auto p = lookup_lte_qpp(k);
+      REQUIRE(p.has_value());
+
+      const auto gcd = [](std::size_t a, std::size_t b) noexcept
+      {
+        while (b != 0U) { const std::size_t t = a % b; a = b; b = t; }
+        return a;
+      };
+      CHECK(gcd(p->f1, k) == 1U);
+
+      std::size_t rem = k;
+      for (std::size_t prime = 2; prime * prime <= rem; ++prime)
+      {
+        if ((rem % prime) == 0U)
+        {
+          CHECK((p->f2 % prime) == 0U);
+          while ((rem % prime) == 0U) { rem /= prime; }
+        }
+      }
+      if (rem > 1U)
+      {
+        CHECK((p->f2 % rem) == 0U);
+      }
+
+      std::vector<uint8_t> seen(k, 0U);
+      const std::size_t f1 = p->f1;
+      const std::size_t f2 = p->f2;
+      for (std::size_t i = 0; i < k; ++i)
+      {
+        const std::size_t pi = (f1 * i + f2 * i * i) % k;
+        REQUIRE(seen[pi] == 0U);
+        seen[pi] = 1U;
+      }
+    }
+  }
+
+  SECTION("rows cross-checked against an independent implementation are exact")
+  {
+    // These 24 were read out of a second, unrelated LTE implementation's f1/f2
+    // tables and agree with this one exactly. The other 164 rows come from one
+    // source plus the structural checks above, so this is the subset with
+    // two-source agreement -- and it is the only kind of check that catches a
+    // wrong-but-still-valid row. K = 1536 was (47, 96), the K = 3072 row, which
+    // passes every structural test above while permuting 1512 of its 1536
+    // positions differently from the standard.
+    struct row_t { std::size_t k; uint32_t f1; uint32_t f2; };
+    static constexpr std::array<row_t, 24> PINNED = {{
+        {40, 3, 10},    {48, 7, 12},    {56, 19, 42},   {64, 7, 16},
+        {72, 7, 18},    {80, 11, 20},   {88, 5, 22},    {96, 11, 24},
+        {104, 7, 26},   {112, 41, 84},  {120, 103, 90}, {128, 15, 32},
+        {192, 23, 48},  {256, 15, 32},  {320, 21, 120}, {384, 23, 48},
+        {512, 31, 64},  {768, 217, 48}, {1024, 31, 64}, {1536, 71, 48},
+        {2048, 31, 64}, {3072, 47, 96}, {4096, 31, 64}, {6144, 263, 480},
+    }};
+    for (const auto& row : PINNED)
+    {
+      INFO("K=" << row.k);
+      const auto p = lookup_lte_qpp(row.k);
+      REQUIRE(p.has_value());
+      CHECK(p->f1 == row.f1);
+      CHECK(p->f2 == row.f2);
+    }
+  }
+
+  SECTION("sizes outside the standard's sequence are rejected, not rounded")
+  {
+    // Each of these sits inside a step region but off its grid, so an index
+    // computed without the stored-K comparison would hand back a neighbour's
+    // parameters.
+    for (const std::size_t k : {std::size_t{0}, std::size_t{8}, std::size_t{39},
+                                std::size_t{44}, std::size_t{520}, std::size_t{1040},
+                                std::size_t{2080}, std::size_t{6145}, std::size_t{8192}})
+    {
+      INFO("K=" << k);
+      CHECK_FALSE(lookup_lte_qpp(k).has_value());
+    }
+  }
+}
+
+TEST_CASE("LTE turbo codec round-trips block sizes that only the full QPP table reaches", "[fec][turbo][qpp]")
+{
+  // Before the table covered all 188 sizes, `turbo_encoder_t(K)` failed to
+  // configure for every K outside a 24-entry subset, which excluded most real
+  // LTE code block sizes. These are drawn from across the four step regions,
+  // and include the two rows whose f2 is an unusually large fraction of K
+  // (1504 -> f2 = 846, 1696 -> f2 = 954), since those are the rows a
+  // transcription error would most plausibly have mangled.
+  constexpr std::array<std::size_t, 8> SIZES = {136, 504, 1056, 1408, 1504, 1696, 2368, 5248};
+
+  prng_t rng(51213);
+  for (const std::size_t k : SIZES)
+  {
+    INFO("K=" << k);
+    turbo_encoder_t enc(k);
+    turbo_decoder_t dec(k);
+    REQUIRE(enc.valid());
+    REQUIRE(dec.valid());
+
+    const std::size_t coded_len = enc.coded_size();
+    REQUIRE(coded_len == 3 * k + 12);
+
+    aligned_buffer_t<uint8_t> tx(k);
+    aligned_buffer_t<uint8_t> coded(coded_len);
+    aligned_buffer_t<float> llrs(coded_len);
+    aligned_buffer_t<uint8_t> rx(k);
+    for (std::size_t i = 0; i < k; ++i)
+    {
+      tx[i] = static_cast<uint8_t>(rng.next_u64() & 1ULL);
+    }
+
+    REQUIRE(enc.encode(tx.span(), coded.span()).value() == coded_len);
+
+    // Clean channel: this is about the interleaver being a usable permutation at
+    // these sizes, not about noise performance.
+    for (std::size_t i = 0; i < coded_len; ++i)
+    {
+      llrs[i] = coded[i] != 0U ? -4.0f : 4.0f;
+    }
+
+    test::alloc_guard_t guard;
+    const auto st = dec.decode(llrs.span(), rx.span(), 4, false);
+    REQUIRE(guard.allocations() == 0U);
+    REQUIRE(st.has_value());
+    CHECK(count_bit_errors(tx.span(), rx.span()) == 0U);
+  }
 }
 
 TEST_CASE("3GPP LTE QPP BCJR Turbo codec achieves near-capacity waterfall recovery with zero heap allocations", "[fec][turbo]")
