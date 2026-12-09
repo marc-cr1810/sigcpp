@@ -996,3 +996,347 @@ TEST_CASE("Inter-frame batch decoders reproduce per-frame output bit for bit on 
     (void)simd::reset_arch();
   }
 }
+
+TEST_CASE("LTE rate matching follows 36.212 5.1.4.1 and dematching inverts it", "[fec][turbo][ratematch]")
+{
+  // The circular buffer is built from the spec's clause text, cross-checked
+  // against a published MATLAB implementation of the same clause. What this
+  // test can still catch on its own is a structural misreading: a permutation
+  // that drops or duplicates a bit, a starting point off the column grid, or a
+  // dematcher that does not land where the matcher read.
+  SECTION("buffer geometry matches the clause for every standard block size")
+  {
+    for (std::size_t k = 40; k <= 6144; k += 8)
+    {
+      if (!lookup_lte_qpp(k))
+      {
+        continue;
+      }
+      lte_rate_matcher_t rm;
+      REQUIRE(rm.configure(k).has_value());
+
+      const std::size_t d = k + 4;
+      // Step (2): R is the smallest row count that fits D in 32 columns.
+      REQUIRE(rm.rows() * 32U >= d);
+      REQUIRE((rm.rows() - 1U) * 32U < d);
+      REQUIRE(rm.interleaved_size() == rm.rows() * 32U);
+      REQUIRE(rm.buffer_size() == 3U * rm.interleaved_size());
+      REQUIRE(rm.coded_size() == 3U * k + 12U);
+      REQUIRE(rm.payload_size() == 3U * d);
+
+      // Every real codeword bit appears exactly once in the buffer, and the
+      // dummy count is exactly 3 * N_D. This is the property a transposed index
+      // or an off-by-one in the stream-2 rotation breaks.
+      std::vector<int> seen(rm.coded_size(), 0);
+      std::size_t dummies = 0;
+      for (const int32_t pos : rm.map())
+      {
+        if (pos < 0)
+        {
+          ++dummies;
+          continue;
+        }
+        REQUIRE(static_cast<std::size_t>(pos) < rm.coded_size());
+        ++seen[static_cast<std::size_t>(pos)];
+      }
+      REQUIRE(dummies == 3U * (rm.interleaved_size() - d));
+      for (const int count : seen)
+      {
+        REQUIRE(count == 1);
+      }
+    }
+  }
+
+  SECTION("starting points sit on the column grid and are pinned by hand")
+  {
+    // k_0 = R * (2 * ceil(N_cb / (8R)) * rv + 2). At K = 40: D = 44, R = 2,
+    // K_Pi = 64, K_w = 192, so ceil(192 / 16) = 12 and k_0 is 4, 52, 100, 148.
+    lte_rate_matcher_t rm40;
+    REQUIRE(rm40.configure(40).has_value());
+    REQUIRE(rm40.rows() == 2U);
+    REQUIRE(rm40.interleaved_size() == 64U);
+    REQUIRE(rm40.buffer_size() == 192U);
+    REQUIRE(rm40.starting_point(0) == 4U);
+    REQUIRE(rm40.starting_point(1) == 52U);
+    REQUIRE(rm40.starting_point(2) == 100U);
+    REQUIRE(rm40.starting_point(3) == 148U);
+
+    // At K = 6144: D = 6148, R = 193, K_Pi = 6176, K_w = 18528. Here
+    // 8R = 1544 divides K_w exactly, 1544 * 12 = 18528, so the ceiling is 12
+    // rather than 13 and k_0 = 193 * (24 rv + 2).
+    lte_rate_matcher_t rm6144;
+    REQUIRE(rm6144.configure(6144).has_value());
+    REQUIRE(rm6144.rows() == 193U);
+    REQUIRE(rm6144.buffer_size() == 18528U);
+    REQUIRE(rm6144.starting_point(0) == 386U);
+    REQUIRE(rm6144.starting_point(1) == 5018U);
+    for (std::size_t rv = 0; rv < 4U; ++rv)
+    {
+      REQUIRE(rm6144.starting_point(rv) == 193U * (24U * rv + 2U));
+      // Every starting point is a multiple of R, which is what makes a
+      // retransmission begin on a column boundary.
+      REQUIRE(rm6144.starting_point(rv) % rm6144.rows() == 0U);
+    }
+  }
+
+  SECTION("reading the whole payload from rv 0 is a permutation of the codeword")
+  {
+    constexpr std::size_t K = 512;
+    lte_rate_matcher_t rm;
+    REQUIRE(rm.configure(K).has_value());
+
+    // A codeword of distinct values, so the output reveals the mapping.
+    aligned_buffer_t<uint8_t> coded(rm.coded_size());
+    prng_t rng(0x5A7Eu);
+    for (std::size_t i = 0; i < coded.size(); ++i)
+    {
+      coded[i] = static_cast<uint8_t>(rng.next_u64() & 1U);
+    }
+
+    aligned_buffer_t<uint8_t> e(rm.payload_size());
+    REQUIRE(rm.match(coded.span(), e.span(), 0).has_value());
+
+    // Dematching ±1 soft values must put every bit back where it came from, so
+    // the recovered sign pattern reproduces the codeword exactly with no
+    // position left at zero.
+    aligned_buffer_t<float> soft(e.size());
+    for (std::size_t i = 0; i < e.size(); ++i)
+    {
+      soft[i] = e[i] != 0U ? -1.0f : 1.0f;
+    }
+    aligned_buffer_t<float> llrs(rm.coded_size());
+    REQUIRE(rm.dematch(soft.span(), llrs.span(), 0).has_value());
+    for (std::size_t i = 0; i < rm.coded_size(); ++i)
+    {
+      REQUIRE(llrs[i] != 0.0f);
+      REQUIRE((llrs[i] < 0.0f ? 1U : 0U) == coded[i]);
+    }
+  }
+
+  SECTION("puncturing and repetition both round-trip, at every redundancy version")
+  {
+    constexpr std::size_t K = 512;
+    lte_rate_matcher_t rm;
+    REQUIRE(rm.configure(K).has_value());
+    aligned_buffer_t<uint8_t> coded(rm.coded_size());
+    prng_t rng(0xB17Eu);
+    for (std::size_t i = 0; i < coded.size(); ++i)
+    {
+      coded[i] = static_cast<uint8_t>(rng.next_u64() & 1U);
+    }
+
+    // Below the payload size this punctures; above it, it wraps and repeats.
+    for (const std::size_t e_len : {K, K + K / 2, rm.payload_size(), 2U * rm.payload_size()})
+    {
+      for (std::size_t rv = 0; rv < 4U; ++rv)
+      {
+        aligned_buffer_t<uint8_t> e(e_len);
+        REQUIRE(rm.match(coded.span(), e.span(), rv).has_value());
+
+        aligned_buffer_t<float> soft(e_len);
+        for (std::size_t i = 0; i < e_len; ++i)
+        {
+          soft[i] = e[i] != 0U ? -1.0f : 1.0f;
+        }
+        aligned_buffer_t<float> llrs(rm.coded_size());
+        REQUIRE(rm.dematch(soft.span(), llrs.span(), rv).has_value());
+
+        // Wherever a bit was actually transmitted the sign must agree; a
+        // punctured position stays at exactly zero, the neutral LLR.
+        std::size_t delivered = 0;
+        for (std::size_t i = 0; i < rm.coded_size(); ++i)
+        {
+          if (llrs[i] != 0.0f)
+          {
+            REQUIRE((llrs[i] < 0.0f ? 1U : 0U) == coded[i]);
+            ++delivered;
+          }
+        }
+        REQUIRE(delivered == std::min(e_len, rm.payload_size()));
+      }
+    }
+  }
+
+  SECTION("HARQ accumulation across redundancy versions fills the codeword")
+  {
+    // Four quarter-length transmissions at rv 0..3, soft-combined into one
+    // buffer, should between them cover the codeword -- which is the point of
+    // the rv offsets being spread around the circular buffer.
+    constexpr std::size_t K = 512;
+    lte_rate_matcher_t rm;
+    REQUIRE(rm.configure(K).has_value());
+    aligned_buffer_t<uint8_t> coded(rm.coded_size());
+    prng_t rng(0x4A7Du);
+    for (std::size_t i = 0; i < coded.size(); ++i)
+    {
+      coded[i] = static_cast<uint8_t>(rng.next_u64() & 1U);
+    }
+
+    const std::size_t chunk = rm.payload_size() / 4U;
+    aligned_buffer_t<float> llrs(rm.coded_size());
+    std::fill_n(llrs.data(), llrs.size(), 0.0f);
+    for (std::size_t rv = 0; rv < 4U; ++rv)
+    {
+      aligned_buffer_t<uint8_t> e(chunk);
+      REQUIRE(rm.match(coded.span(), e.span(), rv).has_value());
+      aligned_buffer_t<float> soft(chunk);
+      for (std::size_t i = 0; i < chunk; ++i)
+      {
+        soft[i] = e[i] != 0U ? -1.0f : 1.0f;
+      }
+      REQUIRE(rm.dematch(soft.span(), llrs.span(), rv, 0, /*accumulate=*/true).has_value());
+    }
+
+    std::size_t covered = 0;
+    for (std::size_t i = 0; i < rm.coded_size(); ++i)
+    {
+      if (llrs[i] != 0.0f)
+      {
+        REQUIRE((llrs[i] < 0.0f ? 1U : 0U) == coded[i]);
+        ++covered;
+      }
+    }
+    // The four windows overlap, so coverage is high rather than complete.
+    REQUIRE(covered > (rm.coded_size() * 7U) / 10U);
+  }
+
+  SECTION("rv 0 carries the systematic bits and rv 2 carries parity")
+  {
+    // This is the strongest interop check available without a foreign vector.
+    // The clause puts v^(0) -- the systematic stream -- at the head of the
+    // circular buffer and sets k_0 for rv 0 to 2R, just past the dummy bits, so
+    // a short first transmission is almost entirely systematic and self
+    // decodable. rv 2 starts past the systematic region and carries parity
+    // only, so it is not decodable alone; it is meant to be combined with an
+    // earlier transmission. A wrong bit-collection order or a wrong k_0 would
+    // not reproduce that split.
+    constexpr std::size_t K = 512;
+    lte_rate_matcher_t rm;
+    REQUIRE(rm.configure(K).has_value());
+    REQUIRE(rm.rows() == 17U);
+    REQUIRE(rm.starting_point(0) == 2U * rm.rows());
+
+    const std::size_t e_len = 568;  // a little over one bit per information bit
+    const auto delivered = [&](std::size_t rv)
+    {
+      aligned_buffer_t<float> soft(e_len);
+      std::fill_n(soft.data(), e_len, 1.0f);
+      aligned_buffer_t<float> llrs(rm.coded_size());
+      REQUIRE(rm.dematch(soft.span(), llrs.span(), rv).has_value());
+      std::size_t sys = 0;
+      std::size_t par = 0;
+      for (std::size_t i = 0; i < K; ++i)
+      {
+        sys += llrs[3 * i + 0] != 0.0f ? 1U : 0U;
+        par += llrs[3 * i + 1] != 0.0f ? 1U : 0U;
+        par += llrs[3 * i + 2] != 0.0f ? 1U : 0U;
+      }
+      return std::pair<std::size_t, std::size_t>{sys, par};
+    };
+
+    const auto [sys0, par0] = delivered(0);
+    REQUIRE(sys0 == 480U);
+    REQUIRE(par0 == 84U);
+
+    const auto [sys2, par2] = delivered(2);
+    REQUIRE(sys2 == 0U);
+    REQUIRE(par2 == 564U);
+
+    // At the full payload length every version wraps the whole buffer, so all
+    // four deliver the complete codeword.
+    for (std::size_t rv = 0; rv < 4U; ++rv)
+    {
+      aligned_buffer_t<float> soft(rm.payload_size());
+      std::fill_n(soft.data(), soft.size(), 1.0f);
+      aligned_buffer_t<float> llrs(rm.coded_size());
+      REQUIRE(rm.dematch(soft.span(), llrs.span(), rv).has_value());
+      for (std::size_t i = 0; i < rm.coded_size(); ++i)
+      {
+        REQUIRE(llrs[i] != 0.0f);
+      }
+    }
+  }
+
+  SECTION("a real link decodes through the matcher above the mother code rate")
+  {
+    // Rate matching exists to run the codec at a rate other than 1/3, so the
+    // chain that matters is encode, match, modulate, channel, demodulate,
+    // dematch, decode -- at rv 0, the self-decodable version.
+    constexpr std::size_t K = 512;
+    turbo_encoder_t enc(K);
+    turbo_decoder_t dec(K);
+    lte_rate_matcher_t rm(K);
+    psk_modem_t<float, 4> qpsk;
+
+    struct point_t
+    {
+      std::size_t e_len;
+      double ebn0;
+      double max_bler;
+    };
+    // Each rate is measured near its own threshold; the bounds are loose enough
+    // to be stable across seeds but tight enough that a broken matcher, which
+    // would sit at a block error rate of 1, cannot pass.
+    for (const auto& pt : {point_t{1536, 0.8, 0.20}, point_t{1024, 1.5, 0.20}, point_t{682, 2.5, 0.60}})
+    {
+      const double rate = static_cast<double>(K) / static_cast<double>(pt.e_len);
+      const auto n0 = static_cast<float>(eb_n0_to_noise_variance(pt.ebn0, 2.0 * rate));
+      prng_t rng(0x515Au);
+      channel_sim_t<float> chan(0x7A1u);
+      chan.set_noise_variance(n0);
+
+      aligned_buffer_t<uint8_t> info(K);
+      aligned_buffer_t<uint8_t> coded(enc.coded_size());
+      aligned_buffer_t<uint8_t> e(pt.e_len);
+      aligned_buffer_t<uint8_t> out(K);
+      aligned_buffer_t<std::complex<float>> sym(pt.e_len / 2);
+      aligned_buffer_t<float> soft(pt.e_len);
+      aligned_buffer_t<float> llrs(enc.coded_size());
+
+      constexpr std::size_t BLOCKS = 100;
+      std::size_t block_errors = 0;
+      for (std::size_t b = 0; b < BLOCKS; ++b)
+      {
+        for (std::size_t i = 0; i < K; ++i)
+        {
+          info[i] = static_cast<uint8_t>(rng.next_u64() & 1U);
+        }
+        REQUIRE(enc.encode(info.span(), coded.span()).has_value());
+        REQUIRE(rm.match(coded.span(), e.span(), 0).has_value());
+        REQUIRE(qpsk.modulate_bits(e.span(), sym.span()).has_value());
+        REQUIRE(chan.apply(sym.span(), sym.span()) == sym.size());
+        REQUIRE(qpsk.demodulate_llr(sym.span(), n0, soft.span()).has_value());
+        REQUIRE(rm.dematch(soft.span(), llrs.span(), 0).has_value());
+        REQUIRE(dec.decode(llrs.span(), out.span(), 8).has_value());
+
+        std::size_t errs = 0;
+        for (std::size_t i = 0; i < K; ++i)
+        {
+          errs += (info[i] != out[i]) ? 1U : 0U;
+        }
+        block_errors += errs != 0U ? 1U : 0U;
+      }
+      REQUIRE(static_cast<double>(block_errors) / BLOCKS <= pt.max_bler);
+    }
+  }
+
+  SECTION("argument checking")
+  {
+    lte_rate_matcher_t rm;
+    REQUIRE_FALSE(rm.configure(0).has_value());
+
+    REQUIRE(rm.configure(64).has_value());
+    aligned_buffer_t<uint8_t> coded(rm.coded_size());
+    aligned_buffer_t<uint8_t> e(32);
+    aligned_buffer_t<float> soft(32);
+    aligned_buffer_t<float> llrs(rm.coded_size());
+
+    REQUIRE_FALSE(rm.match(coded.span().first(rm.coded_size() - 1), e.span(), 0).has_value());
+    REQUIRE_FALSE(rm.match(coded.span(), e.span(), 4).has_value());
+    REQUIRE_FALSE(rm.dematch(soft.span(), llrs.span().first(rm.coded_size() - 1), 0).has_value());
+    REQUIRE_FALSE(rm.dematch(soft.span(), llrs.span(), 4).has_value());
+
+    lte_rate_matcher_t unset;
+    REQUIRE_FALSE(unset.match(coded.span(), e.span(), 0).has_value());
+  }
+}
