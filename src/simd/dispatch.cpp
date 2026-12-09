@@ -628,6 +628,26 @@ auto turbo_lte_siso_batch_f32(
   }
 }
 
+auto turbo_lte_siso_batch_i16(
+    const int16_t* sys,
+    const int16_t* apriori,
+    const int16_t* par,
+    const int16_t* tail6,
+    std::size_t k,
+    std::size_t batch,
+    int16_t* alpha_scratch,
+    int16_t* ext_out,
+    int16_t* app_out) noexcept -> void
+{
+  // Only the one width is instantiated; anything else would silently do nothing,
+  // so reject it here rather than in the kernel.
+  if (k > 0 && batch == 16)
+  {
+    active_table().turbo_lte_siso_batch_i16(
+        sys, apriori, par, tail6, k, batch, alpha_scratch, ext_out, app_out);
+  }
+}
+
 auto polar_batch_interleave(
     const float* src,
     std::size_t src_stride,

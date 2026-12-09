@@ -225,6 +225,32 @@ auto turbo_lte_siso_batch_f32(
     float* ext_out,
     float* app_out) noexcept -> void;
 
+// Fixed-point LLR format for `turbo_lte_siso_batch_i16`: an LLR of 1.0 is
+// `TURBO_I16_SCALE`, and inputs are clipped to +-`TURBO_I16_LLR_CLIP` LLR units.
+// The scale is set by overflow headroom rather than resolution -- see the range
+// analysis in src/simd/turbo_batch_i16_kernels.hpp.
+inline constexpr int TURBO_I16_SCALE = 32;
+inline constexpr int TURBO_I16_LLR_CLIP = 24;
+
+// The one batch width the fixed-point kernel is instantiated for.
+inline constexpr std::size_t TURBO_BATCH_I16 = 16;
+
+// Fixed-point batch SISO: sixteen frames per 256-bit register instead of eight,
+// and half the alpha trace. Normalized max-log-MAP only -- there is no exact
+// Log-MAP variant, since the Jacobian correction is what fixed point cannot
+// carry cheaply. LLRs are quantized at `TURBO_I16_SCALE` (an LLR of 1.0 is 32)
+// and clipped to +-24 LLR units; `batch` must be exactly 16.
+auto turbo_lte_siso_batch_i16(
+    const int16_t* sys,
+    const int16_t* apriori,
+    const int16_t* par,
+    const int16_t* tail6,
+    std::size_t k,
+    std::size_t batch,
+    int16_t* alpha_scratch,
+    int16_t* ext_out,
+    int16_t* app_out) noexcept -> void;
+
 // Transpose `rows` frames of `n` LLRs into the batch layout, element `j` of
 // frame `b` landing at `j * batch + b`. Lanes at or past `rows` are zeroed.
 auto polar_batch_interleave(

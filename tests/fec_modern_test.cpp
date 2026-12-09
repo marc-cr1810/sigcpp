@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <sig/simd/kernels.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include "sig/fec.hpp"
@@ -367,6 +368,148 @@ TEST_CASE("Turbo stop hook is not consulted into a false stop on an undecodable 
   REQUIRE(st.has_value());
   CHECK_FALSE(st->stop_hook_passed);
   CHECK_FALSE(crc24b_lte_t::check_bits(std::span<const uint8_t>{out.data(), K}));
+}
+
+TEST_CASE("Fixed-point turbo batch decoding is bit-exact across ISAs and matches float quality", "[fec][turbo][i16]")
+{
+  // The int16 batch kernel is pure integer arithmetic -- add, subtract, max and
+  // shift, with no reassociation anywhere -- so every ISA must produce not just
+  // an equivalent result but the identical one. That makes cross-ISA equality a
+  // real test of the lane indexing in each wrapper, which a float kernel can
+  // only check to a tolerance.
+  constexpr std::size_t K = 512;
+  constexpr std::size_t FRAMES = 37;  // deliberately not a multiple of 16
+
+  turbo_encoder_t enc(K);
+  turbo_decoder_t dec;
+  REQUIRE(dec.configure_lte(K, /*enable_batch=*/true).has_value());
+  const std::size_t n = enc.coded_size();
+
+  prng_t rng(0x1D16u);
+  aligned_buffer_t<uint8_t> info(FRAMES * K);
+  aligned_buffer_t<uint8_t> coded(n);
+  aligned_buffer_t<float> llrs(FRAMES * n);
+  std::size_t uncoded_errs = 0;
+  for (std::size_t f = 0; f < FRAMES; ++f)
+  {
+    for (std::size_t i = 0; i < K; ++i)
+    {
+      info[f * K + i] = static_cast<uint8_t>(rng.next_u64() & 1U);
+    }
+    REQUIRE(enc.encode(info.span().subspan(f * K, K), coded.span()).has_value());
+    for (std::size_t j = 0; j < n; ++j)
+    {
+      const float x = coded[j] != 0U ? -1.0f : 1.0f;
+      llrs[f * n + j] = 2.0f * (x + 0.9f * rng.complex_normal_unit<float>().real());
+      uncoded_errs += ((llrs[f * n + j] < 0.0f ? 1U : 0U) != coded[j]) ? 1U : 0U;
+    }
+  }
+  REQUIRE(uncoded_errs > 100U);
+
+  SECTION("every ISA produces the same bits, allocating nothing")
+  {
+    aligned_buffer_t<uint8_t> first(FRAMES * K);
+    bool have_first = false;
+    for (const auto arch : simd::supported_archs())
+    {
+      (void)simd::select_arch(arch);
+      aligned_buffer_t<uint8_t> out(FRAMES * K);
+
+      test::alloc_guard_t guard;
+      const auto got = dec.decode_batch_i16(llrs.span(), out.span(), FRAMES, /*max_iterations=*/8);
+      REQUIRE(guard.allocations() == 0U);
+      REQUIRE(got.has_value());
+
+      if (!have_first)
+      {
+        std::copy_n(out.data(), FRAMES * K, first.data());
+        have_first = true;
+      }
+      else
+      {
+        for (std::size_t i = 0; i < FRAMES * K; ++i)
+        {
+          REQUIRE(out[i] == first[i]);
+        }
+      }
+    }
+    (void)simd::reset_arch();
+
+    // And the bits it agrees on are the transmitted ones: at this SNR the code
+    // closes a channel that was wrong in over a hundred positions per frame.
+    std::size_t errs = 0;
+    for (std::size_t i = 0; i < FRAMES * K; ++i)
+    {
+      errs += (first[i] != info[i]) ? 1U : 0U;
+    }
+    REQUIRE(errs == 0U);
+  }
+
+  SECTION("quality tracks the float path on the same channel realization")
+  {
+    // Quantizing to int16 must not cost error-rate performance. Compared frame
+    // by frame on identical LLRs rather than by rerunning the channel, so the
+    // only difference between the two numbers is the arithmetic.
+    aligned_buffer_t<uint8_t> out_f32(FRAMES * K);
+    aligned_buffer_t<uint8_t> out_i16(FRAMES * K);
+    REQUIRE(dec.decode_batch(llrs.span(), out_f32.span(), FRAMES, 8, false).has_value());
+    REQUIRE(dec.decode_batch_i16(llrs.span(), out_i16.span(), FRAMES, 8).has_value());
+
+    std::size_t disagree = 0;
+    for (std::size_t i = 0; i < FRAMES * K; ++i)
+    {
+      disagree += (out_f32[i] != out_i16[i]) ? 1U : 0U;
+    }
+    // Both decode this block set cleanly, so they agree bit for bit. Broad
+    // error-rate equivalence across the waterfall is a measurement rather than
+    // a unit test; see the fixed-point notes in turbo.hpp.
+    REQUIRE(disagree == 0U);
+  }
+
+  SECTION("argument checking")
+  {
+    aligned_buffer_t<uint8_t> out(FRAMES * K);
+    REQUIRE_FALSE(dec.decode_batch_i16(llrs.span(), out.span(), FRAMES, 0).has_value());
+    REQUIRE_FALSE(dec.decode_batch_i16(llrs.span().first(n), out.span(), FRAMES, 8).has_value());
+    REQUIRE_FALSE(dec.decode_batch_i16(llrs.span(), out.span().first(K), FRAMES, 8).has_value());
+
+    // Batch decoding has to be asked for at configure time, since it is what
+    // allocates the interleaved buffers.
+    turbo_decoder_t plain;
+    REQUIRE(plain.configure_lte(K, /*enable_batch=*/false).has_value());
+    REQUIRE_FALSE(plain.decode_batch_i16(llrs.span(), out.span(), FRAMES, 8).has_value());
+  }
+
+  SECTION("the kernel declines a width it was not instantiated for")
+  {
+    // Only batch 16 is compiled; the dispatcher must reject anything else rather
+    // than leave the output untouched and report success.
+    constexpr std::size_t KK = 64;
+    std::vector<int16_t> sys(KK * 16, 0), apr(KK * 16, 0), par(KK * 16, 0), tail(6 * 16, 0);
+    std::vector<int16_t> alpha((KK + 1) * 8 * 16, 0), ext(KK * 16, 0), app(KK * 16, 0);
+    for (std::size_t i = 0; i < KK * 16; ++i)
+    {
+      sys[i] = 96;
+      par[i] = 64;
+    }
+
+    constexpr int16_t SENTINEL = 12345;
+    for (const std::size_t bad : {std::size_t{1}, std::size_t{8}, std::size_t{15}, std::size_t{32}})
+    {
+      std::fill(ext.begin(), ext.end(), SENTINEL);
+      simd::turbo_lte_siso_batch_i16(sys.data(), apr.data(), par.data(), tail.data(), KK, bad,
+                                     alpha.data(), ext.data(), app.data());
+      REQUIRE(ext[0] == SENTINEL);
+    }
+
+    std::fill(ext.begin(), ext.end(), SENTINEL);
+    simd::turbo_lte_siso_batch_i16(sys.data(), apr.data(), par.data(), tail.data(), KK, 16,
+                                   alpha.data(), ext.data(), app.data());
+    REQUIRE(ext[0] != SENTINEL);
+    // A strongly positive systematic LLR with zero a priori must come back as a
+    // positive extrinsic, which pins the sign convention as well as the width.
+    REQUIRE(ext[0] > 0);
+  }
 }
 
 TEST_CASE("LTE turbo codec round-trips block sizes that only the full QPP table reaches", "[fec][turbo][qpp]")

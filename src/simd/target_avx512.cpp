@@ -4,6 +4,7 @@
 #include "simd/target_table.hpp"
 #include "simd/x86_fec_kernels.hpp"
 #include "simd/turbo_batch_kernels.hpp"
+#include "simd/turbo_batch_i16_kernels.hpp"
 
 #include <immintrin.h>
 
@@ -1105,6 +1106,20 @@ auto avx512_polar_batch_interleave_f32(
   polar_batch_interleave_generic(src, src_stride, dst, 0, n, batch, rows);
 }
 
+auto avx512_turbo_lte_siso_batch_i16(
+    const int16_t* sys,
+    const int16_t* apriori,
+    const int16_t* par,
+    const int16_t* tail6,
+    std::size_t k,
+    std::size_t batch,
+    int16_t* alpha_scratch,
+    int16_t* ext_out,
+    int16_t* app_out) noexcept -> void
+{
+  turbo_lte_siso_batch_i16_generic(sys, apriori, par, tail6, k, batch, alpha_scratch, ext_out, app_out);
+}
+
 auto avx512_turbo_lte_siso_batch_f32(
     const float* sys,
     const float* apriori,
@@ -1167,6 +1182,7 @@ const target_table_t AVX512_TABLE = {
     avx512_polar_batch_transform_u8,
     avx512_polar_batch_interleave_f32,
     avx512_turbo_lte_siso_batch_f32,
+    avx512_turbo_lte_siso_batch_i16,
 };
 
 } // namespace

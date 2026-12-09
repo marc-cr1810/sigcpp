@@ -3,6 +3,7 @@
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
 #include "simd/turbo_batch_kernels.hpp"
+#include "simd/turbo_batch_i16_kernels.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -481,6 +482,20 @@ auto scalar_polar_batch_interleave_f32(
   polar_batch_interleave_generic(src, src_stride, dst, 0, n, batch, rows);
 }
 
+auto scalar_turbo_lte_siso_batch_i16(
+    const int16_t* sys,
+    const int16_t* apriori,
+    const int16_t* par,
+    const int16_t* tail6,
+    std::size_t k,
+    std::size_t batch,
+    int16_t* alpha_scratch,
+    int16_t* ext_out,
+    int16_t* app_out) noexcept -> void
+{
+  turbo_lte_siso_batch_i16_generic(sys, apriori, par, tail6, k, batch, alpha_scratch, ext_out, app_out);
+}
+
 auto scalar_turbo_lte_siso_batch_f32(
     const float* sys,
     const float* apriori,
@@ -543,6 +558,7 @@ const target_table_t SCALAR_TABLE = {
     scalar_polar_batch_transform_u8,
     scalar_polar_batch_interleave_f32,
     scalar_turbo_lte_siso_batch_f32,
+    scalar_turbo_lte_siso_batch_i16,
 };
 
 } // namespace
