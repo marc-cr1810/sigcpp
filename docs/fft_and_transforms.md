@@ -38,9 +38,9 @@ FFT_256.inverse(freq_bins.span(), time_iq.span());
 
 `fft_plan_t<T>` handles **any length $N \ge 1$**, automatically selecting the fastest exact algorithm at `configure(n)`:
 
-1. **Power-of-two ($N = 2^k$)**: fused SIMD radix-4 initial pass + contiguous-twiddle SIMD radix-2 butterflies (`scratch_size() == 0`).
-2. **5-smooth composite ($N = 2^a 3^b 5^c$, e.g. `1200`, `1536`, `1920`, `3840` for LTE / 5G NR / 48 kHz audio)**: auto-sorting Stockham mixed-radix `{4, 5, 3, 2}` stages with unit-stride loops.
-3. **Arbitrary prime / general $N$ (e.g. `97`, `257`, `1009`)**: exact modular-$(2N)$ Bluestein Chirp-Z convolution.
+1. **Power-of-two ($N = 2^k$)**: fused SIMD radix-4 initial pass + register-fused SIMD `fft_radix4_stage` pairs + trailing `fft_radix2_stage` (`scratch_size() == 0`, ~434 MSPS at 1024-pt on AVX2).
+2. **5-smooth composite ($N = 2^a 3^b 5^c$, e.g. `1200`, `1536`, `1920`, `3840` for LTE / 5G NR / 48 kHz audio)**: auto-sorting Stockham mixed-radix `{4, 5, 3, 2}` stages with planar leg twiddles and SIMD `fft_stockham_stage` (~200 MSPS at 1200-pt on AVX2).
+3. **Arbitrary prime / general $N$ (e.g. `97`, `257`, `1009`)**: exact modular-$(2N)$ Bluestein Chirp-Z convolution with SIMD chirp multiplication.
 
 ```cpp
 // Works for 1024 (pow2), 1200 (LTE/5G Stockham), or 1009 (prime Bluestein):
@@ -71,7 +71,7 @@ shared_plan.forward(in_span, out_span, thread_scratch.span());
 
 ## Real half-spectrum FFT (`sig::rfft_plan_t<T>`)
 
-For real-valued inputs $x[n] \in \mathbb{R}$, conjugate symmetry makes negative frequency bins redundant. `rfft_plan_t<T>` transforms $N$ real samples into $\lfloor N/2 \rfloor + 1$ complex bins covering $[0, f_s / 2]$ (packing even lengths $N = 2M$ into an $M$-point complex transform at ~425 MSPS on AVX2):
+For real-valued inputs $x[n] \in \mathbb{R}$, conjugate symmetry makes negative frequency bins redundant. `rfft_plan_t<T>` transforms $N$ real samples into $\lfloor N/2 \rfloor + 1$ complex bins covering $[0, f_s / 2]$ (packing even lengths $N = 2M$ into an $M$-point complex transform at ~559 MSPS on AVX2):
 
 ```cpp
 sig::rfft_plan_t<float> rfft(1024); // rfft.num_bins() == 513

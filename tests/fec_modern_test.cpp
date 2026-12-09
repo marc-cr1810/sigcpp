@@ -181,6 +181,48 @@ TEST_CASE("3GPP LTE QPP BCJR Turbo codec achieves near-capacity waterfall recove
   }
   // Confirm the channel genuinely injected ~150+ uncoded systematic bit errors that BCJR corrected to 0!
   REQUIRE(raw_sys_errors > 100U);
+
+  // Differential multi-ISA verification: scalar oracle == sse41 == avx2 for Max-Log & Log-MAP!
+  aligned_buffer_t<float> ext_ref(K);
+  aligned_buffer_t<float> app_ref(K);
+  aligned_buffer_t<float> ext_isa(K);
+  aligned_buffer_t<float> app_isa(K);
+  aligned_buffer_t<float> alpha_buf((K + 1) * 8);
+  aligned_buffer_t<float> sys_v(K), apr_v(K), par_v(K);
+  std::array<float, 6> tail_v{};
+  for (std::size_t i = 0; i < K; ++i)
+  {
+    sys_v[i] = llrs[3 * i];
+    apr_v[i] = 0.25f * llrs[3 * i + 2];
+    par_v[i] = llrs[3 * i + 1];
+  }
+  for (std::size_t t = 0; t < 6; ++t)
+  {
+    tail_v[t] = llrs[3 * K + t];
+  }
+
+  for (const bool exact : {false, true})
+  {
+    (void)simd::select_arch(simd::arch_e::scalar);
+    simd::turbo_lte_siso_f32(
+        sys_v.data(), apr_v.data(), par_v.data(), tail_v.data(), K, 0.75f, exact,
+        alpha_buf.data(), ext_ref.data(), app_ref.data());
+
+    for (const auto arch : simd::supported_archs())
+    {
+      (void)simd::select_arch(arch);
+      simd::turbo_lte_siso_f32(
+          sys_v.data(), apr_v.data(), par_v.data(), tail_v.data(), K, 0.75f, exact,
+          alpha_buf.data(), ext_isa.data(), app_isa.data());
+      const float tol = exact ? 1e-3f : 1e-4f;
+      for (std::size_t i = 0; i < K; ++i)
+      {
+        REQUIRE(std::abs(ext_isa[i] - ext_ref[i]) < tol);
+        REQUIRE(std::abs(app_isa[i] - app_ref[i]) < tol);
+      }
+    }
+  }
+  (void)simd::reset_arch();
 }
 
 TEST_CASE("IEEE 802.11 QC-LDPC encoder and Horizontal Layered Min-Sum decoder satisfy syndromes and correct AWGN errors", "[fec][ldpc]")
@@ -269,6 +311,25 @@ TEST_CASE("IEEE 802.11 QC-LDPC encoder and Horizontal Layered Min-Sum decoder sa
       REQUIRE(st->syndrome_valid);
       REQUIRE(st->iterations_used <= 12U);
       REQUIRE(count_bit_errors(tx_info.span(), rx_cw.span().first(k)) == 0U);
+
+      // Verify exact multi-ISA agreement on block 0:
+      if (blk == 0)
+      {
+        aligned_buffer_t<uint8_t> ref_cw(n);
+        (void)simd::select_arch(simd::arch_e::scalar);
+        const auto st_ref = dec.decode(code, llrs.span(), ref_cw.span(), 15, 0.75f);
+        REQUIRE(st_ref.has_value());
+        for (const auto arch : simd::supported_archs())
+        {
+          aligned_buffer_t<uint8_t> isa_cw(n);
+          (void)simd::select_arch(arch);
+          const auto st_isa = dec.decode(code, llrs.span(), isa_cw.span(), 15, 0.75f);
+          REQUIRE(st_isa.has_value());
+          REQUIRE(st_isa->iterations_used == st_ref->iterations_used);
+          REQUIRE(count_bit_errors(ref_cw.span(), isa_cw.span()) == 0U);
+        }
+        (void)simd::reset_arch();
+      }
     }
     REQUIRE(uncoded_errs > 150U);
   }

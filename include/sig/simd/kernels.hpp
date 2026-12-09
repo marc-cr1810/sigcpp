@@ -130,6 +130,53 @@ auto fft_radix2_stage(
     std::size_t half_m,
     bool inverse) noexcept -> void;
 
+// Fused radix-4 DIF/DIT stage pairing two consecutive radix-2 DIT stages (`quarter_m`, `2 * quarter_m`)
+// in one register pass using existing radix-2 twiddle slices `tw1` (length `quarter_m`) and
+// `tw2` (length `2 * quarter_m`). Cuts FFT memory traffic in half for sizes divisible by `4 * quarter_m`.
+auto fft_radix4_stage(
+    std::complex<float>* data,
+    const std::complex<float>* tw1,
+    const std::complex<float>* tw2,
+    std::size_t n,
+    std::size_t quarter_m,
+    bool inverse) noexcept -> void;
+
+// Vectorized out-of-place Stockham auto-sort butterfly pass for radix r in {2, 3, 4, 5}.
+// `twiddles` holds `(r - 1)` planar blocks of length `sub_len` (leg `p` at `(p - 1) * sub_len`).
+auto fft_stockham_stage(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    const std::complex<float>* twiddles,
+    std::size_t radix,
+    std::size_t sub_len,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void;
+
+// Vectorized horizontal QC-LDPC base-row update over all `z` expansion checks simultaneously.
+// `post_rot` and `c2v_base` each contain `deg * z` contiguous floats in `[edge_j][check_z]` layout;
+// on entry `post_rot` holds rotated posterior LLRs and on exit holds updated posterior LLRs.
+auto ldpc_qc_layer_f32(
+    float* post_rot,
+    float* c2v_base,
+    std::size_t deg,
+    std::size_t z,
+    float norm_factor,
+    float offset_beta) noexcept -> void;
+
+// Vectorized 8-state 3GPP LTE RSC BCJR SISO pass (Max-Log or Log-MAP).
+// `alpha_scratch` must hold `(k + 1) * 8` floats.
+auto turbo_lte_siso_f32(
+    const float* sys,
+    const float* apriori,
+    const float* par,
+    const float* tail6,
+    std::size_t k,
+    float ext_scale,
+    bool exact_log_map,
+    float* alpha_scratch,
+    float* ext_out,
+    float* app_out) noexcept -> void;
+
 // Vectorized Viterbi Add-Compare-Select (ACS) trellis butterfly for
 // `num_states = 2 * half_states` states (saturating int16_t path metrics).
 // `sym_lut16` holds the 16 branch correlations for 4-bit output codewords [0..15];

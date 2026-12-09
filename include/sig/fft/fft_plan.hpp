@@ -245,12 +245,13 @@ private:
       const std::size_t l = m_stages[s].sub_len;
       const std::size_t off = m_stages[s].tw_offset;
       const double base_angle = -TWO_PI<double> / static_cast<double>(r * l);
-      for (std::size_t k = 0; k < l; ++k)
+      // Planar by butterfly leg `p` so SIMD Stockham stages load `tw[off + (p - 1)*l + k]` unit-stride over `k`.
+      for (std::size_t p = 1; p < r; ++p)
       {
-        for (std::size_t p = 1; p < r; ++p)
+        for (std::size_t k = 0; k < l; ++k)
         {
           const auto sc = cx::sincos_double(base_angle * static_cast<double>(k * p));
-          m_twiddles[off + k * (r - 1) + (p - 1)] = {static_cast<T>(sc.cos), static_cast<T>(sc.sin)};
+          m_twiddles[off + (p - 1) * l + k] = {static_cast<T>(sc.cos), static_cast<T>(sc.sin)};
         }
       }
     }
@@ -404,10 +405,24 @@ private:
       {
         simd::fft_radix4_first_pass(out.data(), m_n, is_inverse);
         std::size_t offset = 3;
-        for (std::size_t half_m = 4; half_m < m_n; half_m <<= 1)
+        std::size_t half_m = 4;
+        while (4 * half_m <= m_n)
+        {
+          const std::size_t off1 = offset;
+          const std::size_t off2 = offset + half_m;
+          simd::fft_radix4_stage(
+              out.data(),
+              m_twiddles.data() + off1,
+              m_twiddles.data() + off2,
+              m_n,
+              half_m,
+              is_inverse);
+          offset += 3 * half_m;
+          half_m <<= 2;
+        }
+        if (half_m < m_n)
         {
           simd::fft_radix2_stage(out.data(), m_twiddles.data() + offset, m_n, half_m, is_inverse);
-          offset += half_m;
         }
         return;
       }
@@ -484,14 +499,19 @@ private:
       const std::size_t rl = r * l;
       const std::complex<T>* tw = m_twiddles.data() + st.tw_offset;
 
-      if (r == 2)
+      if constexpr (std::is_same_v<T, float>)
       {
+        simd::fft_stockham_stage(src, dst, tw, r, l, m_next, is_inverse);
+      }
+      else if (r == 2)
+      {
+        const std::complex<T>* tw1 = tw;
         for (std::size_t q = 0; q < m_next; ++q)
         {
           for (std::size_t k = 0; k < l; ++k)
           {
             const auto z0 = src[k + l * q];
-            const auto z1 = (k == 0) ? src[k + l * (q + m_next)] : tw_mul(src[k + l * (q + m_next)], tw[k], is_inverse);
+            const auto z1 = (k == 0) ? src[k + l * (q + m_next)] : tw_mul(src[k + l * (q + m_next)], tw1[k], is_inverse);
             dst[k + rl * q] = z0 + z1;
             dst[k + l + rl * q] = z0 - z1;
           }
@@ -499,6 +519,9 @@ private:
       }
       else if (r == 4)
       {
+        const std::complex<T>* tw1 = tw;
+        const std::complex<T>* tw2 = tw + l;
+        const std::complex<T>* tw3 = tw + 2 * l;
         for (std::size_t q = 0; q < m_next; ++q)
         {
           for (std::size_t k = 0; k < l; ++k)
@@ -509,10 +532,9 @@ private:
             std::complex<T> z3 = src[k + l * (q + 3 * m_next)];
             if (k != 0)
             {
-              const auto* tk = tw + 3 * k;
-              z1 = tw_mul(z1, tk[0], is_inverse);
-              z2 = tw_mul(z2, tk[1], is_inverse);
-              z3 = tw_mul(z3, tk[2], is_inverse);
+              z1 = tw_mul(z1, tw1[k], is_inverse);
+              z2 = tw_mul(z2, tw2[k], is_inverse);
+              z3 = tw_mul(z3, tw3[k], is_inverse);
             }
             const auto a0 = z0 + z2;
             const auto a1 = z0 - z2;
@@ -529,6 +551,8 @@ private:
       }
       else if (r == 3)
       {
+        const std::complex<T>* tw1 = tw;
+        const std::complex<T>* tw2 = tw + l;
         for (std::size_t q = 0; q < m_next; ++q)
         {
           for (std::size_t k = 0; k < l; ++k)
@@ -538,9 +562,8 @@ private:
             std::complex<T> z2 = src[k + l * (q + 2 * m_next)];
             if (k != 0)
             {
-              const auto* tk = tw + 2 * k;
-              z1 = tw_mul(z1, tk[0], is_inverse);
-              z2 = tw_mul(z2, tk[1], is_inverse);
+              z1 = tw_mul(z1, tw1[k], is_inverse);
+              z2 = tw_mul(z2, tw2[k], is_inverse);
             }
             const auto s12 = z1 + z2;
             const auto d12 = z1 - z2;
@@ -555,6 +578,10 @@ private:
       }
       else // r == 5
       {
+        const std::complex<T>* tw1 = tw;
+        const std::complex<T>* tw2 = tw + l;
+        const std::complex<T>* tw3 = tw + 2 * l;
+        const std::complex<T>* tw4 = tw + 3 * l;
         for (std::size_t q = 0; q < m_next; ++q)
         {
           for (std::size_t k = 0; k < l; ++k)
@@ -566,11 +593,10 @@ private:
             std::complex<T> z4 = src[k + l * (q + 4 * m_next)];
             if (k != 0)
             {
-              const auto* tk = tw + 4 * k;
-              z1 = tw_mul(z1, tk[0], is_inverse);
-              z2 = tw_mul(z2, tk[1], is_inverse);
-              z3 = tw_mul(z3, tk[2], is_inverse);
-              z4 = tw_mul(z4, tk[3], is_inverse);
+              z1 = tw_mul(z1, tw1[k], is_inverse);
+              z2 = tw_mul(z2, tw2[k], is_inverse);
+              z3 = tw_mul(z3, tw3[k], is_inverse);
+              z4 = tw_mul(z4, tw4[k], is_inverse);
             }
             const auto s14 = z1 + z4;
             const auto s23 = z2 + z3;
@@ -613,10 +639,24 @@ private:
       bool is_inverse) const noexcept -> void
   {
     // Inverse DFT via conj(DFT(conj(x))): keeps one pre-transformed forward chirp spectrum.
-    for (std::size_t k = 0; k < m_n; ++k)
+    if constexpr (std::is_same_v<T, float>)
     {
-      const auto x = is_inverse ? std::conj(in[k]) : in[k];
-      work[k] = x * m_chirp[k];
+      if (!is_inverse)
+      {
+        simd::complex_mul(in.first(m_n), m_chirp.span(), work.first(m_n));
+      }
+      else
+      {
+        simd::complex_conj_mul(m_chirp.span(), in.first(m_n), work.first(m_n));
+      }
+    }
+    else
+    {
+      for (std::size_t k = 0; k < m_n; ++k)
+      {
+        const auto x = is_inverse ? std::conj(in[k]) : in[k];
+        work[k] = x * m_chirp[k];
+      }
     }
     std::fill(work.begin() + static_cast<std::ptrdiff_t>(m_n), work.end(), std::complex<T>{T{0}, T{0}});
 
@@ -636,10 +676,27 @@ private:
 
     (void)m_sub_fft->inverse(work, work, std::span<std::complex<T>>{}, fft_norm_e::none);
 
-    for (std::size_t k = 0; k < m_n; ++k)
+    if constexpr (std::is_same_v<T, float>)
     {
-      const auto y = work[k] * m_chirp[k];
-      out[k] = is_inverse ? std::conj(y) : y;
+      if (!is_inverse)
+      {
+        simd::complex_mul(work.first(m_n), m_chirp.span(), out.first(m_n));
+      }
+      else
+      {
+        for (std::size_t k = 0; k < m_n; ++k)
+        {
+          out[k] = std::conj(work[k] * m_chirp[k]);
+        }
+      }
+    }
+    else
+    {
+      for (std::size_t k = 0; k < m_n; ++k)
+      {
+        const auto y = work[k] * m_chirp[k];
+        out[k] = is_inverse ? std::conj(y) : y;
+      }
     }
   }
 

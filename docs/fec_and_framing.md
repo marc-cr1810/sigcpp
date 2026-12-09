@@ -105,7 +105,7 @@ if (auto fixed = sig::rs_255_239_t::decode(cw.span()); fixed)
 
 `turbo_encoder_t` and `turbo_decoder_t` implement the 3GPP TS 36.212 rate-1/3 Parallel Concatenated Convolutional Code ($G(D) = [1, (1 + D + D^3)/(1 + D^2 + D^3)]$) with QPP interleaving and dual 3-step trellis termination (`3 * K + 12` coded bits):
 
-* Supports both fast **Normalized Max-Log-MAP** (`exact_log_map = false`, 0.75 extrinsic scaling) and exact Jacobian-logarithm **Log-MAP** (`exact_log_map = true`).
+* Supports both fast **Normalized Max-Log-MAP** (`exact_log_map = false`, 0.75 extrinsic scaling) and **Log-MAP** (`exact_log_map = true`), dispatched through single-register 8-state `sig::simd::turbo_lte_siso_f32` kernels on AVX2.
 * Early-stopping cross-constituent hard-decision agreement check exits automatically once converged.
 
 ```cpp
@@ -121,7 +121,7 @@ auto stats = t_dec.decode(rx_llrs.span(), decoded_bits.span(), /*max_iterations=
 ## 8. Quasi-Cyclic LDPC & Layered Min-Sum (`<sig/fec/ldpc.hpp>`)
 
 * **`qc_ldpc_code_t`**: Expands compact `M_b x N_b` circulant shift matrices (`expansion_z = Z`) into CSR check-node graphs. Includes built-in **IEEE 802.11n/ac/ax (`N = 648, Z = 27`)** presets (`wlan_ldpc_rate_e::r1_2`, `r2_3`, `r3_4`, `r5_6`) with $\mathcal{O}(N)$ linear-time dual-diagonal systematic encoding, plus an automatic Gauss-Jordan $\mathbb{F}_2$ systematic generator fallback for arbitrary user QC-LDPC matrices.
-* **`ldpc_decoder_t`**: **Horizontal Layered Normalized / Offset Min-Sum** belief-propagation decoder (`norm_factor = 0.75f`, configurable `offset_beta`) with immediate posterior LLR write-back (~2x faster convergence than flooding schedules) and per-iteration `check_syndrome()` early stopping.
+* **`ldpc_decoder_t`**: **Horizontal Layered Normalized / Offset Min-Sum** belief-propagation decoder (`norm_factor = 0.75f`, configurable `offset_beta`) with `sig::simd::ldpc_qc_layer_f32` multi-ISA vectorization across circulant expansion $Z$ (AVX-512, AVX2, SSE4.1, ARM64 NEON) and per-iteration syndrome early stopping.
 
 ```cpp
 sig::qc_ldpc_code_t wifi_ldpc(sig::wlan_ldpc_rate_e::r1_2); // N = 648, K = 324
@@ -137,7 +137,7 @@ auto res = ldpc_dec.decode(wifi_ldpc, rx_llrs_648.span(), rx_324.span(), /*max_i
 ## 9. Polar & CRC-Aided Successive Cancellation List (`<sig/fec/polar.hpp>`)
 
 * **`polar_code_t`**: Power-of-two Arikan Polar codes ($N = 2^n$) with Bhattacharyya channel polarization construction, embedded outer CRC framing (`polar_crc_e::none`, `crc8`, `crc11`, `crc16`, `crc24c`), and $\mathcal{O}(N \log N)$ `polar_transform_inplace` encoding.
-* **`polar_decoder_t`**: Pre-allocated tree **Successive Cancellation (`list_size = 1`)** and **CRC-Aided Successive Cancellation List (`CA-SCL`, `list_size` up to `32`)** decoder selecting the minimum-penalty survivor path that satisfies the outer CRC.
+* **`polar_decoder_t`**: Pre-allocated **Fast-SSC Successive Cancellation (`list_size = 1`, Rate-0/Rate-1/Repetition/SPC)** and **CRC-Aided Successive Cancellation List (`CA-SCL`, `list_size` up to `32`, Rate-0/Repetition pruning)** decoder selecting the minimum-penalty survivor path that satisfies the outer CRC.
 
 ```cpp
 sig::polar_code_t polar(/*N=*/256, /*K=*/128, sig::polar_crc_e::crc11, /*design_snr_db=*/2.5);

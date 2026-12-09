@@ -698,6 +698,232 @@ auto avx2_fft_radix2_stage_cf32(
   }
 }
 
+auto avx2_fft_radix4_stage_cf32(
+    std::complex<float>* data,
+    const std::complex<float>* tw1,
+    const std::complex<float>* tw2,
+    std::size_t n,
+    std::size_t quarter_m,
+    bool inverse) noexcept -> void
+{
+  const std::size_t step = 4 * quarter_m;
+  const float* pw1 = reinterpret_cast<const float*>(tw1);
+  const float* pw2_a = reinterpret_cast<const float*>(tw2);
+  const float* pw2_b = reinterpret_cast<const float*>(tw2 + quarter_m);
+
+  for (std::size_t base = 0; base + step <= n; base += step)
+  {
+    auto* base_ptr = data + base;
+    auto* p0 = reinterpret_cast<float*>(base_ptr);
+    auto* p1 = reinterpret_cast<float*>(base_ptr + quarter_m);
+    auto* p2 = reinterpret_cast<float*>(base_ptr + 2 * quarter_m);
+    auto* p3 = reinterpret_cast<float*>(base_ptr + 3 * quarter_m);
+
+    std::size_t j = 0;
+    if (!inverse)
+    {
+      for (; j + 4 <= quarter_m; j += 4)
+      {
+        const __m256 x0 = _mm256_loadu_ps(p0 + 2 * j);
+        const __m256 x1 = _mm256_loadu_ps(p1 + 2 * j);
+        const __m256 x2 = _mm256_loadu_ps(p2 + 2 * j);
+        const __m256 x3 = _mm256_loadu_ps(p3 + 2 * j);
+        const __m256 w1 = _mm256_loadu_ps(pw1 + 2 * j);
+        const __m256 w2a = _mm256_loadu_ps(pw2_a + 2 * j);
+        const __m256 w2b = _mm256_loadu_ps(pw2_b + 2 * j);
+
+        const __m256 t0 = cmul_avx2(x1, w1);
+        const __m256 t1 = cmul_avx2(x3, w1);
+        const __m256 u0 = _mm256_add_ps(x0, t0);
+        const __m256 u1 = _mm256_sub_ps(x0, t0);
+        const __m256 u2 = _mm256_add_ps(x2, t1);
+        const __m256 u3 = _mm256_sub_ps(x2, t1);
+
+        const __m256 t2 = cmul_avx2(u2, w2a);
+        const __m256 t3 = cmul_avx2(u3, w2b);
+        _mm256_storeu_ps(p0 + 2 * j, _mm256_add_ps(u0, t2));
+        _mm256_storeu_ps(p2 + 2 * j, _mm256_sub_ps(u0, t2));
+        _mm256_storeu_ps(p1 + 2 * j, _mm256_add_ps(u1, t3));
+        _mm256_storeu_ps(p3 + 2 * j, _mm256_sub_ps(u1, t3));
+      }
+    }
+    else
+    {
+      for (; j + 4 <= quarter_m; j += 4)
+      {
+        const __m256 x0 = _mm256_loadu_ps(p0 + 2 * j);
+        const __m256 x1 = _mm256_loadu_ps(p1 + 2 * j);
+        const __m256 x2 = _mm256_loadu_ps(p2 + 2 * j);
+        const __m256 x3 = _mm256_loadu_ps(p3 + 2 * j);
+        const __m256 w1 = _mm256_loadu_ps(pw1 + 2 * j);
+        const __m256 w2a = _mm256_loadu_ps(pw2_a + 2 * j);
+        const __m256 w2b = _mm256_loadu_ps(pw2_b + 2 * j);
+
+        const __m256 t0 = cconj_mul_avx2(x1, w1);
+        const __m256 t1 = cconj_mul_avx2(x3, w1);
+        const __m256 u0 = _mm256_add_ps(x0, t0);
+        const __m256 u1 = _mm256_sub_ps(x0, t0);
+        const __m256 u2 = _mm256_add_ps(x2, t1);
+        const __m256 u3 = _mm256_sub_ps(x2, t1);
+
+        const __m256 t2 = cconj_mul_avx2(u2, w2a);
+        const __m256 t3 = cconj_mul_avx2(u3, w2b);
+        _mm256_storeu_ps(p0 + 2 * j, _mm256_add_ps(u0, t2));
+        _mm256_storeu_ps(p2 + 2 * j, _mm256_sub_ps(u0, t2));
+        _mm256_storeu_ps(p1 + 2 * j, _mm256_add_ps(u1, t3));
+        _mm256_storeu_ps(p3 + 2 * j, _mm256_sub_ps(u1, t3));
+      }
+    }
+    scalar::fft_radix4_group_tail(base_ptr, tw1, tw2, j, quarter_m, inverse);
+  }
+}
+
+auto avx2_fft_stockham_stage_cf32(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    const std::complex<float>* twiddles,
+    std::size_t radix,
+    std::size_t sub_len,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  const std::size_t l = sub_len;
+  const std::size_t rl = radix * l;
+  const auto* tw_base = reinterpret_cast<const float*>(twiddles);
+  const __m256 swap_neg = inverse ? _mm256_setr_ps(-0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f)
+                                  : _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
+  const __m256 half_v = _mm256_set1_ps(0.5f);
+  const __m256 sin120_v = _mm256_set1_ps(0.86602540378443864676f);
+  const __m256 c5_1 = _mm256_set1_ps(0.30901699437494742410f);
+  const __m256 c5_2 = _mm256_set1_ps(-0.80901699437494742410f);
+  const __m256 s5_1 = _mm256_set1_ps(0.95105651629515357212f);
+  const __m256 s5_2 = _mm256_set1_ps(0.58778525229247312917f);
+
+  auto mul_tw = [&](__m256 z, const float* pw) noexcept -> __m256
+  {
+    const __m256 w = _mm256_loadu_ps(pw);
+    return inverse ? cconj_mul_avx2(z, w) : cmul_avx2(z, w);
+  };
+  auto mul_j_sgn = [&](__m256 v) noexcept -> __m256
+  {
+    return _mm256_xor_ps(_mm256_permute_ps(v, 0xB1), swap_neg);
+  };
+
+  for (std::size_t q = 0; q < next_stride; ++q)
+  {
+    std::size_t k = 0;
+    if (l >= 4)
+    {
+      if (radix == 2)
+      {
+        const float* s0 = reinterpret_cast<const float*>(src + q * l);
+        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
+        float* d0 = reinterpret_cast<float*>(dst + q * rl);
+        float* d1 = d0 + 2 * l;
+        for (; k + 4 <= l; k += 4)
+        {
+          const __m256 z0 = _mm256_loadu_ps(s0 + 2 * k);
+          const __m256 z1 = mul_tw(_mm256_loadu_ps(s1 + 2 * k), tw_base + 2 * k);
+          _mm256_storeu_ps(d0 + 2 * k, _mm256_add_ps(z0, z1));
+          _mm256_storeu_ps(d1 + 2 * k, _mm256_sub_ps(z0, z1));
+        }
+      }
+      else if (radix == 3)
+      {
+        const float* s0 = reinterpret_cast<const float*>(src + q * l);
+        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
+        const float* s2 = reinterpret_cast<const float*>(src + (q + 2 * next_stride) * l);
+        const float* tw1 = tw_base;
+        const float* tw2 = tw_base + 2 * l;
+        float* d0 = reinterpret_cast<float*>(dst + q * rl);
+        float* d1 = d0 + 2 * l;
+        float* d2 = d0 + 4 * l;
+        for (; k + 4 <= l; k += 4)
+        {
+          const __m256 z0 = _mm256_loadu_ps(s0 + 2 * k);
+          const __m256 z1 = mul_tw(_mm256_loadu_ps(s1 + 2 * k), tw1 + 2 * k);
+          const __m256 z2 = mul_tw(_mm256_loadu_ps(s2 + 2 * k), tw2 + 2 * k);
+          const __m256 sum12 = _mm256_add_ps(z1, z2);
+          const __m256 dif12 = _mm256_sub_ps(z1, z2);
+          const __m256 center = _mm256_fnmadd_ps(half_v, sum12, z0);
+          const __m256 rot = mul_j_sgn(_mm256_mul_ps(sin120_v, dif12));
+          _mm256_storeu_ps(d0 + 2 * k, _mm256_add_ps(z0, sum12));
+          _mm256_storeu_ps(d1 + 2 * k, _mm256_add_ps(center, rot));
+          _mm256_storeu_ps(d2 + 2 * k, _mm256_sub_ps(center, rot));
+        }
+      }
+      else if (radix == 4)
+      {
+        const float* s0 = reinterpret_cast<const float*>(src + q * l);
+        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
+        const float* s2 = reinterpret_cast<const float*>(src + (q + 2 * next_stride) * l);
+        const float* s3 = reinterpret_cast<const float*>(src + (q + 3 * next_stride) * l);
+        const float* tw1 = tw_base;
+        const float* tw2 = tw_base + 2 * l;
+        const float* tw3 = tw_base + 4 * l;
+        float* d0 = reinterpret_cast<float*>(dst + q * rl);
+        float* d1 = d0 + 2 * l;
+        float* d2 = d0 + 4 * l;
+        float* d3 = d0 + 6 * l;
+        for (; k + 4 <= l; k += 4)
+        {
+          const __m256 z0 = _mm256_loadu_ps(s0 + 2 * k);
+          const __m256 z1 = mul_tw(_mm256_loadu_ps(s1 + 2 * k), tw1 + 2 * k);
+          const __m256 z2 = mul_tw(_mm256_loadu_ps(s2 + 2 * k), tw2 + 2 * k);
+          const __m256 z3 = mul_tw(_mm256_loadu_ps(s3 + 2 * k), tw3 + 2 * k);
+          const __m256 a0 = _mm256_add_ps(z0, z2);
+          const __m256 a1 = _mm256_sub_ps(z0, z2);
+          const __m256 a2 = _mm256_add_ps(z1, z3);
+          const __m256 t3 = mul_j_sgn(_mm256_sub_ps(z1, z3));
+          _mm256_storeu_ps(d0 + 2 * k, _mm256_add_ps(a0, a2));
+          _mm256_storeu_ps(d1 + 2 * k, _mm256_add_ps(a1, t3));
+          _mm256_storeu_ps(d2 + 2 * k, _mm256_sub_ps(a0, a2));
+          _mm256_storeu_ps(d3 + 2 * k, _mm256_sub_ps(a1, t3));
+        }
+      }
+      else
+      {
+        const float* s0 = reinterpret_cast<const float*>(src + q * l);
+        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
+        const float* s2 = reinterpret_cast<const float*>(src + (q + 2 * next_stride) * l);
+        const float* s3 = reinterpret_cast<const float*>(src + (q + 3 * next_stride) * l);
+        const float* s4 = reinterpret_cast<const float*>(src + (q + 4 * next_stride) * l);
+        const float* tw1 = tw_base;
+        const float* tw2 = tw_base + 2 * l;
+        const float* tw3 = tw_base + 4 * l;
+        const float* tw4 = tw_base + 6 * l;
+        float* d0 = reinterpret_cast<float*>(dst + q * rl);
+        float* d1 = d0 + 2 * l;
+        float* d2 = d0 + 4 * l;
+        float* d3 = d0 + 6 * l;
+        float* d4 = d0 + 8 * l;
+        for (; k + 4 <= l; k += 4)
+        {
+          const __m256 z0 = _mm256_loadu_ps(s0 + 2 * k);
+          const __m256 z1 = mul_tw(_mm256_loadu_ps(s1 + 2 * k), tw1 + 2 * k);
+          const __m256 z2 = mul_tw(_mm256_loadu_ps(s2 + 2 * k), tw2 + 2 * k);
+          const __m256 z3 = mul_tw(_mm256_loadu_ps(s3 + 2 * k), tw3 + 2 * k);
+          const __m256 z4 = mul_tw(_mm256_loadu_ps(s4 + 2 * k), tw4 + 2 * k);
+          const __m256 s14 = _mm256_add_ps(z1, z4);
+          const __m256 s23 = _mm256_add_ps(z2, z3);
+          const __m256 d14 = _mm256_sub_ps(z1, z4);
+          const __m256 d23 = _mm256_sub_ps(z2, z3);
+          const __m256 r1 = _mm256_add_ps(z0, _mm256_fmadd_ps(c5_1, s14, _mm256_mul_ps(c5_2, s23)));
+          const __m256 r2 = _mm256_add_ps(z0, _mm256_fmadd_ps(c5_2, s14, _mm256_mul_ps(c5_1, s23)));
+          const __m256 q1 = mul_j_sgn(_mm256_fmadd_ps(s5_1, d14, _mm256_mul_ps(s5_2, d23)));
+          const __m256 q2 = mul_j_sgn(_mm256_fmsub_ps(s5_2, d14, _mm256_mul_ps(s5_1, d23)));
+          _mm256_storeu_ps(d0 + 2 * k, _mm256_add_ps(z0, _mm256_add_ps(s14, s23)));
+          _mm256_storeu_ps(d1 + 2 * k, _mm256_add_ps(r1, q1));
+          _mm256_storeu_ps(d2 + 2 * k, _mm256_add_ps(r2, q2));
+          _mm256_storeu_ps(d3 + 2 * k, _mm256_sub_ps(r2, q2));
+          _mm256_storeu_ps(d4 + 2 * k, _mm256_sub_ps(r1, q1));
+        }
+      }
+    }
+    scalar::fft_stockham_tail(src, dst, twiddles, radix, l, next_stride, k, q, inverse);
+  }
+}
+
 auto avx2_viterbi_acs_i16(
     const int16_t* prev,
     const int8_t* sym_lut16,
@@ -731,6 +957,218 @@ auto avx2_crc32c(uint32_t state, const uint8_t* data, std::size_t len) noexcept 
 #endif
 }
 
+auto avx2_ldpc_qc_layer_f32(
+    float* post_rot,
+    float* c2v_base,
+    std::size_t deg,
+    std::size_t z,
+    float norm_factor,
+    float offset_beta) noexcept -> void
+{
+  const __m256 v_inf = _mm256_set1_ps(1.0e9f);
+  const __m256 v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+  const __m256 v_sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int32_t>(0x80000000U)));
+  const __m256 v_alpha = _mm256_set1_ps(norm_factor);
+  const __m256 v_beta = _mm256_set1_ps(offset_beta);
+  const __m256 v_zero = _mm256_setzero_ps();
+  const __m256 v_cap32 = _mm256_set1_ps(32.0f);
+  const __m256 v_cap64 = _mm256_set1_ps(64.0f);
+  const __m256 v_ncap64 = _mm256_set1_ps(-64.0f);
+
+  std::size_t k = 0;
+  for (; k + 8 <= z; k += 8)
+  {
+    __m256 min1 = v_inf;
+    __m256 min2 = v_inf;
+    __m256i min1_idx = _mm256_setzero_si256();
+    __m256 row_sign = v_zero;
+
+    for (std::size_t j = 0; j < deg; ++j)
+    {
+      const std::size_t idx = j * z + k;
+      const __m256 q = _mm256_sub_ps(_mm256_loadu_ps(post_rot + idx), _mm256_loadu_ps(c2v_base + idx));
+      _mm256_storeu_ps(post_rot + idx, q);
+
+      row_sign = _mm256_xor_ps(row_sign, _mm256_and_ps(q, v_sign_mask));
+      const __m256 mag = _mm256_and_ps(q, v_abs_mask);
+
+      const __m256 lt1 = _mm256_cmp_ps(mag, min1, _CMP_LT_OQ);
+      const __m256 lt2 = _mm256_cmp_ps(mag, min2, _CMP_LT_OQ);
+      min2 = _mm256_blendv_ps(_mm256_blendv_ps(min2, mag, lt2), min1, lt1);
+      min1 = _mm256_blendv_ps(min1, mag, lt1);
+      const __m256i v_j = _mm256_set1_epi32(static_cast<int32_t>(j));
+      min1_idx = _mm256_blendv_epi8(min1_idx, v_j, _mm256_castps_si256(lt1));
+    }
+
+    for (std::size_t j = 0; j < deg; ++j)
+    {
+      const std::size_t idx = j * z + k;
+      const __m256 q = _mm256_loadu_ps(post_rot + idx);
+      const __m256 is_min1 = _mm256_castsi256_ps(_mm256_cmpeq_epi32(min1_idx, _mm256_set1_epi32(static_cast<int32_t>(j))));
+      const __m256 raw_mag = _mm256_blendv_ps(min1, min2, is_min1);
+      const __m256 scaled = _mm256_min_ps(_mm256_max_ps(_mm256_fmsub_ps(v_alpha, raw_mag, v_beta), v_zero), v_cap32);
+      const __m256 ext_sign = _mm256_xor_ps(row_sign, _mm256_and_ps(q, v_sign_mask));
+      const __m256 r_new = _mm256_or_ps(scaled, ext_sign);
+      _mm256_storeu_ps(c2v_base + idx, r_new);
+      const __m256 post_new = _mm256_max_ps(_mm256_min_ps(_mm256_add_ps(q, r_new), v_cap64), v_ncap64);
+      _mm256_storeu_ps(post_rot + idx, post_new);
+    }
+  }
+  scalar::ldpc_qc_layer_tail(post_rot, c2v_base, deg, z, k, norm_factor, offset_beta);
+}
+
+SIG_ALWAYS_INLINE auto log1p_exp_neg_avx2(__m256 diff) noexcept -> __m256
+{
+  const __m256 active = _mm256_cmp_ps(diff, _mm256_set1_ps(15.0f), _CMP_LT_OQ);
+  const __m256 neg_d = _mm256_min_ps(_mm256_sub_ps(_mm256_setzero_ps(), diff), _mm256_setzero_ps());
+
+  // e = exp(-diff) via base-2 Cody-Waite reduction and degree-5 polynomial on [-ln2/2, ln2/2].
+  const __m256 t = _mm256_round_ps(_mm256_mul_ps(neg_d, _mm256_set1_ps(1.4426950408889634f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256 r = _mm256_fnmadd_ps(t, _mm256_set1_ps(0.6931471805599453f), neg_d);
+  __m256 pe = _mm256_fmadd_ps(r, _mm256_set1_ps(0.0083333333f), _mm256_set1_ps(0.0416666667f));
+  pe = _mm256_fmadd_ps(r, pe, _mm256_set1_ps(0.16666667f));
+  pe = _mm256_fmadd_ps(r, pe, _mm256_set1_ps(0.5f));
+  pe = _mm256_fmadd_ps(r, pe, _mm256_set1_ps(1.0f));
+  pe = _mm256_fmadd_ps(r, pe, _mm256_set1_ps(1.0f));
+
+  const __m256i ki = _mm256_max_epi32(_mm256_cvtps_epi32(t), _mm256_set1_epi32(-120));
+  const __m256 pow2k = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ki, _mm256_set1_epi32(127)), 23));
+  const __m256 e = _mm256_mul_ps(pe, pow2k);
+
+  // ln(1 + e) = 2*u * (1 + u^2/3 + u^4/5 + u^6/7 + u^8/9) where u = e / (2 + e) in [0, 1/3].
+  const __m256 u = _mm256_div_ps(e, _mm256_add_ps(_mm256_set1_ps(2.0f), e));
+  const __m256 u2 = _mm256_mul_ps(u, u);
+  __m256 lu = _mm256_fmadd_ps(u2, _mm256_set1_ps(1.0f / 9.0f), _mm256_set1_ps(1.0f / 7.0f));
+  lu = _mm256_fmadd_ps(u2, lu, _mm256_set1_ps(0.2f));
+  lu = _mm256_fmadd_ps(u2, lu, _mm256_set1_ps(1.0f / 3.0f));
+  lu = _mm256_fmadd_ps(u2, lu, _mm256_set1_ps(1.0f));
+  const __m256 corr = _mm256_mul_ps(_mm256_add_ps(u, u), lu);
+  return _mm256_and_ps(corr, active);
+}
+
+template <bool ExactLogMap>
+auto turbo_lte_siso_avx2_impl(
+    const float* sys,
+    const float* apriori,
+    const float* par,
+    const float* tail6,
+    std::size_t k,
+    float ext_scale,
+    float* alpha_scratch,
+    float* ext_out,
+    float* app_out) noexcept -> void
+{
+  const __m256 v_neg_inf = _mm256_set1_ps(-1.0e9f);
+  const __m256 v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+  const __m256i pre0_perm = _mm256_setr_epi32(0, 3, 4, 7, 1, 2, 5, 6);
+  const __m256i pre1_perm = _mm256_setr_epi32(1, 2, 5, 6, 0, 3, 4, 7);
+  const __m256i nxt0_perm = _mm256_setr_epi32(0, 4, 5, 1, 2, 6, 7, 3);
+  const __m256i nxt1_perm = _mm256_setr_epi32(4, 0, 1, 5, 6, 2, 3, 7);
+  const __m256i zero_perm = _mm256_setzero_si256();
+  const __m256 fwd_par_sign = _mm256_castsi256_ps(_mm256_setr_epi32(
+      0, static_cast<int32_t>(0x80000000U), static_cast<int32_t>(0x80000000U), 0,
+      0, static_cast<int32_t>(0x80000000U), static_cast<int32_t>(0x80000000U), 0));
+  const __m256 bwd_par_sign = _mm256_castsi256_ps(_mm256_setr_epi32(
+      0, 0, static_cast<int32_t>(0x80000000U), static_cast<int32_t>(0x80000000U),
+      static_cast<int32_t>(0x80000000U), static_cast<int32_t>(0x80000000U), 0, 0));
+
+  auto v_max_star = [&](__m256 a, __m256 b) noexcept -> __m256
+  {
+    const __m256 hi = _mm256_max_ps(a, b);
+    if constexpr (!ExactLogMap)
+    {
+      return hi;
+    }
+    else
+    {
+      const __m256 diff = _mm256_and_ps(_mm256_sub_ps(a, b), v_abs_mask);
+      return _mm256_add_ps(hi, log1p_exp_neg_avx2(diff));
+    }
+  };
+
+  auto hreduce_max_star = [&](__m256 v) noexcept -> float
+  {
+    const __m256 s4 = v_max_star(v, _mm256_permute2f128_ps(v, v, 0x01));
+    const __m256 s2 = v_max_star(s4, _mm256_permute_ps(s4, 0x4E));
+    const __m256 s1 = v_max_star(s2, _mm256_permute_ps(s2, 0xB1));
+    return _mm256_cvtss_f32(s1);
+  };
+
+  __m256 alpha = _mm256_setr_ps(0.0f, -1.0e9f, -1.0e9f, -1.0e9f, -1.0e9f, -1.0e9f, -1.0e9f, -1.0e9f);
+  _mm256_storeu_ps(alpha_scratch, alpha);
+
+  for (std::size_t i = 0; i < k; ++i)
+  {
+    const __m256 v_hs = _mm256_set1_ps(0.5f * (sys[i] + apriori[i]));
+    const __m256 v_hp = _mm256_set1_ps(0.5f * par[i]);
+    const __m256 g0 = _mm256_add_ps(v_hs, _mm256_xor_ps(v_hp, fwd_par_sign));
+    const __m256 a0 = _mm256_add_ps(_mm256_permutevar8x32_ps(alpha, pre0_perm), g0);
+    const __m256 a1 = _mm256_sub_ps(_mm256_permutevar8x32_ps(alpha, pre1_perm), g0);
+    const __m256 nxt = v_max_star(a0, a1);
+    alpha = _mm256_sub_ps(nxt, _mm256_permutevar8x32_ps(nxt, zero_perm));
+    _mm256_storeu_ps(alpha_scratch + (i + 1) * 8, alpha);
+  }
+
+  // Vectorized 3-step termination for backward beta initialization.
+  __m256 beta = _mm256_setr_ps(0.0f, -1.0e9f, -1.0e9f, -1.0e9f, -1.0e9f, -1.0e9f, -1.0e9f, -1.0e9f);
+  for (int t = 2; t >= 0; --t)
+  {
+    const __m256 v_hs = _mm256_set1_ps(0.5f * tail6[2 * t]);
+    const __m256 v_hp = _mm256_set1_ps(0.5f * tail6[2 * t + 1]);
+    const __m256 bg0 = _mm256_add_ps(v_hs, _mm256_xor_ps(v_hp, bwd_par_sign));
+    const __m256 b0 = _mm256_add_ps(_mm256_permutevar8x32_ps(beta, nxt0_perm), bg0);
+    const __m256 b1 = _mm256_sub_ps(_mm256_permutevar8x32_ps(beta, nxt1_perm), bg0);
+    const __m256 nb = v_max_star(b0, b1);
+    beta = _mm256_sub_ps(nb, _mm256_permutevar8x32_ps(nb, zero_perm));
+  }
+  (void)v_neg_inf;
+
+  for (std::size_t ii = k; ii > 0; --ii)
+  {
+    const std::size_t i = ii - 1;
+    const __m256 cur_a = _mm256_loadu_ps(alpha_scratch + i * 8);
+    const float l_in = sys[i] + apriori[i];
+    const __m256 v_hs = _mm256_set1_ps(0.5f * l_in);
+    const __m256 v_hp = _mm256_set1_ps(0.5f * par[i]);
+    const __m256 bg0 = _mm256_add_ps(v_hs, _mm256_xor_ps(v_hp, bwd_par_sign));
+
+    const __m256 b0 = _mm256_add_ps(_mm256_permutevar8x32_ps(beta, nxt0_perm), bg0);
+    const __m256 b1 = _mm256_sub_ps(_mm256_permutevar8x32_ps(beta, nxt1_perm), bg0);
+
+    const float m0 = hreduce_max_star(_mm256_add_ps(cur_a, b0));
+    const float m1 = hreduce_max_star(_mm256_add_ps(cur_a, b1));
+
+    const float app = m0 - m1;
+    app_out[i] = app;
+    ext_out[i] = std::clamp((app - l_in) * ext_scale, -24.0f, 24.0f);
+
+    const __m256 nb = v_max_star(b0, b1);
+    beta = _mm256_sub_ps(nb, _mm256_permutevar8x32_ps(nb, zero_perm));
+  }
+}
+
+auto avx2_turbo_lte_siso_f32(
+    const float* sys,
+    const float* apriori,
+    const float* par,
+    const float* tail6,
+    std::size_t k,
+    float ext_scale,
+    bool exact_log_map,
+    float* alpha_scratch,
+    float* ext_out,
+    float* app_out) noexcept -> void
+{
+  if (exact_log_map)
+  {
+    turbo_lte_siso_avx2_impl<true>(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
+  }
+  else
+  {
+    turbo_lte_siso_avx2_impl<false>(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
+  }
+}
+
 const target_table_t AVX2_TABLE = {
     arch_e::avx2,
     "avx2",
@@ -756,9 +1194,13 @@ const target_table_t AVX2_TABLE = {
     avx2_nco_mix_cf32,
     avx2_fft_radix4_first_cf32,
     avx2_fft_radix2_stage_cf32,
+    avx2_fft_radix4_stage_cf32,
+    avx2_fft_stockham_stage_cf32,
     avx2_viterbi_acs_i16,
     avx2_crc32_ieee,
     avx2_crc32c,
+    avx2_ldpc_qc_layer_f32,
+    avx2_turbo_lte_siso_f32,
 };
 
 } // namespace

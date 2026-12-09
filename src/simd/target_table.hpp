@@ -50,6 +50,8 @@ struct target_table_t
   void (*nco_mix_cf32)(const std::complex<float>* in_nullable, std::complex<float>* out, std::size_t n, uint64_t& phase_inout, uint64_t phase_inc, float sign) noexcept;
   void (*fft_radix4_first_cf32)(std::complex<float>* data, std::size_t n, bool inverse) noexcept;
   void (*fft_radix2_stage_cf32)(std::complex<float>* data, const std::complex<float>* twiddles, std::size_t n, std::size_t half_m, bool inverse) noexcept;
+  void (*fft_radix4_stage_cf32)(std::complex<float>* data, const std::complex<float>* tw1, const std::complex<float>* tw2, std::size_t n, std::size_t quarter_m, bool inverse) noexcept;
+  void (*fft_stockham_stage_cf32)(const std::complex<float>* src, std::complex<float>* dst, const std::complex<float>* twiddles, std::size_t radix, std::size_t sub_len, std::size_t next_stride, bool inverse) noexcept;
   void (*viterbi_acs_i16)(
       const int16_t* prev_metrics,
       const int8_t* sym_lut16,
@@ -62,6 +64,18 @@ struct target_table_t
       std::size_t half_states) noexcept;
   uint32_t (*crc32_ieee)(uint32_t state, const uint8_t* data, std::size_t len) noexcept;
   uint32_t (*crc32c)(uint32_t state, const uint8_t* data, std::size_t len) noexcept;
+  void (*ldpc_qc_layer_f32)(float* post_rot, float* c2v_base, std::size_t deg, std::size_t z, float norm_factor, float offset_beta) noexcept;
+  void (*turbo_lte_siso_f32)(
+      const float* sys,
+      const float* apriori,
+      const float* par,
+      const float* tail6,
+      std::size_t k,
+      float ext_scale,
+      bool exact_log_map,
+      float* alpha_scratch,
+      float* ext_out,
+      float* app_out) noexcept;
 };
 
 auto get_scalar_table() noexcept -> const target_table_t&;
@@ -285,6 +299,377 @@ SIG_ALWAYS_INLINE auto crc32_ref_scalar(uint32_t state, const uint8_t* data, std
     c = (c >> 8) ^ TABLE[(c ^ data[i]) & 0xFFU];
   }
   return c;
+}
+
+SIG_ALWAYS_INLINE auto tw_mul_cf32(std::complex<float> v, std::complex<float> w, bool inverse) noexcept -> std::complex<float>
+{
+  if (!inverse)
+  {
+    return {v.real() * w.real() - v.imag() * w.imag(), v.real() * w.imag() + v.imag() * w.real()};
+  }
+  return {v.real() * w.real() + v.imag() * w.imag(), v.imag() * w.real() - v.real() * w.imag()};
+}
+
+SIG_ALWAYS_INLINE auto fft_radix4_group_tail(
+    std::complex<float>* base_ptr,
+    const std::complex<float>* tw1,
+    const std::complex<float>* tw2,
+    std::size_t start,
+    std::size_t quarter_m,
+    bool inverse) noexcept -> void
+{
+  auto* p0 = base_ptr;
+  auto* p1 = base_ptr + quarter_m;
+  auto* p2 = base_ptr + 2 * quarter_m;
+  auto* p3 = base_ptr + 3 * quarter_m;
+  const auto* tw2_b = tw2 + quarter_m;
+
+  for (std::size_t j = start; j < quarter_m; ++j)
+  {
+    const auto x0 = p0[j];
+    const auto x1 = p1[j];
+    const auto x2 = p2[j];
+    const auto x3 = p3[j];
+    const auto w1 = tw1[j];
+
+    const auto t0 = tw_mul_cf32(x1, w1, inverse);
+    const auto t1 = tw_mul_cf32(x3, w1, inverse);
+
+    const auto u0 = x0 + t0;
+    const auto u1 = x0 - t0;
+    const auto u2 = x2 + t1;
+    const auto u3 = x2 - t1;
+
+    const auto t2 = tw_mul_cf32(u2, tw2[j], inverse);
+    const auto t3 = tw_mul_cf32(u3, tw2_b[j], inverse);
+
+    p0[j] = u0 + t2;
+    p2[j] = u0 - t2;
+    p1[j] = u1 + t3;
+    p3[j] = u1 - t3;
+  }
+}
+
+SIG_ALWAYS_INLINE auto fft_stockham_tail(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    const std::complex<float>* twiddles,
+    std::size_t radix,
+    std::size_t l,
+    std::size_t m_next,
+    std::size_t start_k,
+    std::size_t q,
+    bool inverse) noexcept -> void
+{
+  const float sgn = inverse ? 1.0f : -1.0f;
+  const std::size_t rl = radix * l;
+  constexpr float SIN_120 = 0.86602540378443864676f;
+  constexpr float C5_1 = 0.30901699437494742410f;
+  constexpr float C5_2 = -0.80901699437494742410f;
+  constexpr float S5_1 = 0.95105651629515357212f;
+  constexpr float S5_2 = 0.58778525229247312917f;
+
+  if (radix == 2)
+  {
+    const auto* s0 = src + q * l;
+    const auto* s1 = src + (q + m_next) * l;
+    const auto* tw1 = twiddles;
+    auto* d0 = dst + q * rl;
+    auto* d1 = d0 + l;
+    for (std::size_t k = start_k; k < l; ++k)
+    {
+      const auto z0 = s0[k];
+      const auto z1 = tw_mul_cf32(s1[k], tw1[k], inverse);
+      d0[k] = z0 + z1;
+      d1[k] = z0 - z1;
+    }
+  }
+  else if (radix == 3)
+  {
+    const auto* s0 = src + q * l;
+    const auto* s1 = src + (q + m_next) * l;
+    const auto* s2 = src + (q + 2 * m_next) * l;
+    const auto* tw1 = twiddles;
+    const auto* tw2 = twiddles + l;
+    auto* d0 = dst + q * rl;
+    auto* d1 = d0 + l;
+    auto* d2 = d0 + 2 * l;
+    for (std::size_t k = start_k; k < l; ++k)
+    {
+      const auto z0 = s0[k];
+      const auto z1 = tw_mul_cf32(s1[k], tw1[k], inverse);
+      const auto z2 = tw_mul_cf32(s2[k], tw2[k], inverse);
+      const auto sum12 = z1 + z2;
+      const auto dif12 = z1 - z2;
+      const auto center = z0 - 0.5f * sum12;
+      const std::complex<float> rot{-sgn * SIN_120 * dif12.imag(), sgn * SIN_120 * dif12.real()};
+      d0[k] = z0 + sum12;
+      d1[k] = center + rot;
+      d2[k] = center - rot;
+    }
+  }
+  else if (radix == 4)
+  {
+    const auto* s0 = src + q * l;
+    const auto* s1 = src + (q + m_next) * l;
+    const auto* s2 = src + (q + 2 * m_next) * l;
+    const auto* s3 = src + (q + 3 * m_next) * l;
+    const auto* tw1 = twiddles;
+    const auto* tw2 = twiddles + l;
+    const auto* tw3 = twiddles + 2 * l;
+    auto* d0 = dst + q * rl;
+    auto* d1 = d0 + l;
+    auto* d2 = d0 + 2 * l;
+    auto* d3 = d0 + 3 * l;
+    for (std::size_t k = start_k; k < l; ++k)
+    {
+      const auto z0 = s0[k];
+      const auto z1 = tw_mul_cf32(s1[k], tw1[k], inverse);
+      const auto z2 = tw_mul_cf32(s2[k], tw2[k], inverse);
+      const auto z3 = tw_mul_cf32(s3[k], tw3[k], inverse);
+      const auto a0 = z0 + z2;
+      const auto a1 = z0 - z2;
+      const auto a2 = z1 + z3;
+      const auto d13 = z1 - z3;
+      const std::complex<float> t3{-sgn * d13.imag(), sgn * d13.real()};
+      d0[k] = a0 + a2;
+      d1[k] = a1 + t3;
+      d2[k] = a0 - a2;
+      d3[k] = a1 - t3;
+    }
+  }
+  else
+  {
+    const auto* s0 = src + q * l;
+    const auto* s1 = src + (q + m_next) * l;
+    const auto* s2 = src + (q + 2 * m_next) * l;
+    const auto* s3 = src + (q + 3 * m_next) * l;
+    const auto* s4 = src + (q + 4 * m_next) * l;
+    const auto* tw1 = twiddles;
+    const auto* tw2 = twiddles + l;
+    const auto* tw3 = twiddles + 2 * l;
+    const auto* tw4 = twiddles + 3 * l;
+    auto* d0 = dst + q * rl;
+    auto* d1 = d0 + l;
+    auto* d2 = d0 + 2 * l;
+    auto* d3 = d0 + 3 * l;
+    auto* d4 = d0 + 4 * l;
+    for (std::size_t k = start_k; k < l; ++k)
+    {
+      const auto z0 = s0[k];
+      const auto z1 = tw_mul_cf32(s1[k], tw1[k], inverse);
+      const auto z2 = tw_mul_cf32(s2[k], tw2[k], inverse);
+      const auto z3 = tw_mul_cf32(s3[k], tw3[k], inverse);
+      const auto z4 = tw_mul_cf32(s4[k], tw4[k], inverse);
+      const auto s14 = z1 + z4;
+      const auto s23 = z2 + z3;
+      const auto d14 = z1 - z4;
+      const auto d23 = z2 - z3;
+      const auto r1 = z0 + C5_1 * s14 + C5_2 * s23;
+      const auto r2 = z0 + C5_2 * s14 + C5_1 * s23;
+      const auto q1_raw = S5_1 * d14 + S5_2 * d23;
+      const auto q2_raw = S5_2 * d14 - S5_1 * d23;
+      const std::complex<float> q1{-sgn * q1_raw.imag(), sgn * q1_raw.real()};
+      const std::complex<float> q2{-sgn * q2_raw.imag(), sgn * q2_raw.real()};
+      d0[k] = z0 + s14 + s23;
+      d1[k] = r1 + q1;
+      d2[k] = r2 + q2;
+      d3[k] = r2 - q2;
+      d4[k] = r1 - q1;
+    }
+  }
+}
+
+SIG_ALWAYS_INLINE auto ldpc_qc_layer_tail(
+    float* post_rot,
+    float* c2v_base,
+    std::size_t deg,
+    std::size_t z,
+    std::size_t start_k,
+    float norm_factor,
+    float offset_beta) noexcept -> void
+{
+  for (std::size_t k = start_k; k < z; ++k)
+  {
+    float min1 = 1.0e9f;
+    float min2 = 1.0e9f;
+    std::size_t min1_idx = 0;
+    uint32_t neg_mask = 0U;
+    uint32_t row_parity = 0U;
+
+    for (std::size_t j = 0; j < deg; ++j)
+    {
+      const std::size_t idx = j * z + k;
+      const float q = post_rot[idx] - c2v_base[idx];
+      post_rot[idx] = q;
+      const uint32_t is_neg = (q < 0.0f) ? 1U : 0U;
+      neg_mask |= (is_neg << j);
+      row_parity ^= is_neg;
+      const float mag = std::fabs(q);
+      if (mag < min1)
+      {
+        min2 = min1;
+        min1 = mag;
+        min1_idx = j;
+      }
+      else if (mag < min2)
+      {
+        min2 = mag;
+      }
+    }
+
+    for (std::size_t j = 0; j < deg; ++j)
+    {
+      const std::size_t idx = j * z + k;
+      const float mag = (j == min1_idx) ? min2 : min1;
+      const float scaled = std::clamp(norm_factor * mag - offset_beta, 0.0f, 32.0f);
+      const uint32_t ext_neg = row_parity ^ ((neg_mask >> j) & 1U);
+      const float r_new = (ext_neg != 0U) ? -scaled : scaled;
+      c2v_base[idx] = r_new;
+      post_rot[idx] = std::clamp(post_rot[idx] + r_new, -64.0f, 64.0f);
+    }
+  }
+}
+
+SIG_ALWAYS_INLINE auto turbo_max_star_scalar(float a, float b, bool exact) noexcept -> float
+{
+  const float hi = a > b ? a : b;
+  if (!exact)
+  {
+    return hi;
+  }
+  const float diff = a > b ? (a - b) : (b - a);
+  if (diff > 15.0f)
+  {
+    return hi;
+  }
+  return hi + std::log1pf(std::exp(-diff));
+}
+
+SIG_ALWAYS_INLINE auto turbo_lte_siso_scalar(
+    const float* sys,
+    const float* apriori,
+    const float* par,
+    const float* tail6,
+    std::size_t k,
+    float ext_scale,
+    bool exact_log_map,
+    float* alpha_scratch,
+    float* ext_out,
+    float* app_out) noexcept -> void
+{
+  static constexpr std::array<std::array<uint8_t, 2>, 8> NEXT_ST = {{
+      {0, 4},
+      {4, 0},
+      {5, 1},
+      {1, 5},
+      {2, 6},
+      {6, 2},
+      {7, 3},
+      {3, 7},
+  }};
+  static constexpr std::array<uint8_t, 8> PAR_SIGN = {{0, 0, 1, 1, 1, 1, 0, 0}};
+  constexpr float NEG_INF = -1.0e9f;
+
+  alpha_scratch[0] = 0.0f;
+  for (std::size_t s = 1; s < 8; ++s)
+  {
+    alpha_scratch[s] = NEG_INF;
+  }
+
+  for (std::size_t i = 0; i < k; ++i)
+  {
+    const float* cur_a = alpha_scratch + i * 8;
+    float* nxt_a = alpha_scratch + (i + 1) * 8;
+    for (std::size_t s = 0; s < 8; ++s)
+    {
+      nxt_a[s] = NEG_INF;
+    }
+
+    const float hs = 0.5f * (sys[i] + apriori[i]);
+    const float hp = 0.5f * par[i];
+
+    for (std::size_t s = 0; s < 8; ++s)
+    {
+      const float as = cur_a[s];
+      const float g0 = hs + (PAR_SIGN[s] == 0U ? hp : -hp);
+      const float g1 = -g0;
+      const uint8_t ns0 = NEXT_ST[s][0];
+      const uint8_t ns1 = NEXT_ST[s][1];
+      nxt_a[ns0] = turbo_max_star_scalar(nxt_a[ns0], as + g0, exact_log_map);
+      nxt_a[ns1] = turbo_max_star_scalar(nxt_a[ns1], as + g1, exact_log_map);
+    }
+
+    const float norm = nxt_a[0];
+    for (std::size_t s = 0; s < 8; ++s)
+    {
+      nxt_a[s] -= norm;
+    }
+  }
+
+  std::array<float, 8> beta{};
+  std::array<float, 8> nxt_beta{};
+  beta[0] = 0.0f;
+  for (std::size_t s = 1; s < 8; ++s)
+  {
+    beta[s] = NEG_INF;
+  }
+
+  for (int t = 2; t >= 0; --t)
+  {
+    const float hs = 0.5f * tail6[2 * t];
+    const float hp = 0.5f * tail6[2 * t + 1];
+    for (std::size_t s = 0; s < 8; ++s)
+    {
+      const float g0 = hs + (PAR_SIGN[s] == 0U ? hp : -hp);
+      const float g1 = -g0;
+      nxt_beta[s] = turbo_max_star_scalar(
+          beta[NEXT_ST[s][0]] + g0,
+          beta[NEXT_ST[s][1]] + g1,
+          exact_log_map);
+    }
+    const float norm = nxt_beta[0];
+    for (std::size_t s = 0; s < 8; ++s)
+    {
+      beta[s] = nxt_beta[s] - norm;
+    }
+  }
+
+  for (std::size_t ii = k; ii > 0; --ii)
+  {
+    const std::size_t i = ii - 1;
+    const float* cur_a = alpha_scratch + i * 8;
+    const float l_in = sys[i] + apriori[i];
+    const float hs = 0.5f * l_in;
+    const float hp = 0.5f * par[i];
+
+    float m0 = NEG_INF;
+    float m1 = NEG_INF;
+
+    for (std::size_t s = 0; s < 8; ++s)
+    {
+      const float as = cur_a[s];
+      const float gp = (PAR_SIGN[s] == 0U) ? hp : -hp;
+      const float g0 = hs + gp;
+      const float g1 = -g0;
+      const float b0 = beta[NEXT_ST[s][0]] + g0;
+      const float b1 = beta[NEXT_ST[s][1]] + g1;
+
+      m0 = turbo_max_star_scalar(m0, as + b0, exact_log_map);
+      m1 = turbo_max_star_scalar(m1, as + b1, exact_log_map);
+      nxt_beta[s] = turbo_max_star_scalar(b0, b1, exact_log_map);
+    }
+
+    const float app = m0 - m1;
+    app_out[i] = app;
+    ext_out[i] = std::clamp((app - l_in) * ext_scale, -24.0f, 24.0f);
+
+    const float norm = nxt_beta[0];
+    for (std::size_t s = 0; s < 8; ++s)
+    {
+      beta[s] = nxt_beta[s] - norm;
+    }
+  }
 }
 
 } // namespace scalar

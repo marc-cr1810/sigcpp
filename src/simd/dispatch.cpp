@@ -516,6 +516,68 @@ auto fft_radix2_stage(
   }
 }
 
+auto fft_radix4_stage(
+    std::complex<float>* data,
+    const std::complex<float>* tw1,
+    const std::complex<float>* tw2,
+    std::size_t n,
+    std::size_t quarter_m,
+    bool inverse) noexcept -> void
+{
+  if (n >= 4 * quarter_m && quarter_m > 0 && data != nullptr && tw1 != nullptr && tw2 != nullptr)
+  {
+    active_table().fft_radix4_stage_cf32(data, tw1, tw2, n, quarter_m, inverse);
+  }
+}
+
+auto fft_stockham_stage(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    const std::complex<float>* twiddles,
+    std::size_t radix,
+    std::size_t sub_len,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  if (src != nullptr && dst != nullptr && twiddles != nullptr && sub_len > 0 && next_stride > 0)
+  {
+    active_table().fft_stockham_stage_cf32(src, dst, twiddles, radix, sub_len, next_stride, inverse);
+  }
+}
+
+auto ldpc_qc_layer_f32(
+    float* post_rot,
+    float* c2v_base,
+    std::size_t deg,
+    std::size_t z,
+    float norm_factor,
+    float offset_beta) noexcept -> void
+{
+  if (post_rot != nullptr && c2v_base != nullptr && deg > 0 && z > 0)
+  {
+    active_table().ldpc_qc_layer_f32(post_rot, c2v_base, deg, z, norm_factor, offset_beta);
+  }
+}
+
+auto turbo_lte_siso_f32(
+    const float* sys,
+    const float* apriori,
+    const float* par,
+    const float* tail6,
+    std::size_t k,
+    float ext_scale,
+    bool exact_log_map,
+    float* alpha_scratch,
+    float* ext_out,
+    float* app_out) noexcept -> void
+{
+  if (sys != nullptr && apriori != nullptr && par != nullptr && tail6 != nullptr && k > 0 &&
+      alpha_scratch != nullptr && ext_out != nullptr && app_out != nullptr)
+  {
+    active_table().turbo_lte_siso_f32(sys, apriori, par, tail6, k, ext_scale, exact_log_map, alpha_scratch, ext_out, app_out);
+  }
+}
+
 auto viterbi_acs_step(
     const int16_t* prev_metrics,
     const int8_t* sym_lut16,

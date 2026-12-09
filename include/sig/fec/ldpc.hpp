@@ -12,6 +12,7 @@
 #include "sig/core/config.hpp"
 #include "sig/core/error.hpp"
 #include "sig/core/types.hpp"
+#include "sig/simd/kernels.hpp"
 
 namespace sig
 {
@@ -166,11 +167,31 @@ public:
     if (!m_base.resize(base_rows * base_cols) ||
         !m_row_offsets.resize(m + 1) ||
         !m_edge_vars.resize(base_nnz * expansion_z) ||
+        !m_qc_row_off.resize(base_rows + 1) ||
+        !m_qc_cols.resize(base_nnz) ||
+        !m_qc_shifts.resize(base_nnz) ||
         !m_info_syndrome.resize(m))
     {
       return std::unexpected(error_e::out_of_memory);
     }
     std::copy_n(base_shifts.data(), base_rows * base_cols, m_base.data());
+
+    std::size_t qc_cursor = 0;
+    for (std::size_t rb = 0; rb < base_rows; ++rb)
+    {
+      m_qc_row_off[rb] = static_cast<uint32_t>(qc_cursor);
+      for (std::size_t cb = 0; cb < base_cols; ++cb)
+      {
+        const int16_t sh = m_base[rb * base_cols + cb];
+        if (sh >= 0)
+        {
+          m_qc_cols[qc_cursor] = static_cast<uint16_t>(cb);
+          m_qc_shifts[qc_cursor] = static_cast<uint16_t>(sh);
+          ++qc_cursor;
+        }
+      }
+    }
+    m_qc_row_off[base_rows] = static_cast<uint32_t>(qc_cursor);
 
     // Build expanded CSR check-to-variable adjacency table once at configuration time.
     std::size_t edge_cursor = 0;
@@ -253,6 +274,26 @@ public:
   [[nodiscard]] auto edge_vars() const noexcept -> std::span<const uint32_t>
   {
     return m_edge_vars.span();
+  }
+
+  [[nodiscard]] auto base_rows() const noexcept -> std::size_t
+  {
+    return m_base_rows;
+  }
+
+  [[nodiscard]] auto qc_row_offsets() const noexcept -> std::span<const uint32_t>
+  {
+    return m_qc_row_off.span();
+  }
+
+  [[nodiscard]] auto qc_edge_cols() const noexcept -> std::span<const uint16_t>
+  {
+    return m_qc_cols.span();
+  }
+
+  [[nodiscard]] auto qc_edge_shifts() const noexcept -> std::span<const uint16_t>
+  {
+    return m_qc_shifts.span();
   }
 
   // Verify `H * codeword^T == 0 (mod 2)` across all M parity-check equations.
@@ -520,6 +561,9 @@ private:
   aligned_buffer_t<int16_t> m_base;
   aligned_buffer_t<uint32_t> m_row_offsets;
   aligned_buffer_t<uint32_t> m_edge_vars;
+  aligned_buffer_t<uint32_t> m_qc_row_off;
+  aligned_buffer_t<uint16_t> m_qc_cols;
+  aligned_buffer_t<uint16_t> m_qc_shifts;
   aligned_buffer_t<uint8_t> m_info_syndrome;
   aligned_buffer_t<uint64_t> m_gen_bits;
 
@@ -562,16 +606,20 @@ public:
     {
       return std::unexpected(error_e::invalid_argument);
     }
+    const std::size_t z = code.expansion_factor();
     if (!m_post.resize(code.codeword_size()) ||
         !m_c2v.resize(code.num_edges()) ||
         !m_hard.resize(code.codeword_size()) ||
-        !m_f32_scratch.resize(code.codeword_size()))
+        !m_f32_scratch.resize(code.codeword_size()) ||
+        !m_qc_rot.resize(qc_ldpc_code_t::MAX_ROW_DEGREE * std::max<std::size_t>(z, 1)) ||
+        !m_qc_syn.resize(std::max<std::size_t>(z, 1)))
     {
       return std::unexpected(error_e::out_of_memory);
     }
     m_info_size = code.info_size();
     m_codeword_size = code.codeword_size();
     m_num_checks = code.parity_size();
+    m_z = z;
     m_valid = true;
     return {};
   }
@@ -610,13 +658,77 @@ public:
       m_hard[v] = lv < 0.0f ? uint8_t{1} : uint8_t{0};
     }
 
-    if (code.check_syndrome(m_hard.span()))
+    const bool use_qc_simd = (m_z >= 4);
+    if (use_qc_simd ? check_qc_syndrome(code) : code.check_syndrome(m_hard.span()))
     {
       std::copy_n(m_hard.data(), out_count, bits_out.data());
       return ldpc_decode_stats_t{0, true};
     }
 
     m_c2v.fill(0.0f);
+
+    if (use_qc_simd)
+    {
+      const std::size_t base_rows = code.base_rows();
+      const auto qc_roff = code.qc_row_offsets();
+      const auto qc_cols = code.qc_edge_cols();
+      const auto qc_shifts = code.qc_edge_shifts();
+      float* post = m_post.data();
+      float* rot = m_qc_rot.data();
+      float* c2v = m_c2v.data();
+
+      for (std::size_t iter = 0; iter < max_iterations; ++iter)
+      {
+        for (std::size_t rb = 0; rb < base_rows; ++rb)
+        {
+          const uint32_t q0 = qc_roff[rb];
+          const uint32_t q1 = qc_roff[rb + 1];
+          const std::size_t deg = q1 - q0;
+
+          for (std::size_t j = 0; j < deg; ++j)
+          {
+            const std::size_t col_off = static_cast<std::size_t>(qc_cols[q0 + j]) * m_z;
+            const std::size_t sh = static_cast<std::size_t>(qc_shifts[q0 + j]);
+            const std::size_t tail = m_z - sh;
+            float* dst = rot + j * m_z;
+            std::copy_n(post + col_off + sh, tail, dst);
+            if (sh > 0)
+            {
+              std::copy_n(post + col_off, sh, dst + tail);
+            }
+          }
+
+          simd::ldpc_qc_layer_f32(rot, c2v + static_cast<std::size_t>(q0) * m_z, deg, m_z, norm_factor, offset_beta);
+
+          for (std::size_t j = 0; j < deg; ++j)
+          {
+            const std::size_t col_off = static_cast<std::size_t>(qc_cols[q0 + j]) * m_z;
+            const std::size_t sh = static_cast<std::size_t>(qc_shifts[q0 + j]);
+            const std::size_t tail = m_z - sh;
+            const float* src = rot + j * m_z;
+            std::copy_n(src, tail, post + col_off + sh);
+            if (sh > 0)
+            {
+              std::copy_n(src + tail, sh, post + col_off);
+            }
+          }
+        }
+
+        for (std::size_t v = 0; v < m_codeword_size; ++v)
+        {
+          m_hard[v] = post[v] < 0.0f ? uint8_t{1} : uint8_t{0};
+        }
+        if (check_qc_syndrome(code))
+        {
+          std::copy_n(m_hard.data(), out_count, bits_out.data());
+          return ldpc_decode_stats_t{iter + 1, true};
+        }
+      }
+
+      std::copy_n(m_hard.data(), out_count, bits_out.data());
+      return ldpc_decode_stats_t{max_iterations, false};
+    }
+
     const auto rows = code.row_offsets();
     const auto edges = code.edge_vars();
 
@@ -710,13 +822,55 @@ public:
   }
 
 private:
+  [[nodiscard]] auto check_qc_syndrome(const qc_ldpc_code_t& code) noexcept -> bool
+  {
+    const std::size_t base_rows = code.base_rows();
+    const auto qc_roff = code.qc_row_offsets();
+    const auto qc_cols = code.qc_edge_cols();
+    const auto qc_shifts = code.qc_edge_shifts();
+    const uint8_t* hard = m_hard.data();
+    uint8_t* syn = m_qc_syn.data();
+
+    for (std::size_t rb = 0; rb < base_rows; ++rb)
+    {
+      std::fill_n(syn, m_z, uint8_t{0});
+      const uint32_t q0 = qc_roff[rb];
+      const uint32_t q1 = qc_roff[rb + 1];
+      for (uint32_t q = q0; q < q1; ++q)
+      {
+        const uint8_t* col_bits = hard + static_cast<std::size_t>(qc_cols[q]) * m_z;
+        const std::size_t sh = static_cast<std::size_t>(qc_shifts[q]);
+        const std::size_t tail = m_z - sh;
+        for (std::size_t k = 0; k < tail; ++k)
+        {
+          syn[k] ^= col_bits[sh + k];
+        }
+        for (std::size_t k = 0; k < sh; ++k)
+        {
+          syn[tail + k] ^= col_bits[k];
+        }
+      }
+      for (std::size_t k = 0; k < m_z; ++k)
+      {
+        if (syn[k] != 0U)
+        {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   aligned_buffer_t<float> m_post;
   aligned_buffer_t<float> m_c2v;
   aligned_buffer_t<uint8_t> m_hard;
   aligned_buffer_t<float> m_f32_scratch;
+  aligned_buffer_t<float> m_qc_rot;
+  aligned_buffer_t<uint8_t> m_qc_syn;
   std::size_t m_info_size = 0;
   std::size_t m_codeword_size = 0;
   std::size_t m_num_checks = 0;
+  std::size_t m_z = 0;
   bool m_valid = false;
 };
 

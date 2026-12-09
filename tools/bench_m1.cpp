@@ -375,6 +375,40 @@ auto main() -> int
                 crc32_gbs, crc32c_gbs, vit_mbps, ldpc_mbps, turbo_mbps);
   }
 
+  std::printf("\nsigcpp Fast-SSC Polar Throughput (N=256, K=128)\n");
+  std::printf("--------------------------------------------------------------------------------\n");
+  {
+    (void)simd::reset_arch();
+    polar_code_t pcode(256, 128, polar_crc_e::crc11);
+    polar_decoder_t pdec(pcode, 8);
+    aligned_buffer_t<uint8_t> pinfo(128, 0U);
+    aligned_buffer_t<uint8_t> pcw(256);
+    aligned_buffer_t<float> pllrs(256);
+    aligned_buffer_t<uint8_t> pout(128);
+    for (std::size_t i = 0; i < 128; ++i)
+    {
+      pinfo[i] = static_cast<uint8_t>((i * 7U + 3U) & 1U);
+    }
+    (void)pcode.encode(pinfo.span(), pcw.span());
+    for (std::size_t i = 0; i < 256; ++i)
+    {
+      pllrs[i] = (pcw[i] != 0U) ? -4.0f : 4.0f;
+    }
+    pllrs[17] = -pllrs[17];
+    pllrs[93] = -pllrs[93];
+    const double sc_mbps = measure_msps(128, 4000, [&]()
+                                        {
+                                          (void)pdec.decode(pcode, pllrs.span(), pout.span(), 1);
+                                          sink += static_cast<float>(pout[0]);
+                                        });
+    const double scl8_mbps = measure_msps(128, 1000, [&]()
+                                          {
+                                            (void)pdec.decode(pcode, pllrs.span(), pout.span(), 8);
+                                            sink += static_cast<float>(pout[0]);
+                                          });
+    std::printf("Polar-256 SC(L=1): %8.1f info Mbps | CA-SCL(L=8): %8.1f info Mbps\n", sc_mbps, scl8_mbps);
+  }
+
   std::printf("\nsigcpp Layer 2 Pipelines & Layer 3 Double-Mapped VM Ring Throughput\n");
   std::printf("--------------------------------------------------------------------------------\n");
   {

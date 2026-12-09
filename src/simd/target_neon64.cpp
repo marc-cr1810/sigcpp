@@ -566,6 +566,36 @@ auto neon64_fft_radix2_stage_cf32(
   }
 }
 
+auto neon64_fft_radix4_stage_cf32(
+    std::complex<float>* data,
+    const std::complex<float>* tw1,
+    const std::complex<float>* tw2,
+    std::size_t n,
+    std::size_t quarter_m,
+    bool inverse) noexcept -> void
+{
+  const std::size_t step = 4 * quarter_m;
+  for (std::size_t base = 0; base + step <= n; base += step)
+  {
+    scalar::fft_radix4_group_tail(data + base, tw1, tw2, 0, quarter_m, inverse);
+  }
+}
+
+auto neon64_fft_stockham_stage_cf32(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    const std::complex<float>* twiddles,
+    std::size_t radix,
+    std::size_t sub_len,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  for (std::size_t q = 0; q < next_stride; ++q)
+  {
+    scalar::fft_stockham_tail(src, dst, twiddles, radix, sub_len, next_stride, 0, q, inverse);
+  }
+}
+
 auto neon64_viterbi_acs_i16(
     const int16_t* prev,
     const int8_t* sym_lut16,
@@ -614,6 +644,77 @@ auto neon64_crc32c(uint32_t state, const uint8_t* data, std::size_t len) noexcep
   return scalar::crc32_ref_scalar<0x82F63B78U>(state, data, len);
 }
 
+auto neon64_ldpc_qc_layer_f32(
+    float* post_rot,
+    float* c2v_base,
+    std::size_t deg,
+    std::size_t z,
+    float norm_factor,
+    float offset_beta) noexcept -> void
+{
+  const float32x4_t v_inf = vdupq_n_f32(1.0e9f);
+  const uint32x4_t v_sign_mask = vdupq_n_u32(0x80000000U);
+  const float32x4_t v_alpha = vdupq_n_f32(norm_factor);
+  const float32x4_t v_beta = vdupq_n_f32(offset_beta);
+  const float32x4_t v_zero = vdupq_n_f32(0.0f);
+  const float32x4_t v_cap32 = vdupq_n_f32(32.0f);
+  const float32x4_t v_cap64 = vdupq_n_f32(64.0f);
+  const float32x4_t v_ncap64 = vdupq_n_f32(-64.0f);
+
+  std::size_t k = 0;
+  for (; k + 4 <= z; k += 4)
+  {
+    float32x4_t min1 = v_inf;
+    float32x4_t min2 = v_inf;
+    uint32x4_t min1_idx = vdupq_n_u32(0);
+    uint32x4_t row_sign = vdupq_n_u32(0);
+
+    for (std::size_t j = 0; j < deg; ++j)
+    {
+      const std::size_t idx = j * z + k;
+      const float32x4_t q = vsubq_f32(vld1q_f32(post_rot + idx), vld1q_f32(c2v_base + idx));
+      vst1q_f32(post_rot + idx, q);
+
+      row_sign = veorq_u32(row_sign, vandq_u32(vreinterpretq_u32_f32(q), v_sign_mask));
+      const float32x4_t mag = vabsq_f32(q);
+      const uint32x4_t lt1 = vcltq_f32(mag, min1);
+      const uint32x4_t lt2 = vcltq_f32(mag, min2);
+      min2 = vbslq_f32(lt1, min1, vbslq_f32(lt2, mag, min2));
+      min1 = vbslq_f32(lt1, mag, min1);
+      min1_idx = vbslq_u32(lt1, vdupq_n_u32(static_cast<uint32_t>(j)), min1_idx);
+    }
+
+    for (std::size_t j = 0; j < deg; ++j)
+    {
+      const std::size_t idx = j * z + k;
+      const float32x4_t q = vld1q_f32(post_rot + idx);
+      const uint32x4_t is_min1 = vceqq_u32(min1_idx, vdupq_n_u32(static_cast<uint32_t>(j)));
+      const float32x4_t raw_mag = vbslq_f32(is_min1, min2, min1);
+      const float32x4_t scaled = vminq_f32(vmaxq_f32(vsubq_f32(vmulq_f32(v_alpha, raw_mag), v_beta), v_zero), v_cap32);
+      const uint32x4_t ext_sign = veorq_u32(row_sign, vandq_u32(vreinterpretq_u32_f32(q), v_sign_mask));
+      const float32x4_t r_new = vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(scaled), ext_sign));
+      vst1q_f32(c2v_base + idx, r_new);
+      vst1q_f32(post_rot + idx, vmaxq_f32(vminq_f32(vaddq_f32(q, r_new), v_cap64), v_ncap64));
+    }
+  }
+  scalar::ldpc_qc_layer_tail(post_rot, c2v_base, deg, z, k, norm_factor, offset_beta);
+}
+
+auto neon64_turbo_lte_siso_f32(
+    const float* sys,
+    const float* apriori,
+    const float* par,
+    const float* tail6,
+    std::size_t k,
+    float ext_scale,
+    bool exact_log_map,
+    float* alpha_scratch,
+    float* ext_out,
+    float* app_out) noexcept -> void
+{
+  scalar::turbo_lte_siso_scalar(sys, apriori, par, tail6, k, ext_scale, exact_log_map, alpha_scratch, ext_out, app_out);
+}
+
 const target_table_t NEON64_TABLE = {
     arch_e::neon64,
     "neon64",
@@ -639,9 +740,13 @@ const target_table_t NEON64_TABLE = {
     neon64_nco_mix_cf32,
     neon64_fft_radix4_first_cf32,
     neon64_fft_radix2_stage_cf32,
+    neon64_fft_radix4_stage_cf32,
+    neon64_fft_stockham_stage_cf32,
     neon64_viterbi_acs_i16,
     neon64_crc32_ieee,
     neon64_crc32c,
+    neon64_ldpc_qc_layer_f32,
+    neon64_turbo_lte_siso_f32,
 };
 
 } // namespace

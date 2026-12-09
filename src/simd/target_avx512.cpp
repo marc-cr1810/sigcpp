@@ -581,6 +581,210 @@ auto avx512_fft_radix2_stage_cf32(
   }
 }
 
+auto avx512_fft_radix4_stage_cf32(
+    std::complex<float>* data,
+    const std::complex<float>* tw1,
+    const std::complex<float>* tw2,
+    std::size_t n,
+    std::size_t quarter_m,
+    bool inverse) noexcept -> void
+{
+  const std::size_t step = 4 * quarter_m;
+  const float* pw1 = reinterpret_cast<const float*>(tw1);
+  const float* pw2_a = reinterpret_cast<const float*>(tw2);
+  const float* pw2_b = reinterpret_cast<const float*>(tw2 + quarter_m);
+
+  for (std::size_t base = 0; base + step <= n; base += step)
+  {
+    auto* base_ptr = data + base;
+    auto* p0 = reinterpret_cast<float*>(base_ptr);
+    auto* p1 = reinterpret_cast<float*>(base_ptr + quarter_m);
+    auto* p2 = reinterpret_cast<float*>(base_ptr + 2 * quarter_m);
+    auto* p3 = reinterpret_cast<float*>(base_ptr + 3 * quarter_m);
+
+    std::size_t j = 0;
+    for (; j + 8 <= quarter_m; j += 8)
+    {
+      const __m512 x0 = _mm512_loadu_ps(p0 + 2 * j);
+      const __m512 x1 = _mm512_loadu_ps(p1 + 2 * j);
+      const __m512 x2 = _mm512_loadu_ps(p2 + 2 * j);
+      const __m512 x3 = _mm512_loadu_ps(p3 + 2 * j);
+      const __m512 w1 = _mm512_loadu_ps(pw1 + 2 * j);
+      const __m512 w2a = _mm512_loadu_ps(pw2_a + 2 * j);
+      const __m512 w2b = _mm512_loadu_ps(pw2_b + 2 * j);
+
+      const __m512 t0 = inverse ? cconj_mul_avx512(x1, w1) : cmul_avx512(x1, w1);
+      const __m512 t1 = inverse ? cconj_mul_avx512(x3, w1) : cmul_avx512(x3, w1);
+      const __m512 u0 = _mm512_add_ps(x0, t0);
+      const __m512 u1 = _mm512_sub_ps(x0, t0);
+      const __m512 u2 = _mm512_add_ps(x2, t1);
+      const __m512 u3 = _mm512_sub_ps(x2, t1);
+
+      const __m512 t2 = inverse ? cconj_mul_avx512(u2, w2a) : cmul_avx512(u2, w2a);
+      const __m512 t3 = inverse ? cconj_mul_avx512(u3, w2b) : cmul_avx512(u3, w2b);
+      _mm512_storeu_ps(p0 + 2 * j, _mm512_add_ps(u0, t2));
+      _mm512_storeu_ps(p2 + 2 * j, _mm512_sub_ps(u0, t2));
+      _mm512_storeu_ps(p1 + 2 * j, _mm512_add_ps(u1, t3));
+      _mm512_storeu_ps(p3 + 2 * j, _mm512_sub_ps(u1, t3));
+    }
+    scalar::fft_radix4_group_tail(base_ptr, tw1, tw2, j, quarter_m, inverse);
+  }
+}
+
+auto avx512_fft_stockham_stage_cf32(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    const std::complex<float>* twiddles,
+    std::size_t radix,
+    std::size_t sub_len,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  const std::size_t l = sub_len;
+  const std::size_t rl = radix * l;
+  const auto* tw_base = reinterpret_cast<const float*>(twiddles);
+  const __m512i j_sgn_xor = inverse
+                                ? _mm512_set_epi32(0, static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U),
+                                                   0, static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U),
+                                                   0, static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U),
+                                                   0, static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U))
+                                : _mm512_set_epi32(static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U), 0,
+                                                   static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U), 0,
+                                                   static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U), 0,
+                                                   static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U), 0);
+  const __m512 half_v = _mm512_set1_ps(0.5f);
+  const __m512 sin120_v = _mm512_set1_ps(0.86602540378443864676f);
+  const __m512 c5_1 = _mm512_set1_ps(0.30901699437494742410f);
+  const __m512 c5_2 = _mm512_set1_ps(-0.80901699437494742410f);
+  const __m512 s5_1 = _mm512_set1_ps(0.95105651629515357212f);
+  const __m512 s5_2 = _mm512_set1_ps(0.58778525229247312917f);
+
+  auto mul_tw = [&](__m512 z, const float* pw) noexcept -> __m512
+  {
+    const __m512 w = _mm512_loadu_ps(pw);
+    return inverse ? cconj_mul_avx512(z, w) : cmul_avx512(z, w);
+  };
+  auto mul_j_sgn = [&](__m512 v) noexcept -> __m512
+  {
+    const __m512 sw = _mm512_permute_ps(v, 0xB1);
+    return _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(sw), j_sgn_xor));
+  };
+
+  for (std::size_t q = 0; q < next_stride; ++q)
+  {
+    std::size_t k = 0;
+    if (l >= 8)
+    {
+      if (radix == 2)
+      {
+        const float* s0 = reinterpret_cast<const float*>(src + q * l);
+        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
+        float* d0 = reinterpret_cast<float*>(dst + q * rl);
+        float* d1 = d0 + 2 * l;
+        for (; k + 8 <= l; k += 8)
+        {
+          const __m512 z0 = _mm512_loadu_ps(s0 + 2 * k);
+          const __m512 z1 = mul_tw(_mm512_loadu_ps(s1 + 2 * k), tw_base + 2 * k);
+          _mm512_storeu_ps(d0 + 2 * k, _mm512_add_ps(z0, z1));
+          _mm512_storeu_ps(d1 + 2 * k, _mm512_sub_ps(z0, z1));
+        }
+      }
+      else if (radix == 3)
+      {
+        const float* s0 = reinterpret_cast<const float*>(src + q * l);
+        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
+        const float* s2 = reinterpret_cast<const float*>(src + (q + 2 * next_stride) * l);
+        const float* tw1 = tw_base;
+        const float* tw2 = tw_base + 2 * l;
+        float* d0 = reinterpret_cast<float*>(dst + q * rl);
+        float* d1 = d0 + 2 * l;
+        float* d2 = d0 + 4 * l;
+        for (; k + 8 <= l; k += 8)
+        {
+          const __m512 z0 = _mm512_loadu_ps(s0 + 2 * k);
+          const __m512 z1 = mul_tw(_mm512_loadu_ps(s1 + 2 * k), tw1 + 2 * k);
+          const __m512 z2 = mul_tw(_mm512_loadu_ps(s2 + 2 * k), tw2 + 2 * k);
+          const __m512 sum12 = _mm512_add_ps(z1, z2);
+          const __m512 dif12 = _mm512_sub_ps(z1, z2);
+          const __m512 center = _mm512_fnmadd_ps(half_v, sum12, z0);
+          const __m512 rot = mul_j_sgn(_mm512_mul_ps(sin120_v, dif12));
+          _mm512_storeu_ps(d0 + 2 * k, _mm512_add_ps(z0, sum12));
+          _mm512_storeu_ps(d1 + 2 * k, _mm512_add_ps(center, rot));
+          _mm512_storeu_ps(d2 + 2 * k, _mm512_sub_ps(center, rot));
+        }
+      }
+      else if (radix == 4)
+      {
+        const float* s0 = reinterpret_cast<const float*>(src + q * l);
+        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
+        const float* s2 = reinterpret_cast<const float*>(src + (q + 2 * next_stride) * l);
+        const float* s3 = reinterpret_cast<const float*>(src + (q + 3 * next_stride) * l);
+        const float* tw1 = tw_base;
+        const float* tw2 = tw_base + 2 * l;
+        const float* tw3 = tw_base + 4 * l;
+        float* d0 = reinterpret_cast<float*>(dst + q * rl);
+        float* d1 = d0 + 2 * l;
+        float* d2 = d0 + 4 * l;
+        float* d3 = d0 + 6 * l;
+        for (; k + 8 <= l; k += 8)
+        {
+          const __m512 z0 = _mm512_loadu_ps(s0 + 2 * k);
+          const __m512 z1 = mul_tw(_mm512_loadu_ps(s1 + 2 * k), tw1 + 2 * k);
+          const __m512 z2 = mul_tw(_mm512_loadu_ps(s2 + 2 * k), tw2 + 2 * k);
+          const __m512 z3 = mul_tw(_mm512_loadu_ps(s3 + 2 * k), tw3 + 2 * k);
+          const __m512 a0 = _mm512_add_ps(z0, z2);
+          const __m512 a1 = _mm512_sub_ps(z0, z2);
+          const __m512 a2 = _mm512_add_ps(z1, z3);
+          const __m512 t3 = mul_j_sgn(_mm512_sub_ps(z1, z3));
+          _mm512_storeu_ps(d0 + 2 * k, _mm512_add_ps(a0, a2));
+          _mm512_storeu_ps(d1 + 2 * k, _mm512_add_ps(a1, t3));
+          _mm512_storeu_ps(d2 + 2 * k, _mm512_sub_ps(a0, a2));
+          _mm512_storeu_ps(d3 + 2 * k, _mm512_sub_ps(a1, t3));
+        }
+      }
+      else
+      {
+        const float* s0 = reinterpret_cast<const float*>(src + q * l);
+        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
+        const float* s2 = reinterpret_cast<const float*>(src + (q + 2 * next_stride) * l);
+        const float* s3 = reinterpret_cast<const float*>(src + (q + 3 * next_stride) * l);
+        const float* s4 = reinterpret_cast<const float*>(src + (q + 4 * next_stride) * l);
+        const float* tw1 = tw_base;
+        const float* tw2 = tw_base + 2 * l;
+        const float* tw3 = tw_base + 4 * l;
+        const float* tw4 = tw_base + 6 * l;
+        float* d0 = reinterpret_cast<float*>(dst + q * rl);
+        float* d1 = d0 + 2 * l;
+        float* d2 = d0 + 4 * l;
+        float* d3 = d0 + 6 * l;
+        float* d4 = d0 + 8 * l;
+        for (; k + 8 <= l; k += 8)
+        {
+          const __m512 z0 = _mm512_loadu_ps(s0 + 2 * k);
+          const __m512 z1 = mul_tw(_mm512_loadu_ps(s1 + 2 * k), tw1 + 2 * k);
+          const __m512 z2 = mul_tw(_mm512_loadu_ps(s2 + 2 * k), tw2 + 2 * k);
+          const __m512 z3 = mul_tw(_mm512_loadu_ps(s3 + 2 * k), tw3 + 2 * k);
+          const __m512 z4 = mul_tw(_mm512_loadu_ps(s4 + 2 * k), tw4 + 2 * k);
+          const __m512 s14 = _mm512_add_ps(z1, z4);
+          const __m512 s23 = _mm512_add_ps(z2, z3);
+          const __m512 d14 = _mm512_sub_ps(z1, z4);
+          const __m512 d23 = _mm512_sub_ps(z2, z3);
+          const __m512 r1 = _mm512_add_ps(z0, _mm512_fmadd_ps(c5_1, s14, _mm512_mul_ps(c5_2, s23)));
+          const __m512 r2 = _mm512_add_ps(z0, _mm512_fmadd_ps(c5_2, s14, _mm512_mul_ps(c5_1, s23)));
+          const __m512 q1 = mul_j_sgn(_mm512_fmadd_ps(s5_1, d14, _mm512_mul_ps(s5_2, d23)));
+          const __m512 q2 = mul_j_sgn(_mm512_fmsub_ps(s5_2, d14, _mm512_mul_ps(s5_1, d23)));
+          _mm512_storeu_ps(d0 + 2 * k, _mm512_add_ps(z0, _mm512_add_ps(s14, s23)));
+          _mm512_storeu_ps(d1 + 2 * k, _mm512_add_ps(r1, q1));
+          _mm512_storeu_ps(d2 + 2 * k, _mm512_add_ps(r2, q2));
+          _mm512_storeu_ps(d3 + 2 * k, _mm512_sub_ps(r2, q2));
+          _mm512_storeu_ps(d4 + 2 * k, _mm512_sub_ps(r1, q1));
+        }
+      }
+    }
+    scalar::fft_stockham_tail(src, dst, twiddles, radix, l, next_stride, k, q, inverse);
+  }
+}
+
 auto avx512_viterbi_acs_i16(
     const int16_t* prev,
     const int8_t* sym_lut16,
@@ -614,6 +818,81 @@ auto avx512_crc32c(uint32_t state, const uint8_t* data, std::size_t len) noexcep
 #endif
 }
 
+auto avx512_ldpc_qc_layer_f32(
+    float* post_rot,
+    float* c2v_base,
+    std::size_t deg,
+    std::size_t z,
+    float norm_factor,
+    float offset_beta) noexcept -> void
+{
+  const __m512 v_inf = _mm512_set1_ps(1.0e9f);
+  const __m512i v_abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
+  const __m512i v_sign_mask = _mm512_set1_epi32(static_cast<int32_t>(0x80000000U));
+  const __m512 v_alpha = _mm512_set1_ps(norm_factor);
+  const __m512 v_beta = _mm512_set1_ps(offset_beta);
+  const __m512 v_zero = _mm512_setzero_ps();
+  const __m512 v_cap32 = _mm512_set1_ps(32.0f);
+  const __m512 v_cap64 = _mm512_set1_ps(64.0f);
+  const __m512 v_ncap64 = _mm512_set1_ps(-64.0f);
+
+  std::size_t k = 0;
+  for (; k + 16 <= z; k += 16)
+  {
+    __m512 min1 = v_inf;
+    __m512 min2 = v_inf;
+    __m512i min1_idx = _mm512_setzero_si512();
+    __m512i row_sign = _mm512_setzero_si512();
+
+    for (std::size_t j = 0; j < deg; ++j)
+    {
+      const std::size_t idx = j * z + k;
+      const __m512 q = _mm512_sub_ps(_mm512_loadu_ps(post_rot + idx), _mm512_loadu_ps(c2v_base + idx));
+      _mm512_storeu_ps(post_rot + idx, q);
+
+      const __m512i qi = _mm512_castps_si512(q);
+      row_sign = _mm512_xor_si512(row_sign, _mm512_and_si512(qi, v_sign_mask));
+      const __m512 mag = _mm512_castsi512_ps(_mm512_and_si512(qi, v_abs_mask));
+
+      const __mmask16 lt1 = _mm512_cmp_ps_mask(mag, min1, _CMP_LT_OQ);
+      const __mmask16 lt2 = _mm512_cmp_ps_mask(mag, min2, _CMP_LT_OQ);
+      min2 = _mm512_mask_mov_ps(_mm512_mask_mov_ps(min2, lt2, mag), lt1, min1);
+      min1 = _mm512_mask_mov_ps(min1, lt1, mag);
+      min1_idx = _mm512_mask_mov_epi32(min1_idx, lt1, _mm512_set1_epi32(static_cast<int32_t>(j)));
+    }
+
+    for (std::size_t j = 0; j < deg; ++j)
+    {
+      const std::size_t idx = j * z + k;
+      const __m512 q = _mm512_loadu_ps(post_rot + idx);
+      const __mmask16 is_min1 = _mm512_cmpeq_epi32_mask(min1_idx, _mm512_set1_epi32(static_cast<int32_t>(j)));
+      const __m512 raw_mag = _mm512_mask_mov_ps(min1, is_min1, min2);
+      const __m512 scaled = _mm512_min_ps(_mm512_max_ps(_mm512_fmsub_ps(v_alpha, raw_mag, v_beta), v_zero), v_cap32);
+      const __m512i ext_sign = _mm512_xor_si512(row_sign, _mm512_and_si512(_mm512_castps_si512(q), v_sign_mask));
+      const __m512 r_new = _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(scaled), ext_sign));
+      _mm512_storeu_ps(c2v_base + idx, r_new);
+      const __m512 post_new = _mm512_max_ps(_mm512_min_ps(_mm512_add_ps(q, r_new), v_cap64), v_ncap64);
+      _mm512_storeu_ps(post_rot + idx, post_new);
+    }
+  }
+  scalar::ldpc_qc_layer_tail(post_rot, c2v_base, deg, z, k, norm_factor, offset_beta);
+}
+
+auto avx512_turbo_lte_siso_f32(
+    const float* sys,
+    const float* apriori,
+    const float* par,
+    const float* tail6,
+    std::size_t k,
+    float ext_scale,
+    bool exact_log_map,
+    float* alpha_scratch,
+    float* ext_out,
+    float* app_out) noexcept -> void
+{
+  scalar::turbo_lte_siso_scalar(sys, apriori, par, tail6, k, ext_scale, exact_log_map, alpha_scratch, ext_out, app_out);
+}
+
 const target_table_t AVX512_TABLE = {
     arch_e::avx512,
     "avx512",
@@ -639,9 +918,13 @@ const target_table_t AVX512_TABLE = {
     avx512_nco_mix_cf32,
     avx512_fft_radix4_first_cf32,
     avx512_fft_radix2_stage_cf32,
+    avx512_fft_radix4_stage_cf32,
+    avx512_fft_stockham_stage_cf32,
     avx512_viterbi_acs_i16,
     avx512_crc32_ieee,
     avx512_crc32c,
+    avx512_ldpc_qc_layer_f32,
+    avx512_turbo_lte_siso_f32,
 };
 
 } // namespace

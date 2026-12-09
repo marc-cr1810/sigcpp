@@ -13,6 +13,7 @@
 #include "sig/core/error.hpp"
 #include "sig/core/types.hpp"
 #include "sig/fec/interleaver.hpp"
+#include "sig/simd/kernels.hpp"
 
 namespace sig
 {
@@ -411,109 +412,17 @@ private:
       std::span<float> ext_out,
       std::span<float> app_out) noexcept -> void
   {
-    constexpr float NEG_INF = -1.0e9f;
-    const std::size_t k = sys.size();
-
-    // 1. Forward recursion alpha_0 .. alpha_K.
-    float* a0 = m_alpha.data();
-    a0[0] = 0.0f;
-    for (std::size_t s = 1; s < NUM_STATES; ++s)
-    {
-      a0[s] = NEG_INF;
-    }
-
-    for (std::size_t i = 0; i < k; ++i)
-    {
-      const float* cur_a = m_alpha.data() + i * NUM_STATES;
-      float* nxt_a = m_alpha.data() + (i + 1) * NUM_STATES;
-      for (std::size_t s = 0; s < NUM_STATES; ++s)
-      {
-        nxt_a[s] = NEG_INF;
-      }
-
-      const float hs = 0.5f * (sys[i] + apriori[i]);
-      const float hp = 0.5f * par[i];
-
-      for (std::size_t s = 0; s < NUM_STATES; ++s)
-      {
-        const float as = cur_a[s];
-        const uint8_t ns0 = m_next_state[s][0];
-        const uint8_t ns1 = m_next_state[s][1];
-        const float g0 = hs + (m_parity_out[s][0] == 0U ? hp : -hp);
-        const float g1 = -hs + (m_parity_out[s][1] == 0U ? hp : -hp);
-        nxt_a[ns0] = max_star(nxt_a[ns0], as + g0, exact);
-        nxt_a[ns1] = max_star(nxt_a[ns1], as + g1, exact);
-      }
-
-      // Normalize by state 0 metric to keep forward metrics bounded.
-      const float norm = nxt_a[0];
-      for (std::size_t s = 0; s < NUM_STATES; ++s)
-      {
-        nxt_a[s] -= norm;
-      }
-    }
-
-    // 2. Backward initialization at terminated state 0 through the 3 tail transitions.
-    std::array<float, NUM_STATES> beta{};
-    std::array<float, NUM_STATES> next_beta{};
-    beta[0] = 0.0f;
-    for (std::size_t s = 1; s < NUM_STATES; ++s)
-    {
-      beta[s] = NEG_INF;
-    }
-
-    for (int t = 2; t >= 0; --t)
-    {
-      const float hs = 0.5f * tail[static_cast<std::size_t>(2 * t + 0)];
-      const float hp = 0.5f * tail[static_cast<std::size_t>(2 * t + 1)];
-      for (std::size_t s = 0; s < NUM_STATES; ++s)
-      {
-        const float g0 = hs + (m_parity_out[s][0] == 0U ? hp : -hp);
-        const float g1 = -hs + (m_parity_out[s][1] == 0U ? hp : -hp);
-        next_beta[s] = max_star(beta[m_next_state[s][0]] + g0, beta[m_next_state[s][1]] + g1, exact);
-      }
-      const float norm = next_beta[0];
-      for (std::size_t s = 0; s < NUM_STATES; ++s)
-      {
-        beta[s] = next_beta[s] - norm;
-      }
-    }
-
-    // 3. Backward recursion k - 1 .. 0 with on-the-fly APP & extrinsic extraction.
-    for (std::size_t step = k; step > 0; --step)
-    {
-      const std::size_t i = step - 1;
-      const float* cur_a = m_alpha.data() + i * NUM_STATES;
-      const float l_in = sys[i] + apriori[i];
-      const float hs = 0.5f * l_in;
-      const float hp = 0.5f * par[i];
-
-      float m0 = NEG_INF;
-      float m1 = NEG_INF;
-
-      for (std::size_t s = 0; s < NUM_STATES; ++s)
-      {
-        const float as = cur_a[s];
-        const float g0 = hs + (m_parity_out[s][0] == 0U ? hp : -hp);
-        const float g1 = -hs + (m_parity_out[s][1] == 0U ? hp : -hp);
-        const float b0 = beta[m_next_state[s][0]] + g0;
-        const float b1 = beta[m_next_state[s][1]] + g1;
-
-        m0 = max_star(m0, as + b0, exact);
-        m1 = max_star(m1, as + b1, exact);
-        next_beta[s] = max_star(b0, b1, exact);
-      }
-
-      const float app = m0 - m1;
-      app_out[i] = app;
-      ext_out[i] = std::clamp((app - l_in) * ext_scale, -24.0f, 24.0f);
-
-      const float norm = next_beta[0];
-      for (std::size_t s = 0; s < NUM_STATES; ++s)
-      {
-        beta[s] = next_beta[s] - norm;
-      }
-    }
+    simd::turbo_lte_siso_f32(
+        sys.data(),
+        apriori.data(),
+        par.data(),
+        tail.data(),
+        sys.size(),
+        ext_scale,
+        exact,
+        m_alpha.data(),
+        ext_out.data(),
+        app_out.data());
   }
 
   std::array<std::array<uint8_t, 2>, NUM_STATES> m_next_state{};

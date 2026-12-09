@@ -585,6 +585,277 @@ auto sse41_fft_radix2_stage_cf32(
   }
 }
 
+auto sse41_fft_radix4_stage_cf32(
+    std::complex<float>* data,
+    const std::complex<float>* tw1,
+    const std::complex<float>* tw2,
+    std::size_t n,
+    std::size_t quarter_m,
+    bool inverse) noexcept -> void
+{
+  const std::size_t step = 4 * quarter_m;
+  const float* pw1 = reinterpret_cast<const float*>(tw1);
+  const float* pw2_a = reinterpret_cast<const float*>(tw2);
+  const float* pw2_b = reinterpret_cast<const float*>(tw2 + quarter_m);
+
+  for (std::size_t base = 0; base + step <= n; base += step)
+  {
+    auto* base_ptr = data + base;
+    auto* p0 = reinterpret_cast<float*>(base_ptr);
+    auto* p1 = reinterpret_cast<float*>(base_ptr + quarter_m);
+    auto* p2 = reinterpret_cast<float*>(base_ptr + 2 * quarter_m);
+    auto* p3 = reinterpret_cast<float*>(base_ptr + 3 * quarter_m);
+
+    std::size_t j = 0;
+    for (; j + 2 <= quarter_m; j += 2)
+    {
+      const __m128 x0 = _mm_loadu_ps(p0 + 2 * j);
+      const __m128 x1 = _mm_loadu_ps(p1 + 2 * j);
+      const __m128 x2 = _mm_loadu_ps(p2 + 2 * j);
+      const __m128 x3 = _mm_loadu_ps(p3 + 2 * j);
+      const __m128 w1 = _mm_loadu_ps(pw1 + 2 * j);
+      const __m128 w2a = _mm_loadu_ps(pw2_a + 2 * j);
+      const __m128 w2b = _mm_loadu_ps(pw2_b + 2 * j);
+
+      const __m128 t0 = inverse ? cconj_mul_sse(x1, w1) : cmul_sse(x1, w1);
+      const __m128 t1 = inverse ? cconj_mul_sse(x3, w1) : cmul_sse(x3, w1);
+      const __m128 u0 = _mm_add_ps(x0, t0);
+      const __m128 u1 = _mm_sub_ps(x0, t0);
+      const __m128 u2 = _mm_add_ps(x2, t1);
+      const __m128 u3 = _mm_sub_ps(x2, t1);
+
+      const __m128 t2 = inverse ? cconj_mul_sse(u2, w2a) : cmul_sse(u2, w2a);
+      const __m128 t3 = inverse ? cconj_mul_sse(u3, w2b) : cmul_sse(u3, w2b);
+      _mm_storeu_ps(p0 + 2 * j, _mm_add_ps(u0, t2));
+      _mm_storeu_ps(p2 + 2 * j, _mm_sub_ps(u0, t2));
+      _mm_storeu_ps(p1 + 2 * j, _mm_add_ps(u1, t3));
+      _mm_storeu_ps(p3 + 2 * j, _mm_sub_ps(u1, t3));
+    }
+    scalar::fft_radix4_group_tail(base_ptr, tw1, tw2, j, quarter_m, inverse);
+  }
+}
+
+auto sse41_fft_stockham_stage_cf32(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    const std::complex<float>* twiddles,
+    std::size_t radix,
+    std::size_t sub_len,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  const std::size_t l = sub_len;
+  const std::size_t rl = radix * l;
+  const auto* tw_base = reinterpret_cast<const float*>(twiddles);
+  const __m128 swap_neg = inverse ? _mm_setr_ps(-0.0f, 0.0f, -0.0f, 0.0f)
+                                  : _mm_setr_ps(0.0f, -0.0f, 0.0f, -0.0f);
+  const __m128 half_v = _mm_set1_ps(0.5f);
+  const __m128 sin120_v = _mm_set1_ps(0.86602540378443864676f);
+  const __m128 c5_1 = _mm_set1_ps(0.30901699437494742410f);
+  const __m128 c5_2 = _mm_set1_ps(-0.80901699437494742410f);
+  const __m128 s5_1 = _mm_set1_ps(0.95105651629515357212f);
+  const __m128 s5_2 = _mm_set1_ps(0.58778525229247312917f);
+
+  auto mul_tw = [&](__m128 z, const float* pw) noexcept -> __m128
+  {
+    const __m128 w = _mm_loadu_ps(pw);
+    return inverse ? cconj_mul_sse(z, w) : cmul_sse(z, w);
+  };
+  auto mul_j_sgn = [&](__m128 v) noexcept -> __m128
+  {
+    return _mm_xor_ps(_mm_shuffle_ps(v, v, 0xB1), swap_neg);
+  };
+
+  for (std::size_t q = 0; q < next_stride; ++q)
+  {
+    std::size_t k = 0;
+    if (l >= 2)
+    {
+      if (radix == 2)
+      {
+        const float* s0 = reinterpret_cast<const float*>(src + q * l);
+        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
+        float* d0 = reinterpret_cast<float*>(dst + q * rl);
+        float* d1 = d0 + 2 * l;
+        for (; k + 2 <= l; k += 2)
+        {
+          const __m128 z0 = _mm_loadu_ps(s0 + 2 * k);
+          const __m128 z1 = mul_tw(_mm_loadu_ps(s1 + 2 * k), tw_base + 2 * k);
+          _mm_storeu_ps(d0 + 2 * k, _mm_add_ps(z0, z1));
+          _mm_storeu_ps(d1 + 2 * k, _mm_sub_ps(z0, z1));
+        }
+      }
+      else if (radix == 3)
+      {
+        const float* s0 = reinterpret_cast<const float*>(src + q * l);
+        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
+        const float* s2 = reinterpret_cast<const float*>(src + (q + 2 * next_stride) * l);
+        const float* tw1 = tw_base;
+        const float* tw2 = tw_base + 2 * l;
+        float* d0 = reinterpret_cast<float*>(dst + q * rl);
+        float* d1 = d0 + 2 * l;
+        float* d2 = d0 + 4 * l;
+        for (; k + 2 <= l; k += 2)
+        {
+          const __m128 z0 = _mm_loadu_ps(s0 + 2 * k);
+          const __m128 z1 = mul_tw(_mm_loadu_ps(s1 + 2 * k), tw1 + 2 * k);
+          const __m128 z2 = mul_tw(_mm_loadu_ps(s2 + 2 * k), tw2 + 2 * k);
+          const __m128 sum12 = _mm_add_ps(z1, z2);
+          const __m128 dif12 = _mm_sub_ps(z1, z2);
+          const __m128 center = _mm_sub_ps(z0, _mm_mul_ps(half_v, sum12));
+          const __m128 rot = mul_j_sgn(_mm_mul_ps(sin120_v, dif12));
+          _mm_storeu_ps(d0 + 2 * k, _mm_add_ps(z0, sum12));
+          _mm_storeu_ps(d1 + 2 * k, _mm_add_ps(center, rot));
+          _mm_storeu_ps(d2 + 2 * k, _mm_sub_ps(center, rot));
+        }
+      }
+      else if (radix == 4)
+      {
+        const float* s0 = reinterpret_cast<const float*>(src + q * l);
+        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
+        const float* s2 = reinterpret_cast<const float*>(src + (q + 2 * next_stride) * l);
+        const float* s3 = reinterpret_cast<const float*>(src + (q + 3 * next_stride) * l);
+        const float* tw1 = tw_base;
+        const float* tw2 = tw_base + 2 * l;
+        const float* tw3 = tw_base + 4 * l;
+        float* d0 = reinterpret_cast<float*>(dst + q * rl);
+        float* d1 = d0 + 2 * l;
+        float* d2 = d0 + 4 * l;
+        float* d3 = d0 + 6 * l;
+        for (; k + 2 <= l; k += 2)
+        {
+          const __m128 z0 = _mm_loadu_ps(s0 + 2 * k);
+          const __m128 z1 = mul_tw(_mm_loadu_ps(s1 + 2 * k), tw1 + 2 * k);
+          const __m128 z2 = mul_tw(_mm_loadu_ps(s2 + 2 * k), tw2 + 2 * k);
+          const __m128 z3 = mul_tw(_mm_loadu_ps(s3 + 2 * k), tw3 + 2 * k);
+          const __m128 a0 = _mm_add_ps(z0, z2);
+          const __m128 a1 = _mm_sub_ps(z0, z2);
+          const __m128 a2 = _mm_add_ps(z1, z3);
+          const __m128 t3 = mul_j_sgn(_mm_sub_ps(z1, z3));
+          _mm_storeu_ps(d0 + 2 * k, _mm_add_ps(a0, a2));
+          _mm_storeu_ps(d1 + 2 * k, _mm_add_ps(a1, t3));
+          _mm_storeu_ps(d2 + 2 * k, _mm_sub_ps(a0, a2));
+          _mm_storeu_ps(d3 + 2 * k, _mm_sub_ps(a1, t3));
+        }
+      }
+      else
+      {
+        const float* s0 = reinterpret_cast<const float*>(src + q * l);
+        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
+        const float* s2 = reinterpret_cast<const float*>(src + (q + 2 * next_stride) * l);
+        const float* s3 = reinterpret_cast<const float*>(src + (q + 3 * next_stride) * l);
+        const float* s4 = reinterpret_cast<const float*>(src + (q + 4 * next_stride) * l);
+        const float* tw1 = tw_base;
+        const float* tw2 = tw_base + 2 * l;
+        const float* tw3 = tw_base + 4 * l;
+        const float* tw4 = tw_base + 6 * l;
+        float* d0 = reinterpret_cast<float*>(dst + q * rl);
+        float* d1 = d0 + 2 * l;
+        float* d2 = d0 + 4 * l;
+        float* d3 = d0 + 6 * l;
+        float* d4 = d0 + 8 * l;
+        for (; k + 2 <= l; k += 2)
+        {
+          const __m128 z0 = _mm_loadu_ps(s0 + 2 * k);
+          const __m128 z1 = mul_tw(_mm_loadu_ps(s1 + 2 * k), tw1 + 2 * k);
+          const __m128 z2 = mul_tw(_mm_loadu_ps(s2 + 2 * k), tw2 + 2 * k);
+          const __m128 z3 = mul_tw(_mm_loadu_ps(s3 + 2 * k), tw3 + 2 * k);
+          const __m128 z4 = mul_tw(_mm_loadu_ps(s4 + 2 * k), tw4 + 2 * k);
+          const __m128 s14 = _mm_add_ps(z1, z4);
+          const __m128 s23 = _mm_add_ps(z2, z3);
+          const __m128 d14 = _mm_sub_ps(z1, z4);
+          const __m128 d23 = _mm_sub_ps(z2, z3);
+          const __m128 r1 = _mm_add_ps(z0, _mm_add_ps(_mm_mul_ps(c5_1, s14), _mm_mul_ps(c5_2, s23)));
+          const __m128 r2 = _mm_add_ps(z0, _mm_add_ps(_mm_mul_ps(c5_2, s14), _mm_mul_ps(c5_1, s23)));
+          const __m128 q1 = mul_j_sgn(_mm_add_ps(_mm_mul_ps(s5_1, d14), _mm_mul_ps(s5_2, d23)));
+          const __m128 q2 = mul_j_sgn(_mm_sub_ps(_mm_mul_ps(s5_2, d14), _mm_mul_ps(s5_1, d23)));
+          _mm_storeu_ps(d0 + 2 * k, _mm_add_ps(z0, _mm_add_ps(s14, s23)));
+          _mm_storeu_ps(d1 + 2 * k, _mm_add_ps(r1, q1));
+          _mm_storeu_ps(d2 + 2 * k, _mm_add_ps(r2, q2));
+          _mm_storeu_ps(d3 + 2 * k, _mm_sub_ps(r2, q2));
+          _mm_storeu_ps(d4 + 2 * k, _mm_sub_ps(r1, q1));
+        }
+      }
+    }
+    scalar::fft_stockham_tail(src, dst, twiddles, radix, l, next_stride, k, q, inverse);
+  }
+}
+
+auto sse41_ldpc_qc_layer_f32(
+    float* post_rot,
+    float* c2v_base,
+    std::size_t deg,
+    std::size_t z,
+    float norm_factor,
+    float offset_beta) noexcept -> void
+{
+  const __m128 v_inf = _mm_set1_ps(1.0e9f);
+  const __m128 v_abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+  const __m128 v_sign_mask = _mm_castsi128_ps(_mm_set1_epi32(static_cast<int32_t>(0x80000000U)));
+  const __m128 v_alpha = _mm_set1_ps(norm_factor);
+  const __m128 v_beta = _mm_set1_ps(offset_beta);
+  const __m128 v_zero = _mm_setzero_ps();
+  const __m128 v_cap32 = _mm_set1_ps(32.0f);
+  const __m128 v_cap64 = _mm_set1_ps(64.0f);
+  const __m128 v_ncap64 = _mm_set1_ps(-64.0f);
+
+  std::size_t k = 0;
+  for (; k + 4 <= z; k += 4)
+  {
+    __m128 min1 = v_inf;
+    __m128 min2 = v_inf;
+    __m128i min1_idx = _mm_setzero_si128();
+    __m128 row_sign = v_zero;
+
+    for (std::size_t j = 0; j < deg; ++j)
+    {
+      const std::size_t idx = j * z + k;
+      const __m128 q = _mm_sub_ps(_mm_loadu_ps(post_rot + idx), _mm_loadu_ps(c2v_base + idx));
+      _mm_storeu_ps(post_rot + idx, q);
+
+      row_sign = _mm_xor_ps(row_sign, _mm_and_ps(q, v_sign_mask));
+      const __m128 mag = _mm_and_ps(q, v_abs_mask);
+
+      const __m128 lt1 = _mm_cmplt_ps(mag, min1);
+      const __m128 lt2 = _mm_cmplt_ps(mag, min2);
+      min2 = _mm_blendv_ps(_mm_blendv_ps(min2, mag, lt2), min1, lt1);
+      min1 = _mm_blendv_ps(min1, mag, lt1);
+      const __m128i v_j = _mm_set1_epi32(static_cast<int32_t>(j));
+      min1_idx = _mm_blendv_epi8(min1_idx, v_j, _mm_castps_si128(lt1));
+    }
+
+    for (std::size_t j = 0; j < deg; ++j)
+    {
+      const std::size_t idx = j * z + k;
+      const __m128 q = _mm_loadu_ps(post_rot + idx);
+      const __m128 is_min1 = _mm_castsi128_ps(_mm_cmpeq_epi32(min1_idx, _mm_set1_epi32(static_cast<int32_t>(j))));
+      const __m128 raw_mag = _mm_blendv_ps(min1, min2, is_min1);
+      const __m128 scaled = _mm_min_ps(_mm_max_ps(_mm_sub_ps(_mm_mul_ps(v_alpha, raw_mag), v_beta), v_zero), v_cap32);
+      const __m128 ext_sign = _mm_xor_ps(row_sign, _mm_and_ps(q, v_sign_mask));
+      const __m128 r_new = _mm_or_ps(scaled, ext_sign);
+      _mm_storeu_ps(c2v_base + idx, r_new);
+      const __m128 post_new = _mm_max_ps(_mm_min_ps(_mm_add_ps(q, r_new), v_cap64), v_ncap64);
+      _mm_storeu_ps(post_rot + idx, post_new);
+    }
+  }
+  scalar::ldpc_qc_layer_tail(post_rot, c2v_base, deg, z, k, norm_factor, offset_beta);
+}
+
+auto sse41_turbo_lte_siso_f32(
+    const float* sys,
+    const float* apriori,
+    const float* par,
+    const float* tail6,
+    std::size_t k,
+    float ext_scale,
+    bool exact_log_map,
+    float* alpha_scratch,
+    float* ext_out,
+    float* app_out) noexcept -> void
+{
+  scalar::turbo_lte_siso_scalar(sys, apriori, par, tail6, k, ext_scale, exact_log_map, alpha_scratch, ext_out, app_out);
+}
+
 auto sse41_viterbi_acs_i16(
     const int16_t* prev,
     const int8_t* sym_lut16,
@@ -643,9 +914,13 @@ const target_table_t SSE41_TABLE = {
     sse41_nco_mix_cf32,
     sse41_fft_radix4_first_cf32,
     sse41_fft_radix2_stage_cf32,
+    sse41_fft_radix4_stage_cf32,
+    sse41_fft_stockham_stage_cf32,
     sse41_viterbi_acs_i16,
     sse41_crc32_ieee,
     sse41_crc32c,
+    sse41_ldpc_qc_layer_f32,
+    sse41_turbo_lte_siso_f32,
 };
 
 } // namespace

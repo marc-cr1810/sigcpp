@@ -286,6 +286,36 @@ auto scalar_fft_radix2_stage_cf32(
   }
 }
 
+auto scalar_fft_radix4_stage_cf32(
+    std::complex<float>* data,
+    const std::complex<float>* tw1,
+    const std::complex<float>* tw2,
+    std::size_t n,
+    std::size_t quarter_m,
+    bool inverse) noexcept -> void
+{
+  const std::size_t step = 4 * quarter_m;
+  for (std::size_t base = 0; base + step <= n; base += step)
+  {
+    scalar::fft_radix4_group_tail(data + base, tw1, tw2, 0, quarter_m, inverse);
+  }
+}
+
+auto scalar_fft_stockham_stage_cf32(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    const std::complex<float>* twiddles,
+    std::size_t radix,
+    std::size_t sub_len,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  for (std::size_t q = 0; q < next_stride; ++q)
+  {
+    scalar::fft_stockham_tail(src, dst, twiddles, radix, sub_len, next_stride, 0, q, inverse);
+  }
+}
+
 auto scalar_viterbi_acs_i16(
     const int16_t* prev,
     const int8_t* sym_lut16,
@@ -308,6 +338,32 @@ auto scalar_crc32_ieee(uint32_t state, const uint8_t* data, std::size_t len) noe
 auto scalar_crc32c(uint32_t state, const uint8_t* data, std::size_t len) noexcept -> uint32_t
 {
   return scalar::crc32_ref_scalar<0x82F63B78U>(state, data, len);
+}
+
+auto scalar_ldpc_qc_layer_f32(
+    float* post_rot,
+    float* c2v_base,
+    std::size_t deg,
+    std::size_t z,
+    float norm_factor,
+    float offset_beta) noexcept -> void
+{
+  scalar::ldpc_qc_layer_tail(post_rot, c2v_base, deg, z, 0, norm_factor, offset_beta);
+}
+
+auto scalar_turbo_lte_siso_f32(
+    const float* sys,
+    const float* apriori,
+    const float* par,
+    const float* tail6,
+    std::size_t k,
+    float ext_scale,
+    bool exact_log_map,
+    float* alpha_scratch,
+    float* ext_out,
+    float* app_out) noexcept -> void
+{
+  scalar::turbo_lte_siso_scalar(sys, apriori, par, tail6, k, ext_scale, exact_log_map, alpha_scratch, ext_out, app_out);
 }
 
 const target_table_t SCALAR_TABLE = {
@@ -335,9 +391,13 @@ const target_table_t SCALAR_TABLE = {
     scalar_nco_mix_cf32,
     scalar_fft_radix4_first_cf32,
     scalar_fft_radix2_stage_cf32,
+    scalar_fft_radix4_stage_cf32,
+    scalar_fft_stockham_stage_cf32,
     scalar_viterbi_acs_i16,
     scalar_crc32_ieee,
     scalar_crc32c,
+    scalar_ldpc_qc_layer_f32,
+    scalar_turbo_lte_siso_f32,
 };
 
 } // namespace

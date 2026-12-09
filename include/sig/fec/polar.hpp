@@ -95,6 +95,7 @@ public:
     const unsigned n_stages = static_cast<unsigned>(std::countr_zero(codeword_n));
 
     if (!m_frozen.resize(codeword_n, 1U) ||
+        !m_frozen_prefix.resize(codeword_n + 1, 0U) ||
         !m_unfrozen_indices.resize(k_total) ||
         !m_u_scratch.resize(codeword_n) ||
         !m_msg_crc_scratch.resize(k_total))
@@ -153,8 +154,10 @@ public:
     }
 
     std::size_t w = 0;
+    m_frozen_prefix[0] = 0U;
     for (std::size_t i = 0; i < codeword_n; ++i)
     {
+      m_frozen_prefix[i + 1] = m_frozen_prefix[i] + static_cast<uint32_t>(m_frozen[i]);
       if (m_frozen[i] == 0U)
       {
         m_unfrozen_indices[w++] = static_cast<uint32_t>(i);
@@ -203,6 +206,11 @@ public:
   [[nodiscard]] auto frozen_mask() const noexcept -> std::span<const uint8_t>
   {
     return m_frozen.span();
+  }
+
+  [[nodiscard]] auto frozen_count(std::size_t base_idx, std::size_t len) const noexcept -> std::size_t
+  {
+    return static_cast<std::size_t>(m_frozen_prefix[base_idx + len] - m_frozen_prefix[base_idx]);
   }
 
   [[nodiscard]] auto unfrozen_indices() const noexcept -> std::span<const uint32_t>
@@ -282,6 +290,7 @@ public:
 
 private:
   aligned_buffer_t<uint8_t> m_frozen;
+  aligned_buffer_t<uint32_t> m_frozen_prefix;
   aligned_buffer_t<uint32_t> m_unfrozen_indices;
   aligned_buffer_t<uint8_t> m_u_scratch;
   aligned_buffer_t<uint8_t> m_msg_crc_scratch;
@@ -467,17 +476,112 @@ private:
 
   [[nodiscard]] SIG_ALWAYS_INLINE static auto pm_penalty(float llr, uint8_t bit) noexcept -> float
   {
-    // Exact LLR path-metric penalty: ln(1 + exp(-(1 - 2*bit) * llr)).
+    // Hardware/AFF3CT min-sum LLR path-metric penalty: max(0, -(1 - 2*bit) * llr).
     const float x = (bit == 0U) ? -llr : llr;
-    if (x > 18.0f)
+    return (x > 0.0f) ? x : 0.0f;
+  }
+
+  // Fork and prune SCL list paths given candidate penalties `{pm0[l], pm1[l]}` for each
+  // active path `l`. Writes winning `bit` across all `len` partial-sum leaves (`fill_psum`)
+  // and `u_paths[l * N + bit_u_idx] = bit` (exact unified helper for leaf and Repetition nodes).
+  auto expand_binary_decision(
+      std::size_t bit_u_idx,
+      std::size_t psum_len,
+      const std::array<float, MAX_LIST_LIMIT>& pm0,
+      const std::array<float, MAX_LIST_LIMIT>& pm1,
+      std::size_t list_limit) noexcept -> void
+  {
+    if (list_limit == 1)
     {
-      return x;
+      const uint8_t bit = (pm1[0] < pm0[0]) ? uint8_t{1} : uint8_t{0};
+      m_pm[0] = (bit == 0U) ? pm0[0] : pm1[0];
+      std::fill_n(psum_node(0, psum_len), psum_len, bit);
+      m_u_paths[bit_u_idx] = bit;
+      return;
     }
-    if (x < -18.0f)
+
+    struct cand_t
     {
-      return 0.0f;
+      float pm = 0.0f;
+      uint16_t parent = 0;
+      uint8_t bit = 0;
+    };
+    std::array<cand_t, 2 * MAX_LIST_LIMIT> cands{};
+    const std::size_t num_cands = 2 * m_active_paths;
+
+    for (std::size_t l = 0; l < m_active_paths; ++l)
+    {
+      cands[2 * l + 0] = {pm0[l], static_cast<uint16_t>(l), 0U};
+      cands[2 * l + 1] = {pm1[l], static_cast<uint16_t>(l), 1U};
     }
-    return std::log1pf(std::exp(x));
+
+    const std::size_t keep = std::min(num_cands, list_limit);
+    if (num_cands > keep)
+    {
+      std::partial_sort(
+          cands.begin(),
+          cands.begin() + static_cast<std::ptrdiff_t>(keep),
+          cands.begin() + static_cast<std::ptrdiff_t>(num_cands),
+          [](const cand_t& a, const cand_t& b)
+          {
+            return a.pm < b.pm;
+          });
+    }
+
+    std::array<uint8_t, MAX_LIST_LIMIT> ref_count{};
+    std::array<int16_t, MAX_LIST_LIMIT> primary_cand{};
+    primary_cand.fill(-1);
+
+    for (std::size_t k = 0; k < keep; ++k)
+    {
+      const auto p = cands[k].parent;
+      if (ref_count[p] == 0U)
+      {
+        primary_cand[p] = static_cast<int16_t>(k);
+      }
+      ++ref_count[p];
+    }
+
+    std::array<std::size_t, MAX_LIST_LIMIT> free_slots{};
+    std::size_t num_free = 0;
+    for (std::size_t l = 0; l < m_active_paths; ++l)
+    {
+      if (ref_count[l] == 0U)
+      {
+        free_slots[num_free++] = l;
+      }
+    }
+    for (std::size_t l = m_active_paths; l < keep; ++l)
+    {
+      free_slots[num_free++] = l;
+    }
+
+    std::size_t free_cursor = 0;
+    for (std::size_t k = 0; k < keep; ++k)
+    {
+      const auto p = cands[k].parent;
+      if (static_cast<int16_t>(k) != primary_cand[p])
+      {
+        const std::size_t dst = free_slots[free_cursor++];
+        clone_path_state(dst, p);
+        m_pm[dst] = cands[k].pm;
+        std::fill_n(psum_node(dst, psum_len), psum_len, cands[k].bit);
+        m_u_paths[dst * m_n + bit_u_idx] = cands[k].bit;
+      }
+    }
+
+    for (std::size_t l = 0; l < m_active_paths; ++l)
+    {
+      if (primary_cand[l] >= 0)
+      {
+        const auto& c = cands[static_cast<std::size_t>(primary_cand[l])];
+        m_pm[l] = c.pm;
+        std::fill_n(psum_node(l, psum_len), psum_len, c.bit);
+        m_u_paths[l * m_n + bit_u_idx] = c.bit;
+      }
+    }
+
+    m_active_paths = keep;
   }
 
   auto clone_path_state(std::size_t dst, std::size_t src) noexcept -> void
@@ -498,119 +602,88 @@ private:
       std::size_t len,
       std::size_t list_limit) noexcept -> void
   {
-    if (len == 1)
+    const std::size_t n_frozen = code.frozen_count(base_idx, len);
+
+    // Fast-SSC Rate-0 node: all leaves in [base_idx .. base_idx + len) are frozen 0.
+    if (n_frozen == len)
     {
-      const bool is_frozen = (code.frozen_mask()[base_idx] != 0U);
-      if (is_frozen)
-      {
-        for (std::size_t l = 0; l < m_active_paths; ++l)
-        {
-          const float leaf_llr = llr_node(l, 1)[0];
-          m_pm[l] += pm_penalty(leaf_llr, 0U);
-          psum_node(l, 1)[0] = 0U;
-          m_u_paths[l * m_n + base_idx] = 0U;
-        }
-        return;
-      }
-
-      if (list_limit == 1)
-      {
-        const float leaf_llr = llr_node(0, 1)[0];
-        const uint8_t bit = leaf_llr < 0.0f ? uint8_t{1} : uint8_t{0};
-        m_pm[0] += pm_penalty(leaf_llr, bit);
-        psum_node(0, 1)[0] = bit;
-        m_u_paths[base_idx] = bit;
-        return;
-      }
-
-      // Unfrozen bit in SCL: expand each active path into u = 0 and u = 1 candidates.
-      struct cand_t
-      {
-        float pm = 0.0f;
-        uint16_t parent = 0;
-        uint8_t bit = 0;
-      };
-      std::array<cand_t, 2 * MAX_LIST_LIMIT> cands{};
-      const std::size_t num_cands = 2 * m_active_paths;
-
       for (std::size_t l = 0; l < m_active_paths; ++l)
       {
-        const float leaf_llr = llr_node(l, 1)[0];
-        cands[2 * l + 0] = {m_pm[l] + pm_penalty(leaf_llr, 0U), static_cast<uint16_t>(l), 0U};
-        cands[2 * l + 1] = {m_pm[l] + pm_penalty(leaf_llr, 1U), static_cast<uint16_t>(l), 1U};
-      }
-
-      const std::size_t keep = std::min(num_cands, list_limit);
-      if (num_cands > keep)
-      {
-        std::partial_sort(
-            cands.begin(),
-            cands.begin() + static_cast<std::ptrdiff_t>(keep),
-            cands.begin() + static_cast<std::ptrdiff_t>(num_cands),
-            [](const cand_t& a, const cand_t& b)
-            {
-              return a.pm < b.pm;
-            });
-      }
-
-      // Count how many surviving children reference each existing parent slot [0 .. m_active_paths).
-      std::array<uint8_t, MAX_LIST_LIMIT> ref_count{};
-      std::array<int16_t, MAX_LIST_LIMIT> primary_cand{};
-      primary_cand.fill(-1);
-
-      for (std::size_t k = 0; k < keep; ++k)
-      {
-        const auto p = cands[k].parent;
-        if (ref_count[p] == 0U)
+        const float* llrs = llr_node(l, len);
+        float add_pm = 0.0f;
+        for (std::size_t j = 0; j < len; ++j)
         {
-          primary_cand[p] = static_cast<int16_t>(k);
+          add_pm += (llrs[j] < 0.0f) ? (-llrs[j]) : 0.0f;
         }
-        ++ref_count[p];
+        m_pm[l] += add_pm;
+        std::fill_n(psum_node(l, len), len, uint8_t{0});
+        std::fill_n(m_u_paths.data() + l * m_n + base_idx, len, uint8_t{0});
       }
+      return;
+    }
 
-      // Collect free destination slots (unused old slots + newly activated slots [m_active_paths .. keep)).
-      std::array<std::size_t, MAX_LIST_LIMIT> free_slots{};
-      std::size_t num_free = 0;
+    // Fast-SSC Repetition node (and leaf unfrozen when len == 1):
+    // First `len - 1` bits are frozen 0, only `base_idx + len - 1` is unfrozen.
+    if (n_frozen == len - 1 && code.frozen_mask()[base_idx + len - 1] == 0U)
+    {
+      std::array<float, MAX_LIST_LIMIT> pm0{};
+      std::array<float, MAX_LIST_LIMIT> pm1{};
       for (std::size_t l = 0; l < m_active_paths; ++l)
       {
-        if (ref_count[l] == 0U)
+        if (len > 1)
         {
-          free_slots[num_free++] = l;
+          std::fill_n(m_u_paths.data() + l * m_n + base_idx, len - 1, uint8_t{0});
+        }
+        const float* llrs = llr_node(l, len);
+        float p0 = 0.0f;
+        float p1 = 0.0f;
+        for (std::size_t j = 0; j < len; ++j)
+        {
+          const float v = llrs[j];
+          p0 += (v < 0.0f) ? (-v) : 0.0f;
+          p1 += (v > 0.0f) ? v : 0.0f;
+        }
+        pm0[l] = m_pm[l] + p0;
+        pm1[l] = m_pm[l] + p1;
+      }
+      expand_binary_decision(base_idx + len - 1, len, pm0, pm1, list_limit);
+      return;
+    }
+
+    // Fast-SSC Rate-1 & SPC nodes in SC mode (`list_limit == 1`):
+    if (list_limit == 1 &&
+        (n_frozen == 0 || (n_frozen == 1 && code.frozen_mask()[base_idx] == 1U)))
+    {
+      const float* llrs = llr_node(0, len);
+      uint8_t* psum = psum_node(0, len);
+      uint8_t parity = 0U;
+      float min_mag = 1.0e30f;
+      std::size_t min_idx = 0;
+
+      for (std::size_t j = 0; j < len; ++j)
+      {
+        const float v = llrs[j];
+        const uint8_t b = (v < 0.0f) ? uint8_t{1} : uint8_t{0};
+        psum[j] = b;
+        parity ^= b;
+        const float mag = std::fabs(v);
+        if (mag < min_mag)
+        {
+          min_mag = mag;
+          min_idx = j;
         }
       }
-      for (std::size_t l = m_active_paths; l < keep; ++l)
+      if (n_frozen == 1 && parity != 0U)
       {
-        free_slots[num_free++] = l;
+        psum[min_idx] ^= 1U;
       }
-
-      // Clone secondary forks into free slots BEFORE mutating their parents in-place!
-      std::size_t free_cursor = 0;
-      for (std::size_t k = 0; k < keep; ++k)
+      uint8_t* u_dst = m_u_paths.data() + base_idx;
+      std::copy_n(psum, len, u_dst);
+      (void)polar_transform_inplace(std::span<uint8_t>{u_dst, len});
+      if (n_frozen == 1)
       {
-        const auto p = cands[k].parent;
-        if (static_cast<int16_t>(k) != primary_cand[p])
-        {
-          const std::size_t dst = free_slots[free_cursor++];
-          clone_path_state(dst, p);
-          m_pm[dst] = cands[k].pm;
-          psum_node(dst, 1)[0] = cands[k].bit;
-          m_u_paths[dst * m_n + base_idx] = cands[k].bit;
-        }
+        u_dst[0] = 0U;
       }
-
-      // Now update primary surviving children in-place on their original parent slots!
-      for (std::size_t l = 0; l < m_active_paths; ++l)
-      {
-        if (primary_cand[l] >= 0)
-        {
-          const auto& c = cands[static_cast<std::size_t>(primary_cand[l])];
-          m_pm[l] = c.pm;
-          psum_node(l, 1)[0] = c.bit;
-          m_u_paths[l * m_n + base_idx] = c.bit;
-        }
-      }
-
-      m_active_paths = keep;
       return;
     }
 
