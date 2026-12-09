@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: MIT
+#include "alloc_guard.hpp"
+
+#include <cmath>
+#include <complex>
+#include <random>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+
+#include "sig/filter.hpp"
+
+using namespace sig;
+using Catch::Matchers::WithinAbs;
+
+namespace
+{
+
+// Evaluate FIR complex frequency response H(exp(j * 2 * pi * f_norm)).
+template <real_sample_c T>
+auto fir_freq_response(std::span<const T> taps, double f_norm) -> std::complex<double>
+{
+  std::complex<double> acc{0.0, 0.0};
+  for (std::size_t n = 0; n < taps.size(); ++n)
+  {
+    const double w = -TWO_PI<double> * f_norm * static_cast<double>(n);
+    acc += static_cast<double>(taps[n]) * std::complex<double>{std::cos(w), std::sin(w)};
+  }
+  return acc;
+}
+
+constexpr auto CX_LP_17 = design_fir_lowpass<float, 17>(0.15);
+constexpr auto CX_RRC_33 = design_rrc<float, 33>(4.0, 0.35);
+
+constexpr auto test_constexpr_filters() noexcept -> bool
+{
+  fir_t<float, float, 17> fir(CX_LP_17);
+  float last = 0.0f;
+  for (int i = 0; i < 20; ++i)
+  {
+    last = fir.step(1.0f);
+  }
+  biquad_sos_t<double, 4> sos;
+  if (!design_butterworth_lowpass<double, 4>(4, 0.1, sos))
+  {
+    return false;
+  }
+  double y = 0.0;
+  for (int i = 0; i < 60; ++i)
+  {
+    y = sos.step(1.0);
+  }
+  return cx::abs(last - 1.0f) < 1e-4f && cx::abs(y - 1.0) < 1e-2;
+}
+
+} // namespace
+
+TEST_CASE("FIR and IIR filters design and step at compile time", "[filter][constexpr]")
+{
+  STATIC_REQUIRE(CX_LP_17[0] == CX_LP_17[16]);
+  STATIC_REQUIRE(CX_RRC_33[0] == CX_RRC_33[32]);
+  STATIC_REQUIRE(kaiser_estimate(80.0, 0.05).num_taps >= 25);
+  STATIC_REQUIRE(test_constexpr_filters());
+}
+
+TEST_CASE("Kaiser and windowed-sinc FIR designers meet passband and stopband attenuation targets", "[filter][fir_design]")
+{
+  const auto spec = kaiser_estimate(80.0, 0.04);
+  aligned_buffer_t<float> lp(spec.num_taps);
+  REQUIRE(fill_fir_lowpass<float>(lp.span(), 0.15, window_e::kaiser, spec.beta).has_value());
+
+  // Passband [0, 0.12] within +/- 0.05 dB; stopband [0.19, 0.50] below -75 dB.
+  for (double f = 0.0; f <= 0.12; f += 0.01)
+  {
+    const double mag_db = 20.0 * std::log10(std::abs(fir_freq_response<float>(lp.span(), f)));
+    REQUIRE(std::abs(mag_db) < 0.05);
+  }
+  for (double f = 0.19; f <= 0.50; f += 0.01)
+  {
+    const double mag_db = 20.0 * std::log10(std::max(1e-12, std::abs(fir_freq_response<float>(lp.span(), f))));
+    REQUIRE(mag_db < -75.0);
+  }
+
+  SECTION("Highpass, Bandpass, and Bandstop unity passband & deep stopband")
+  {
+    const auto hp = design_fir_highpass<double, 101>(0.25, window_e::blackman_harris_4);
+    REQUIRE(std::abs(fir_freq_response<double>(hp, 0.0)) < 1e-4);
+    REQUIRE_THAT(std::abs(fir_freq_response<double>(hp, 0.45)), WithinAbs(1.0, 1e-3));
+
+    const auto bp = design_fir_bandpass<double, 101>(0.15, 0.30, window_e::blackman_harris_4);
+    REQUIRE(std::abs(fir_freq_response<double>(bp, 0.02)) < 1e-4);
+    REQUIRE_THAT(std::abs(fir_freq_response<double>(bp, 0.225)), WithinAbs(1.0, 1e-3));
+    REQUIRE(std::abs(fir_freq_response<double>(bp, 0.45)) < 1e-4);
+
+    std::array<double, 101> bs{};
+    REQUIRE(fill_fir_bandstop<double>(bs, 0.18, 0.28, window_e::blackman_harris_4).has_value());
+    REQUIRE_THAT(std::abs(fir_freq_response<double>(bs, 0.0)), WithinAbs(1.0, 1e-3));
+    REQUIRE(std::abs(fir_freq_response<double>(bs, 0.23)) < 1e-3);
+    REQUIRE_THAT(std::abs(fir_freq_response<double>(bs, 0.45)), WithinAbs(1.0, 2e-3));
+  }
+}
+
+TEST_CASE("Root-Raised-Cosine matched filter pair satisfies Nyquist zero-ISI criterion", "[filter][rrc]")
+{
+  constexpr std::size_t SPS = 4;
+  // 16 symbol spans -> 65 taps; handles t = +/- Ts / (4 * alpha) singularity cleanly at alpha = 0.25!
+  const auto rrc = design_rrc<double, 65>(static_cast<double>(SPS), 0.25);
+
+  double energy = 0.0;
+  for (const double h : rrc)
+  {
+    energy += h * h;
+  }
+  REQUIRE_THAT(energy, WithinAbs(1.0, 1e-12));
+
+  // Matched-filter cascade rrc * rrc at symbol instants center + k * SPS:
+  constexpr int CENTER = 64;
+  std::array<double, 129> rc_conv{};
+  for (std::size_t i = 0; i < 65; ++i)
+  {
+    for (std::size_t j = 0; j < 65; ++j)
+    {
+      rc_conv[i + j] += rrc[i] * rrc[j];
+    }
+  }
+
+  REQUIRE_THAT(rc_conv[CENTER], WithinAbs(1.0, 1e-12));
+  for (int sym = -6; sym <= 6; ++sym)
+  {
+    if (sym == 0)
+    {
+      continue;
+    }
+    const auto idx = static_cast<std::size_t>(CENTER + sym * static_cast<int>(SPS));
+    REQUIRE_THAT(rc_conv[idx], WithinAbs(0.0, 6e-4));
+  }
+}
+
+TEST_CASE("Parks-McClellan Remez produces optimal equiripple Type-I FIR response", "[filter][remez]")
+{
+  constexpr std::array<remez_band_t, 2> BANDS = {{
+      {.low_norm = 0.0, .high_norm = 0.15, .desired = 1.0, .weight = 1.0},
+      {.low_norm = 0.22, .high_norm = 0.50, .desired = 0.0, .weight = 10.0},
+  }};
+
+  aligned_buffer_t<double> taps(51);
+  const auto delta = design_remez<double>(BANDS, taps.span());
+  REQUIRE(delta.has_value());
+  REQUIRE(*delta < 0.02);
+
+  for (double f = 0.0; f <= 0.15; f += 0.005)
+  {
+    const double mag = std::abs(fir_freq_response<double>(taps.span(), f));
+    REQUIRE(std::abs(mag - 1.0) <= *delta * 1.15);
+  }
+  for (double f = 0.22; f <= 0.50; f += 0.005)
+  {
+    const double mag = std::abs(fir_freq_response<double>(taps.span(), f));
+    // Stopband weight is 10x passband weight, so stopband ripple is delta / 10.
+    REQUIRE(mag <= (*delta / 10.0) * 1.15);
+  }
+}
+
+TEST_CASE("fir_t static and dynamic engines match direct convolution across all SIMD targets with zero allocations", "[filter][fir][simd]")
+{
+  constexpr std::size_t M = 37;
+  constexpr std::size_t N = 400;
+  const auto taps = design_fir_lowpass<float, M>(0.18f, window_e::blackman);
+
+  aligned_buffer_t<std::complex<float>> x(N);
+  aligned_buffer_t<std::complex<float>> y_ref(N);
+  aligned_buffer_t<std::complex<float>> y_static(N);
+  aligned_buffer_t<std::complex<float>> y_dyn(N);
+
+  std::mt19937 rng(55);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  for (auto& s : x)
+  {
+    s = {dist(rng), dist(rng)};
+  }
+
+  for (std::size_t n = 0; n < N; ++n)
+  {
+    std::complex<float> acc{0.0f, 0.0f};
+    const std::size_t k_max = std::min(n + 1, M);
+    for (std::size_t k = 0; k < k_max; ++k)
+    {
+      acc += x[n - k] * taps[k];
+    }
+    y_ref[n] = acc;
+  }
+
+  for (const auto arch : simd::supported_archs())
+  {
+    INFO("arch=" << simd::to_string(arch));
+    REQUIRE(simd::select_arch(arch));
+
+    fir_t<std::complex<float>, float, M> sfir(taps);
+    fir_t<std::complex<float>, float> dfir(taps);
+    REQUIRE(dfir.valid());
+
+    test::alloc_guard_t guard;
+    REQUIRE(sfir.process(x.span(), y_static.span()) == N);
+    REQUIRE(dfir.process(x.span(), y_dyn.span()) == N);
+    REQUIRE(guard.allocations() == 0u);
+
+    for (std::size_t n = 0; n < N; ++n)
+    {
+      REQUIRE_THAT(y_static[n].real(), WithinAbs(y_ref[n].real(), 1e-5f));
+      REQUIRE_THAT(y_static[n].imag(), WithinAbs(y_ref[n].imag(), 1e-5f));
+      REQUIRE_THAT(y_dyn[n].real(), WithinAbs(y_ref[n].real(), 1e-5f));
+      REQUIRE_THAT(y_dyn[n].imag(), WithinAbs(y_ref[n].imag(), 1e-5f));
+    }
+  }
+  (void)simd::reset_arch();
+}
+
+TEST_CASE("Butterworth, Chebyshev I/II, RBJ biquads, and dc_blocker_t meet exact response specs with zero heap", "[filter][iir]")
+{
+  SECTION("6th-order Butterworth lowpass hits exact -3.0103 dB at cutoff and matches streaming steady-state")
+  {
+    biquad_sos_t<float, 8> sos;
+    test::alloc_guard_t guard;
+    REQUIRE(design_butterworth_lowpass<float, 8>(6, 0.125, sos).has_value());
+    REQUIRE(sos.num_sections() == 3u);
+
+    REQUIRE_THAT(std::abs(sos.response(0.0)), WithinAbs(1.0, 1e-6));
+    REQUIRE_THAT(std::abs(sos.response(0.125)), WithinAbs(INV_SQRT2<double>, 1e-5));
+    REQUIRE(20.0 * std::log10(std::abs(sos.response(0.30))) < -55.0);
+
+    // Time-domain verification at f = 0.05 (passband) and f = 0.125 (-3 dB point).
+    float rms_sq = 0.0f;
+    constexpr int TOTAL = 2000;
+    constexpr int MEASURE = 1000;
+    for (int n = 0; n < TOTAL; ++n)
+    {
+      const float s = std::cos(TWO_PI<float> * 0.125f * static_cast<float>(n));
+      const float y = sos.step(s);
+      if (n >= TOTAL - MEASURE)
+      {
+        rms_sq += y * y;
+      }
+    }
+    REQUIRE(guard.allocations() == 0u);
+    // Input mean power = 0.5; after -3 dB filter mean power = 0.25.
+    REQUIRE_THAT(rms_sq / static_cast<float>(MEASURE), WithinAbs(0.25f, 3e-3f));
+  }
+
+  SECTION("Butterworth highpass, Chebyshev Type-I, and Chebyshev Type-II")
+  {
+    biquad_sos_t<double, 8> hp;
+    REQUIRE(design_butterworth_highpass<double, 8>(5, 0.20, hp).has_value());
+    REQUIRE(std::abs(hp.response(0.0)) < 1e-12);
+    REQUIRE_THAT(std::abs(hp.response(0.20)), WithinAbs(INV_SQRT2<double>, 1e-6));
+    REQUIRE_THAT(std::abs(hp.response(0.49)), WithinAbs(1.0, 1e-3));
+
+    biquad_sos_t<double, 8> cheb1;
+    REQUIRE(design_chebyshev1_lowpass<double, 8>(6, 1.0, 0.15, cheb1).has_value());
+    const double min_pb = db20_to_linear(-1.0);
+    for (double f = 0.0; f <= 0.15; f += 0.005)
+    {
+      const double mag = std::abs(cheb1.response(f));
+      REQUIRE(mag >= min_pb - 1e-4);
+      REQUIRE(mag <= 1.0 + 1e-4);
+    }
+
+    biquad_sos_t<double, 8> cheb2;
+    REQUIRE(design_chebyshev2_lowpass<double, 8>(6, 60.0, 0.22, cheb2).has_value());
+    REQUIRE_THAT(std::abs(cheb2.response(0.0)), WithinAbs(1.0, 1e-6));
+    for (double f = 0.22; f <= 0.49; f += 0.01)
+    {
+      REQUIRE(20.0 * std::log10(std::max(1e-15, std::abs(cheb2.response(f)))) <= -59.9);
+    }
+  }
+
+  SECTION("RBJ notch and dc_blocker_t")
+  {
+    const auto notch_c = design_biquad_notch<double>(0.20, 15.0);
+    REQUIRE(std::abs(notch_c.response(0.20)) < 1e-12);
+    REQUIRE_THAT(std::abs(notch_c.response(0.05)), WithinAbs(1.0, 2e-3));
+
+    dc_blocker_t<std::complex<float>> dc(0.995f);
+    std::complex<float> out{};
+    for (int n = 0; n < 4000; ++n)
+    {
+      const float ac = std::cos(TWO_PI<float> * 0.1f * static_cast<float>(n));
+      out = dc.step({2.5f + ac, -1.8f});
+    }
+    REQUIRE(std::abs(out.imag()) < 1e-3f);
+  }
+}

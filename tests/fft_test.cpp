@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: MIT
+#include "alloc_guard.hpp"
+
+#include <cmath>
+#include <complex>
+#include <random>
+#include <thread>
+#include <vector>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+
+#include "sig/fft.hpp"
+
+using namespace sig;
+using Catch::Matchers::WithinAbs;
+
+namespace
+{
+
+constexpr auto test_constexpr_static_fft() noexcept -> bool
+{
+  constexpr static_fft_t<double, 8> fft8;
+  std::array<std::complex<double>, 8> in{};
+  std::array<std::complex<double>, 8> spec{};
+  std::array<std::complex<double>, 8> rec{};
+  // Impulse at n = 0 -> flat spectrum of all 1s.
+  in[0] = {1.0, 0.0};
+  if (!fft8.forward(in, spec))
+  {
+    return false;
+  }
+  for (const auto& b : spec)
+  {
+    if (cx::abs(b.real() - 1.0) > 1e-12 || cx::abs(b.imag()) > 1e-12)
+    {
+      return false;
+    }
+  }
+  if (!fft8.inverse(spec, rec))
+  {
+    return false;
+  }
+  return cx::abs(rec[0].real() - 1.0) < 1e-12 && cx::abs(rec[3].real()) < 1e-12;
+}
+
+// Direct O(N^2) double-precision DFT oracle for verifying arbitrary lengths.
+auto naive_dft(std::span<const std::complex<float>> in, bool inverse) -> std::vector<std::complex<double>>
+{
+  const std::size_t n = in.size();
+  std::vector<std::complex<double>> out(n, {0.0, 0.0});
+  const double sgn = inverse ? 1.0 : -1.0;
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    std::complex<double> acc{0.0, 0.0};
+    for (std::size_t t = 0; t < n; ++t)
+    {
+      const double angle = sgn * TWO_PI<double> * static_cast<double>((k * t) % n) / static_cast<double>(n);
+      const std::complex<double> w{std::cos(angle), std::sin(angle)};
+      acc += std::complex<double>{in[t].real(), in[t].imag()} * w;
+    }
+    if (inverse)
+    {
+      acc /= static_cast<double>(n);
+    }
+    out[k] = acc;
+  }
+  return out;
+}
+
+} // namespace
+
+TEST_CASE("static_fft_t executes at compile time and across all SIMD targets with zero allocations", "[fft][static_fft]")
+{
+  STATIC_REQUIRE(test_constexpr_static_fft());
+
+  static_fft_t<float, 64> fft64;
+  static_buffer_t<std::complex<float>, 64> in;
+  static_buffer_t<std::complex<float>, 64> spec;
+  static_buffer_t<std::complex<float>, 64> rec;
+
+  std::mt19937 rng(123);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  for (std::size_t i = 0; i < 64; ++i)
+  {
+    in[i] = {dist(rng), dist(rng)};
+  }
+  const auto oracle = naive_dft(in.span(), false);
+
+  for (const auto arch : simd::supported_archs())
+  {
+    INFO("arch=" << simd::to_string(arch));
+    REQUIRE(simd::select_arch(arch));
+
+    test::alloc_guard_t guard;
+    REQUIRE(fft64.forward(in.span(), spec.span()).has_value());
+    REQUIRE(fft64.inverse(spec.span(), rec.span()).has_value());
+    REQUIRE(guard.allocations() == 0u);
+
+    for (std::size_t k = 0; k < 64; ++k)
+    {
+      REQUIRE_THAT(spec[k].real(), WithinAbs(static_cast<float>(oracle[k].real()), 1e-4f));
+      REQUIRE_THAT(spec[k].imag(), WithinAbs(static_cast<float>(oracle[k].imag()), 1e-4f));
+      REQUIRE_THAT(rec[k].real(), WithinAbs(in[k].real(), 1e-5f));
+      REQUIRE_THAT(rec[k].imag(), WithinAbs(in[k].imag(), 1e-5f));
+    }
+  }
+  (void)simd::reset_arch();
+}
+
+TEST_CASE("fft_plan_t matches naive DFT oracle across power-of-2, Stockham 2-3-5, and Bluestein prime sizes", "[fft][plan]")
+{
+  // Covers trivial (1), pow2 (2, 4, 8, 16, 128), Stockham 5-smooth (3, 5, 6, 12, 15, 30, 60, 120, 180),
+  // and Bluestein prime / general composite (7, 11, 17, 21, 97, 131).
+  constexpr std::array<std::size_t, 20> SIZES = {1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 15, 16, 17, 21, 30, 60, 97, 120, 128, 180};
+
+  std::mt19937 rng(99);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  for (const std::size_t n : SIZES)
+  {
+    aligned_buffer_t<std::complex<float>> in(n);
+    aligned_buffer_t<std::complex<float>> spec(n);
+    aligned_buffer_t<std::complex<float>> inplace(n);
+    aligned_buffer_t<std::complex<float>> rec(n);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      in[i] = {dist(rng), dist(rng)};
+    }
+
+    const auto oracle_fwd = naive_dft(in.span(), false);
+    fft_plan_t<float> plan(n);
+    REQUIRE(plan.valid());
+    if (is_power_of_two(n))
+    {
+      REQUIRE(plan.scratch_size() == 0u);
+    }
+
+    for (const auto arch : simd::supported_archs())
+    {
+      INFO("n=" << n << " arch=" << simd::to_string(arch));
+      REQUIRE(simd::select_arch(arch));
+
+      std::copy_n(in.data(), n, inplace.data());
+
+      test::alloc_guard_t guard;
+      REQUIRE(plan.forward(in.span(), spec.span()).has_value());
+      REQUIRE(plan.forward(inplace.span(), inplace.span()).has_value());
+      REQUIRE(plan.inverse(spec.span(), rec.span()).has_value());
+      REQUIRE(guard.allocations() == 0u);
+
+      const float fwd_tol = 2e-4f * static_cast<float>(n);
+      for (std::size_t k = 0; k < n; ++k)
+      {
+        REQUIRE_THAT(spec[k].real(), WithinAbs(static_cast<float>(oracle_fwd[k].real()), fwd_tol));
+        REQUIRE_THAT(spec[k].imag(), WithinAbs(static_cast<float>(oracle_fwd[k].imag()), fwd_tol));
+        REQUIRE_THAT(inplace[k].real(), WithinAbs(spec[k].real(), fwd_tol));
+        REQUIRE_THAT(inplace[k].imag(), WithinAbs(spec[k].imag(), fwd_tol));
+        REQUIRE_THAT(rec[k].real(), WithinAbs(in[k].real(), 5e-5f));
+        REQUIRE_THAT(rec[k].imag(), WithinAbs(in[k].imag(), 5e-5f));
+      }
+    }
+  }
+  (void)simd::reset_arch();
+}
+
+TEST_CASE("fft_plan_t preserves Parseval energy under ortho scaling and executes concurrently across threads", "[fft][threads]")
+{
+  // 1200 subcarriers = 100 LTE / 5G NR resource blocks (2^4 * 3 * 5^2 Stockham).
+  constexpr std::size_t N = 1200;
+  const fft_plan_t<float> shared_plan(N);
+  REQUIRE(shared_plan.valid());
+
+  constexpr int THREADS = 4;
+  std::vector<std::thread> workers;
+  std::atomic<bool> all_ok{true};
+
+  for (int tid = 0; tid < THREADS; ++tid)
+  {
+    workers.emplace_back([&, tid]()
+                         {
+                           aligned_buffer_t<std::complex<float>> x(N);
+                           aligned_buffer_t<std::complex<float>> y(N);
+                           aligned_buffer_t<std::complex<float>> z(N);
+                           aligned_buffer_t<std::complex<float>> scratch(shared_plan.scratch_size());
+
+                           std::mt19937 rng(static_cast<uint32_t>(1000 + tid));
+                           std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+                           for (std::size_t i = 0; i < N; ++i)
+                           {
+                             x[i] = {dist(rng), dist(rng)};
+                           }
+
+                           const float e_time = simd::energy(x.span());
+                           for (int iter = 0; iter < 25; ++iter)
+                           {
+                             if (!shared_plan.forward(x.span(), y.span(), scratch.span(), fft_norm_e::ortho) ||
+                                 !shared_plan.inverse(y.span(), z.span(), scratch.span(), fft_norm_e::ortho))
+                             {
+                               all_ok.store(false);
+                               return;
+                             }
+                           }
+                           const float e_freq = simd::energy(y.span());
+                           if (std::abs(e_time - e_freq) > 1e-2f * e_time || std::abs(z[17].real() - x[17].real()) > 1e-4f)
+                           {
+                             all_ok.store(false);
+                           }
+                         });
+  }
+  for (auto& th : workers)
+  {
+    th.join();
+  }
+  REQUIRE(all_ok.load());
+}
+
+TEST_CASE("rfft_plan_t matches full complex FFT half-spectrum and round-trips even and odd sizes", "[fft][rfft]")
+{
+  std::mt19937 rng(777);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  for (const std::size_t n : {std::size_t{8}, std::size_t{15}, std::size_t{64}, std::size_t{97}, std::size_t{120}, std::size_t{512}})
+  {
+    INFO("rfft n=" << n);
+    rfft_plan_t<float> rplan(n);
+    fft_plan_t<float> cplan(n);
+    REQUIRE(rplan.valid());
+    REQUIRE(rplan.num_bins() == n / 2 + 1);
+
+    aligned_buffer_t<float> real_in(n);
+    aligned_buffer_t<float> real_rec(n);
+    aligned_buffer_t<std::complex<float>> comp_in(n);
+    aligned_buffer_t<std::complex<float>> comp_spec(n);
+    aligned_buffer_t<std::complex<float>> rspec(rplan.num_bins());
+
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      real_in[i] = dist(rng);
+      comp_in[i] = {real_in[i], 0.0f};
+    }
+
+    REQUIRE(cplan.forward(comp_in.span(), comp_spec.span()).has_value());
+
+    test::alloc_guard_t guard;
+    REQUIRE(rplan.forward(real_in.span(), rspec.span()).has_value());
+    REQUIRE(rplan.inverse(rspec.span(), real_rec.span()).has_value());
+    REQUIRE(guard.allocations() == 0u);
+
+    for (std::size_t k = 0; k < rplan.num_bins(); ++k)
+    {
+      REQUIRE_THAT(rspec[k].real(), WithinAbs(comp_spec[k].real(), 1e-3f));
+      REQUIRE_THAT(rspec[k].imag(), WithinAbs(comp_spec[k].imag(), 1e-3f));
+    }
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      REQUIRE_THAT(real_rec[i], WithinAbs(real_in[i], 1e-4f));
+    }
+  }
+}
+
+TEST_CASE("fft_shift, ifft_shift, and next_fast_fft_size handle even and odd sizes", "[fft][util]")
+{
+  STATIC_REQUIRE(next_fast_fft_size(1025) == 1080); // 2^3 * 3^3 * 5 = 1080 < 2048!
+  STATIC_REQUIRE(next_fast_fft_size(1200) == 1200);
+
+  std::array<int, 5> odd = {0, 1, 2, -2, -1};
+  fft_shift<int>(odd);
+  REQUIRE(odd == std::array<int, 5>{-2, -1, 0, 1, 2});
+  ifft_shift<int>(odd);
+  REQUIRE(odd == std::array<int, 5>{0, 1, 2, -2, -1});
+
+  std::array<int, 4> even = {0, 1, -2, -1};
+  fft_shift<int>(even);
+  REQUIRE(even == std::array<int, 4>{-2, -1, 0, 1});
+  ifft_shift<int>(even);
+  REQUIRE(even == std::array<int, 4>{0, 1, -2, -1});
+}
+
+TEST_CASE("fast_convolver_t matches direct time-domain FIR across arbitrary streaming chunk boundaries", "[fft][convolve]")
+{
+  constexpr std::size_t SIG_LEN = 1500;
+  constexpr std::size_t TAP_LEN = 93;
+
+  aligned_buffer_t<std::complex<float>> x(SIG_LEN);
+  aligned_buffer_t<std::complex<float>> h(TAP_LEN);
+  aligned_buffer_t<std::complex<float>> y_stream(SIG_LEN);
+  aligned_buffer_t<std::complex<float>> y_ref(SIG_LEN);
+
+  std::mt19937 rng(2026);
+  std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+  for (auto& s : x)
+  {
+    s = {dist(rng), dist(rng)};
+  }
+  for (auto& t : h)
+  {
+    t = {dist(rng) * 0.2f, dist(rng) * 0.2f};
+  }
+
+  // Direct causal FIR reference: y[n] = sum_{m=0}^{M-1} h[m] * x[n - m].
+  for (std::size_t n = 0; n < SIG_LEN; ++n)
+  {
+    std::complex<float> acc{0.0f, 0.0f};
+    const std::size_t m_max = std::min(n + 1, TAP_LEN);
+    for (std::size_t m = 0; m < m_max; ++m)
+    {
+      acc += h[m] * x[n - m];
+    }
+    y_ref[n] = acc;
+  }
+
+  fast_convolver_t<std::complex<float>> conv(h.span());
+  REQUIRE(conv.valid());
+
+  // Feed irregularly sized chunks (1, 13, 257, 64, remainder) to stress overlap-save history state.
+  constexpr std::array<std::size_t, 5> CHUNKS = {1, 13, 257, 64, 2000};
+  std::size_t offset = 0;
+  test::alloc_guard_t guard;
+  for (const std::size_t c : CHUNKS)
+  {
+    if (offset >= SIG_LEN)
+    {
+      break;
+    }
+    const std::size_t len = std::min(c, SIG_LEN - offset);
+    const auto processed = conv.process(x.span().subspan(offset, len), y_stream.span().subspan(offset, len));
+    REQUIRE(processed.has_value());
+    REQUIRE(*processed == len);
+    offset += len;
+  }
+  REQUIRE(guard.allocations() == 0u);
+
+  for (std::size_t n = 0; n < SIG_LEN; ++n)
+  {
+    REQUIRE_THAT(y_stream[n].real(), WithinAbs(y_ref[n].real(), 1e-4f));
+    REQUIRE_THAT(y_stream[n].imag(), WithinAbs(y_ref[n].imag(), 1e-4f));
+  }
+
+  // One-shot full linear convolution check.
+  aligned_buffer_t<std::complex<float>> y_full(SIG_LEN + TAP_LEN - 1);
+  const auto full_res = convolve_fft<std::complex<float>>(x.span(), h.span(), y_full.span());
+  REQUIRE(full_res.has_value());
+  for (std::size_t n = 0; n < SIG_LEN; ++n)
+  {
+    REQUIRE_THAT(y_full[n].real(), WithinAbs(y_ref[n].real(), 1e-4f));
+    REQUIRE_THAT(y_full[n].imag(), WithinAbs(y_ref[n].imag(), 1e-4f));
+  }
+}

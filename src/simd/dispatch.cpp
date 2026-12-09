@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: MIT
+#include "sig/simd/dispatch.hpp"
+#include "sig/simd/kernels.hpp"
+#include "simd/target_table.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+
+#if defined(SIG_HAVE_X86)
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#endif
+
+namespace sig::simd
+{
+
+namespace
+{
+
+struct cpu_inventory_t
+{
+  std::array<arch_e, 5> list{};
+  std::size_t count = 0;
+  const detail::target_table_t* best = nullptr;
+};
+
+#if defined(SIG_HAVE_X86)
+
+[[nodiscard]] auto xgetbv_xcr0() noexcept -> uint64_t
+{
+#if defined(_MSC_VER)
+  return _xgetbv(0);
+#else
+  uint32_t eax = 0;
+  uint32_t edx = 0;
+  __asm__ volatile(".byte 0x0f, 0x01, 0xd0" : "=a"(eax), "=d"(edx) : "c"(0));
+  return (static_cast<uint64_t>(edx) << 32) | eax;
+#endif
+}
+
+struct x86_caps_t
+{
+  bool sse41 = false;
+  bool avx2_fma = false;
+  bool avx512 = false;
+};
+
+[[nodiscard]] auto probe_x86_caps() noexcept -> x86_caps_t
+{
+  x86_caps_t caps{};
+#if defined(_MSC_VER)
+  int info[4] = {0, 0, 0, 0};
+  __cpuid(info, 0);
+  const int max_leaf = info[0];
+  if (max_leaf < 1)
+  {
+    return caps;
+  }
+  __cpuid(info, 1);
+  const auto ecx1 = static_cast<uint32_t>(info[2]);
+  caps.sse41 = (ecx1 & (1U << 19)) != 0U;
+  const bool pclmul_sse42 = (ecx1 & ((1U << 1) | (1U << 20))) == ((1U << 1) | (1U << 20));
+  const bool osxsave = (ecx1 & (1U << 27)) != 0U;
+  const bool avx = (ecx1 & (1U << 28)) != 0U;
+  const bool fma = (ecx1 & (1U << 12)) != 0U;
+  if (!osxsave || !avx || max_leaf < 7)
+  {
+    return caps;
+  }
+  const uint64_t xcr0 = xgetbv_xcr0();
+  const bool ymm_os = (xcr0 & 0x06ULL) == 0x06ULL;
+  int info7[4] = {0, 0, 0, 0};
+  __cpuidex(info7, 7, 0);
+  const auto ebx7 = static_cast<uint32_t>(info7[1]);
+  if (ymm_os && fma && pclmul_sse42 && ((ebx7 & (1U << 5)) != 0U))
+  {
+    caps.avx2_fma = true;
+  }
+  const bool zmm_os = (xcr0 & 0xE6ULL) == 0xE6ULL;
+  const uint32_t avx512_need = (1U << 16) | (1U << 17) | (1U << 30) | (1U << 31); // F | DQ | BW | VL
+  if (zmm_os && fma && pclmul_sse42 && ((ebx7 & avx512_need) == avx512_need))
+  {
+    caps.avx512 = true;
+  }
+#else
+  unsigned int eax = 0;
+  unsigned int ebx = 0;
+  unsigned int ecx = 0;
+  unsigned int edx = 0;
+  if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) == 0)
+  {
+    return caps;
+  }
+  caps.sse41 = (ecx & (1U << 19)) != 0U;
+  const bool pclmul_sse42 = (ecx & ((1U << 1) | (1U << 20))) == ((1U << 1) | (1U << 20));
+  const bool osxsave = (ecx & (1U << 27)) != 0U;
+  const bool avx = (ecx & (1U << 28)) != 0U;
+  const bool fma = (ecx & (1U << 12)) != 0U;
+  if (!osxsave || !avx)
+  {
+    return caps;
+  }
+  const uint64_t xcr0 = xgetbv_xcr0();
+  const bool ymm_os = (xcr0 & 0x06ULL) == 0x06ULL;
+  unsigned int eax7 = 0;
+  unsigned int ebx7 = 0;
+  unsigned int ecx7 = 0;
+  unsigned int edx7 = 0;
+  if (__get_cpuid_count(7, 0, &eax7, &ebx7, &ecx7, &edx7) != 0)
+  {
+    if (ymm_os && fma && pclmul_sse42 && ((ebx7 & (1U << 5)) != 0U))
+    {
+      caps.avx2_fma = true;
+    }
+    const bool zmm_os = (xcr0 & 0xE6ULL) == 0xE6ULL;
+    const uint32_t avx512_need = (1U << 16) | (1U << 17) | (1U << 30) | (1U << 31);
+    if (zmm_os && fma && pclmul_sse42 && ((ebx7 & avx512_need) == avx512_need))
+    {
+      caps.avx512 = true;
+    }
+  }
+#endif
+  return caps;
+}
+
+#endif // SIG_HAVE_X86
+
+[[nodiscard]] auto table_for_arch(arch_e arch) noexcept -> const detail::target_table_t*
+{
+  switch (arch)
+  {
+  case arch_e::scalar:
+    return &detail::get_scalar_table();
+  case arch_e::sse41:
+#if defined(SIG_HAVE_SSE41)
+    return &detail::get_sse41_table();
+#else
+    return nullptr;
+#endif
+  case arch_e::avx2:
+#if defined(SIG_HAVE_AVX2)
+    return &detail::get_avx2_table();
+#else
+    return nullptr;
+#endif
+  case arch_e::avx512:
+#if defined(SIG_HAVE_AVX512)
+    return &detail::get_avx512_table();
+#else
+    return nullptr;
+#endif
+  case arch_e::neon64:
+#if defined(SIG_HAVE_NEON64)
+    return &detail::get_neon64_table();
+#else
+    return nullptr;
+#endif
+  }
+  return nullptr;
+}
+
+[[nodiscard]] auto build_inventory() noexcept -> cpu_inventory_t
+{
+  cpu_inventory_t inv{};
+  inv.list[inv.count++] = arch_e::scalar;
+  inv.best = &detail::get_scalar_table();
+
+#if defined(SIG_HAVE_X86)
+  const auto caps = probe_x86_caps();
+#if defined(SIG_HAVE_SSE41)
+  if (caps.sse41)
+  {
+    inv.list[inv.count++] = arch_e::sse41;
+    inv.best = &detail::get_sse41_table();
+  }
+#endif
+#if defined(SIG_HAVE_AVX2)
+  if (caps.avx2_fma)
+  {
+    inv.list[inv.count++] = arch_e::avx2;
+    inv.best = &detail::get_avx2_table();
+  }
+#endif
+#if defined(SIG_HAVE_AVX512)
+  if (caps.avx512)
+  {
+    inv.list[inv.count++] = arch_e::avx512;
+    inv.best = &detail::get_avx512_table();
+  }
+#endif
+#endif // SIG_HAVE_X86
+
+#if defined(SIG_HAVE_NEON64)
+  inv.list[inv.count++] = arch_e::neon64;
+  inv.best = &detail::get_neon64_table();
+#endif
+
+  if (const char* forced = std::getenv("SIGCPP_FORCE_ARCH"); forced != nullptr && forced[0] != '\0')
+  {
+    for (std::size_t i = 0; i < inv.count; ++i)
+    {
+      if (to_string(inv.list[i]) == forced)
+      {
+        if (const auto* tbl = table_for_arch(inv.list[i]); tbl != nullptr)
+        {
+          inv.best = tbl;
+        }
+        break;
+      }
+    }
+  }
+
+  return inv;
+}
+
+[[nodiscard]] auto inventory() noexcept -> const cpu_inventory_t&
+{
+  static const cpu_inventory_t inv = build_inventory();
+  return inv;
+}
+
+[[nodiscard]] auto active_table_slot() noexcept -> std::atomic<const detail::target_table_t*>&
+{
+  static std::atomic<const detail::target_table_t*> slot{inventory().best};
+  return slot;
+}
+
+[[nodiscard]] SIG_ALWAYS_INLINE auto active_table() noexcept -> const detail::target_table_t&
+{
+  return *active_table_slot().load(std::memory_order_relaxed);
+}
+
+} // namespace
+
+auto active_arch() noexcept -> arch_e
+{
+  return active_table().arch;
+}
+
+auto is_supported(arch_e arch) noexcept -> bool
+{
+  const auto& inv = inventory();
+  for (std::size_t i = 0; i < inv.count; ++i)
+  {
+    if (inv.list[i] == arch)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+auto supported_archs() noexcept -> std::span<const arch_e>
+{
+  const auto& inv = inventory();
+  return {inv.list.data(), inv.count};
+}
+
+auto select_arch(arch_e arch) noexcept -> bool
+{
+  if (!is_supported(arch))
+  {
+    return false;
+  }
+  const auto* tbl = table_for_arch(arch);
+  if (tbl == nullptr)
+  {
+    return false;
+  }
+  active_table_slot().store(tbl, std::memory_order_relaxed);
+  return true;
+}
+
+auto reset_arch() noexcept -> arch_e
+{
+  const auto* best = inventory().best;
+  active_table_slot().store(best, std::memory_order_relaxed);
+  return best->arch;
+}
+
+auto complex_mul(
+    std::span<const std::complex<float>> a,
+    std::span<const std::complex<float>> b,
+    std::span<std::complex<float>> out) noexcept -> void
+{
+  const std::size_t n = std::min({a.size(), b.size(), out.size()});
+  if (n > 0)
+  {
+    active_table().complex_mul_cf32(a.data(), b.data(), out.data(), n);
+  }
+}
+
+auto complex_conj_mul(
+    std::span<const std::complex<float>> a,
+    std::span<const std::complex<float>> b,
+    std::span<std::complex<float>> out) noexcept -> void
+{
+  const std::size_t n = std::min({a.size(), b.size(), out.size()});
+  if (n > 0)
+  {
+    active_table().complex_conj_mul_cf32(a.data(), b.data(), out.data(), n);
+  }
+}
+
+auto complex_mag_sq(
+    std::span<const std::complex<float>> in,
+    std::span<float> out) noexcept -> void
+{
+  const std::size_t n = std::min(in.size(), out.size());
+  if (n > 0)
+  {
+    active_table().complex_mag_sq_cf32(in.data(), out.data(), n);
+  }
+}
+
+auto complex_scale(
+    std::span<const std::complex<float>> in,
+    float gain,
+    std::span<std::complex<float>> out) noexcept -> void
+{
+  const std::size_t n = std::min(in.size(), out.size());
+  if (n > 0)
+  {
+    active_table().complex_scale_cf32(in.data(), gain, out.data(), n);
+  }
+}
+
+auto apply_window(
+    std::span<const std::complex<float>> in,
+    std::span<const float> window,
+    std::span<std::complex<float>> out) noexcept -> void
+{
+  const std::size_t n = std::min({in.size(), window.size(), out.size()});
+  if (n > 0)
+  {
+    active_table().apply_window_cf32(in.data(), window.data(), out.data(), n);
+  }
+}
+
+auto apply_window(
+    std::span<const float> in,
+    std::span<const float> window,
+    std::span<float> out) noexcept -> void
+{
+  const std::size_t n = std::min({in.size(), window.size(), out.size()});
+  if (n > 0)
+  {
+    active_table().apply_window_f32(in.data(), window.data(), out.data(), n);
+  }
+}
+
+auto dot_product(
+    std::span<const float> a,
+    std::span<const float> b) noexcept -> float
+{
+  const std::size_t n = std::min(a.size(), b.size());
+  return n > 0 ? active_table().dot_f32(a.data(), b.data(), n) : 0.0f;
+}
+
+auto dot_product(
+    std::span<const std::complex<float>> iq,
+    std::span<const float> real_taps) noexcept -> std::complex<float>
+{
+  const std::size_t n = std::min(iq.size(), real_taps.size());
+  return n > 0 ? active_table().dot_cf32_f32(iq.data(), real_taps.data(), n) : std::complex<float>{0.0f, 0.0f};
+}
+
+auto dot_product(
+    std::span<const std::complex<float>> a,
+    std::span<const std::complex<float>> b) noexcept -> std::complex<float>
+{
+  const std::size_t n = std::min(a.size(), b.size());
+  return n > 0 ? active_table().dot_cf32(a.data(), b.data(), n) : std::complex<float>{0.0f, 0.0f};
+}
+
+auto dot_conj_product(
+    std::span<const std::complex<float>> a,
+    std::span<const std::complex<float>> b) noexcept -> std::complex<float>
+{
+  const std::size_t n = std::min(a.size(), b.size());
+  return n > 0 ? active_table().dot_conj_cf32(a.data(), b.data(), n) : std::complex<float>{0.0f, 0.0f};
+}
+
+auto energy(std::span<const float> in) noexcept -> float
+{
+  return !in.empty() ? active_table().energy_f32(in.data(), in.size()) : 0.0f;
+}
+
+auto energy(std::span<const std::complex<float>> in) noexcept -> float
+{
+  return !in.empty() ? active_table().energy_cf32(in.data(), in.size()) : 0.0f;
+}
+
+auto deinterleave_iq(
+    std::span<const std::complex<float>> in,
+    std::span<float> out_i,
+    std::span<float> out_q) noexcept -> void
+{
+  const std::size_t n = std::min({in.size(), out_i.size(), out_q.size()});
+  if (n > 0)
+  {
+    active_table().deinterleave_cf32(in.data(), out_i.data(), out_q.data(), n);
+  }
+}
+
+auto interleave_iq(
+    std::span<const float> in_i,
+    std::span<const float> in_q,
+    std::span<std::complex<float>> out) noexcept -> void
+{
+  const std::size_t n = std::min({in_i.size(), in_q.size(), out.size()});
+  if (n > 0)
+  {
+    active_table().interleave_cf32(in_i.data(), in_q.data(), out.data(), n);
+  }
+}
+
+auto ci16_to_cf32(
+    std::span<const iq16_t> in,
+    std::span<std::complex<float>> out) noexcept -> void
+{
+  const std::size_t n = std::min(in.size(), out.size());
+  if (n > 0)
+  {
+    active_table().ci16_to_cf32(in.data(), out.data(), n);
+  }
+}
+
+auto cf32_to_ci16(
+    std::span<const std::complex<float>> in,
+    std::span<iq16_t> out) noexcept -> void
+{
+  const std::size_t n = std::min(in.size(), out.size());
+  if (n > 0)
+  {
+    active_table().cf32_to_ci16(in.data(), out.data(), n);
+  }
+}
+
+auto cu8_to_cf32(
+    std::span<const iqu8_t> in,
+    std::span<std::complex<float>> out) noexcept -> void
+{
+  const std::size_t n = std::min(in.size(), out.size());
+  if (n > 0)
+  {
+    active_table().cu8_to_cf32(in.data(), out.data(), n);
+  }
+}
+
+auto quantize_llr8(
+    std::span<const float> llr_in,
+    float scale,
+    std::span<llr8_t> llr_out) noexcept -> void
+{
+  const std::size_t n = std::min(llr_in.size(), llr_out.size());
+  if (n > 0)
+  {
+    active_table().quantize_llr8_f32(llr_in.data(), scale, llr_out.data(), n);
+  }
+}
+
+auto llr8_sat_add(
+    std::span<const llr8_t> a,
+    std::span<const llr8_t> b,
+    std::span<llr8_t> out) noexcept -> void
+{
+  const std::size_t n = std::min({a.size(), b.size(), out.size()});
+  if (n > 0)
+  {
+    active_table().llr8_sat_add(a.data(), b.data(), out.data(), n);
+  }
+}
+
+auto nco_mix_or_generate(
+    const std::complex<float>* in_nullable,
+    std::complex<float>* out,
+    std::size_t count,
+    uint64_t& phase_inout,
+    uint64_t phase_inc,
+    float sign) noexcept -> void
+{
+  if (count > 0 && out != nullptr)
+  {
+    active_table().nco_mix_cf32(in_nullable, out, count, phase_inout, phase_inc, sign);
+  }
+}
+
+auto fft_radix4_first_pass(
+    std::complex<float>* data,
+    std::size_t n,
+    bool inverse) noexcept -> void
+{
+  if (n >= 4 && data != nullptr)
+  {
+    active_table().fft_radix4_first_cf32(data, n, inverse);
+  }
+}
+
+auto fft_radix2_stage(
+    std::complex<float>* data,
+    const std::complex<float>* twiddles,
+    std::size_t n,
+    std::size_t half_m,
+    bool inverse) noexcept -> void
+{
+  if (n >= 2 * half_m && half_m > 0 && data != nullptr && twiddles != nullptr)
+  {
+    active_table().fft_radix2_stage_cf32(data, twiddles, n, half_m, inverse);
+  }
+}
+
+auto viterbi_acs_step(
+    const int16_t* prev_metrics,
+    const int8_t* sym_lut16,
+    const uint8_t* out_lo_u0,
+    const uint8_t* out_hi_u0,
+    const uint8_t* out_lo_u1,
+    const uint8_t* out_hi_u1,
+    int16_t* next_metrics,
+    uint8_t* decisions,
+    std::size_t half_states) noexcept -> void
+{
+  if (half_states > 0)
+  {
+    active_table().viterbi_acs_i16(prev_metrics, sym_lut16, out_lo_u0, out_hi_u0, out_lo_u1, out_hi_u1, next_metrics, decisions, half_states);
+  }
+}
+
+auto crc32_ieee_update(
+    uint32_t state,
+    std::span<const uint8_t> bytes) noexcept -> uint32_t
+{
+  return bytes.empty() ? state : active_table().crc32_ieee(state, bytes.data(), bytes.size());
+}
+
+auto crc32c_update(
+    uint32_t state,
+    std::span<const uint8_t> bytes) noexcept -> uint32_t
+{
+  return bytes.empty() ? state : active_table().crc32c(state, bytes.data(), bytes.size());
+}
+
+} // namespace sig::simd

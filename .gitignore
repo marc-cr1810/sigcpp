@@ -1,0 +1,8 @@
+build/
+build-*/
+compile_commands.json
+.cache/
+*.o
+*.a
+*.so
+*.dylib

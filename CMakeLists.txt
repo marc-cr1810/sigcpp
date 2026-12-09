@@ -1,0 +1,286 @@
+cmake_minimum_required(VERSION 3.28)
+
+project(sigcpp
+  VERSION      0.1.0
+  DESCRIPTION  "Modern C++23 DSP, spectral, communications, and FEC library"
+  LANGUAGES    CXX C
+)
+
+set(CMAKE_CXX_STANDARD          23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS        OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+include(CheckCXXCompilerFlag)
+include(CMakePackageConfigHelpers)
+include(GNUInstallDirs)
+include(FetchContent)
+
+option(SIGCPP_BUILD_TESTS       "Build unit tests and freestanding/noexcept gates" ON)
+option(SIGCPP_BUILD_BENCHMARKS  "Build throughput micro-benchmarks"                ON)
+option(SIGCPP_INSTALL           "Generate CMake and pkg-config install rules"      ON)
+
+set(SIGCPP_PUBLIC_HEADERS
+  include/sig/sig.hpp
+  include/sig/core.hpp
+  include/sig/fft.hpp
+  include/sig/spectral.hpp
+  include/sig/filter.hpp
+  include/sig/modem.hpp
+  include/sig/sync.hpp
+  include/sig/fec.hpp
+  include/sig/pipe.hpp
+  include/sig/runtime.hpp
+  include/sig/io.hpp
+  include/sig/core/config.hpp
+  include/sig/core/error.hpp
+  include/sig/core/types.hpp
+  include/sig/core/buffer.hpp
+  include/sig/core/math.hpp
+  include/sig/core/window.hpp
+  include/sig/core/nco.hpp
+  include/sig/simd/dispatch.hpp
+  include/sig/simd/kernels.hpp
+  include/sig/fft/fft_util.hpp
+  include/sig/fft/static_fft.hpp
+  include/sig/fft/fft_plan.hpp
+  include/sig/fft/rfft_plan.hpp
+  include/sig/fft/convolve.hpp
+  include/sig/spectral/hilbert.hpp
+  include/sig/spectral/goertzel.hpp
+  include/sig/spectral/stft.hpp
+  include/sig/spectral/psd.hpp
+  include/sig/filter/fir_design.hpp
+  include/sig/filter/fir.hpp
+  include/sig/filter/resampler.hpp
+  include/sig/filter/iir.hpp
+  include/sig/filter/channelizer.hpp
+  include/sig/modem/constellation.hpp
+  include/sig/modem/fsk.hpp
+  include/sig/modem/ofdm.hpp
+  include/sig/sync/agc.hpp
+  include/sig/sync/pll.hpp
+  include/sig/sync/timing.hpp
+  include/sig/sync/equalizer.hpp
+  include/sig/sync/frame_sync.hpp
+  include/sig/sync/channel.hpp
+  include/sig/fec/bits.hpp
+  include/sig/fec/crc.hpp
+  include/sig/fec/scrambler.hpp
+  include/sig/fec/interleaver.hpp
+  include/sig/fec/viterbi.hpp
+  include/sig/fec/reed_solomon.hpp
+  include/sig/fec/turbo.hpp
+  include/sig/fec/ldpc.hpp
+  include/sig/fec/polar.hpp
+  include/sig/pipe/concepts.hpp
+  include/sig/pipe/stages.hpp
+  include/sig/pipe/chain.hpp
+  include/sig/runtime/stream_tags.hpp
+  include/sig/runtime/vm_ring_buffer.hpp
+  include/sig/runtime/flowgraph.hpp
+  include/sig/io/iq_file.hpp
+  include/sig/io/wav.hpp
+  include/sig/io/sigmf.hpp
+)
+
+set(SIGCPP_SOURCES
+  src/simd/dispatch.cpp
+  src/simd/target_scalar.cpp
+)
+
+set(SIGCPP_TARGET_DEFS "")
+
+# Each SIMD target lives in its own translation unit with ISA flags scoped only
+# to that file. That prevents the compiler from emitting wider instructions in
+# generic code paths (which would fault with SIGILL on older CPUs at runtime).
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i[3-6]86)$")
+  if(MSVC)
+    list(APPEND SIGCPP_SOURCES
+      src/simd/target_sse41.cpp
+      src/simd/target_avx2.cpp
+      src/simd/target_avx512.cpp
+    )
+    set_source_files_properties(src/simd/target_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(src/simd/target_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    list(APPEND SIGCPP_TARGET_DEFS SIG_HAVE_X86=1 SIG_HAVE_SSE41=1 SIG_HAVE_AVX2=1 SIG_HAVE_AVX512=1)
+  else()
+    list(APPEND SIGCPP_TARGET_DEFS SIG_HAVE_X86=1)
+
+    check_cxx_compiler_flag("-msse4.1" SIG_COMPILER_HAS_SSE41)
+    if(SIG_COMPILER_HAS_SSE41)
+      list(APPEND SIGCPP_SOURCES src/simd/target_sse41.cpp)
+      set_source_files_properties(src/simd/target_sse41.cpp PROPERTIES COMPILE_OPTIONS "-msse4.1")
+      list(APPEND SIGCPP_TARGET_DEFS SIG_HAVE_SSE41=1)
+    endif()
+
+    check_cxx_compiler_flag("-mavx2 -mfma -msse4.2 -mpclmul" SIG_COMPILER_HAS_AVX2)
+    if(SIG_COMPILER_HAS_AVX2)
+      list(APPEND SIGCPP_SOURCES src/simd/target_avx2.cpp)
+      set_source_files_properties(src/simd/target_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-msse4.2;-mpclmul")
+      list(APPEND SIGCPP_TARGET_DEFS SIG_HAVE_AVX2=1)
+    endif()
+
+    check_cxx_compiler_flag("-mavx512f -mavx512bw -mavx512dq -mavx512vl -msse4.2 -mpclmul" SIG_COMPILER_HAS_AVX512)
+    if(SIG_COMPILER_HAS_AVX512)
+      list(APPEND SIGCPP_SOURCES src/simd/target_avx512.cpp)
+      set_source_files_properties(src/simd/target_avx512.cpp PROPERTIES
+        COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-msse4.2;-mpclmul")
+      list(APPEND SIGCPP_TARGET_DEFS SIG_HAVE_AVX512=1)
+    endif()
+  endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|ARM64|arm64)$")
+  list(APPEND SIGCPP_SOURCES src/simd/target_neon64.cpp)
+  list(APPEND SIGCPP_TARGET_DEFS SIG_HAVE_NEON64=1)
+endif()
+
+add_library(sigcpp ${SIGCPP_SOURCES})
+add_library(sig::sigcpp ALIAS sigcpp)
+
+target_sources(sigcpp PUBLIC
+  FILE_SET HEADERS
+  BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/include
+  FILES ${SIGCPP_PUBLIC_HEADERS}
+)
+
+target_include_directories(sigcpp
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_compile_features(sigcpp PUBLIC cxx_std_23)
+target_compile_definitions(sigcpp PRIVATE ${SIGCPP_TARGET_DEFS})
+find_package(Threads REQUIRED)
+target_link_libraries(sigcpp PUBLIC Threads::Threads)
+
+set_target_properties(sigcpp PROPERTIES
+  VERSION   ${PROJECT_VERSION}
+  SOVERSION ${PROJECT_VERSION_MAJOR}
+)
+
+set(SIGCPP_WARNING_TARGETS sigcpp)
+
+if(SIGCPP_BUILD_BENCHMARKS)
+  add_executable(sigcpp-bench tools/bench_m1.cpp)
+  target_link_libraries(sigcpp-bench PRIVATE sigcpp)
+  list(APPEND SIGCPP_WARNING_TARGETS sigcpp-bench)
+endif()
+
+if(SIGCPP_BUILD_TESTS)
+  enable_testing()
+
+  # Zero-exceptions / zero-RTTI verification binary: guarantees core DSP paths
+  # compile and execute cleanly under embedded/RT constraints.
+  add_executable(sigcpp-noexcept-gate tests/noexcept_freestanding_check.cpp)
+  target_link_libraries(sigcpp-noexcept-gate PRIVATE sigcpp)
+  if(NOT MSVC)
+    target_compile_options(sigcpp-noexcept-gate PRIVATE -fno-exceptions -fno-rtti)
+  endif()
+  add_test(NAME noexcept_freestanding_gate COMMAND sigcpp-noexcept-gate)
+  list(APPEND SIGCPP_WARNING_TARGETS sigcpp-noexcept-gate)
+
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/submodules/Catch2/CMakeLists.txt")
+    set(CATCH_INSTALL_DOCS   OFF CACHE BOOL "" FORCE)
+    set(CATCH_INSTALL_EXTRAS OFF CACHE BOOL "" FORCE)
+    add_subdirectory(submodules/Catch2 EXCLUDE_FROM_ALL SYSTEM)
+    list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/submodules/Catch2/extras")
+  else()
+    set(CATCH_INSTALL_DOCS   OFF CACHE BOOL "" FORCE)
+    set(CATCH_INSTALL_EXTRAS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+      Catch2
+      GIT_REPOSITORY https://github.com/catchorg/Catch2.git
+      GIT_TAG        v3.15.0
+      GIT_SHALLOW    TRUE
+      FIND_PACKAGE_ARGS 3.4
+      SYSTEM
+    )
+    FetchContent_MakeAvailable(Catch2)
+    if(DEFINED Catch2_SOURCE_DIR)
+      list(APPEND CMAKE_MODULE_PATH "${Catch2_SOURCE_DIR}/extras")
+    endif()
+  endif()
+
+  add_executable(sigcpp-tests
+    tests/alloc_guard.hpp
+    tests/core_types_test.cpp
+    tests/math_window_test.cpp
+    tests/nco_test.cpp
+    tests/simd_kernels_test.cpp
+    tests/fft_test.cpp
+    tests/spectral_test.cpp
+    tests/filter_test.cpp
+    tests/multirate_test.cpp
+    tests/modem_test.cpp
+    tests/sync_test.cpp
+    tests/fec_framing_test.cpp
+    tests/fec_modern_test.cpp
+    tests/pipe_runtime_test.cpp
+    tests/io_transceiver_test.cpp
+  )
+  target_link_libraries(sigcpp-tests PRIVATE sigcpp Catch2::Catch2WithMain)
+  list(APPEND SIGCPP_WARNING_TARGETS sigcpp-tests)
+
+  include(Catch)
+  catch_discover_tests(sigcpp-tests)
+endif()
+
+foreach(target ${SIGCPP_WARNING_TARGETS})
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /W4)
+  else()
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+endforeach()
+
+if(SIGCPP_INSTALL)
+  install(TARGETS sigcpp
+    EXPORT  sigcppTargets
+    FILE_SET HEADERS
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  )
+
+  install(EXPORT sigcppTargets
+    FILE        sigcppTargets.cmake
+    NAMESPACE   sig::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/sigcpp
+  )
+
+  configure_package_config_file(
+    cmake/sigcppConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/sigcppConfig.cmake"
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/sigcpp
+  )
+
+  write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/sigcppConfigVersion.cmake"
+    VERSION       ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+  )
+
+  configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/sigcpp.pc.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/sigcpp.pc"
+    @ONLY
+  )
+
+  install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/sigcppConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/sigcppConfigVersion.cmake"
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/sigcpp
+  )
+
+  install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/sigcpp.pc"
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
+  )
+endif()

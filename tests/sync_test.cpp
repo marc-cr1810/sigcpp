@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: MIT
+#include "alloc_guard.hpp"
+
+#include <cmath>
+#include <complex>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+
+#include "sig/filter.hpp"
+#include "sig/modem.hpp"
+#include "sig/sync.hpp"
+
+using namespace sig;
+using Catch::Matchers::WithinAbs;
+
+TEST_CASE("Log-domain agc_t normalizes -50 dBFS and +20 dBFS signals with accurate RSSI and zero allocations", "[sync][agc]")
+{
+  for (const float in_amp : {0.00316228f, 10.0f})
+  {
+    agc_t<std::complex<float>> agc(/*target=*/1.0f, /*bw=*/0.03f, /*max_gain=*/50000.0f);
+    std::complex<float> y{};
+
+    test::alloc_guard_t guard;
+    for (int n = 0; n < 800; ++n)
+    {
+      y = agc.step(std::polar(in_amp, 0.1f * static_cast<float>(n)));
+    }
+    REQUIRE(guard.allocations() == 0u);
+    REQUIRE(agc.locked());
+    REQUIRE_THAT(std::abs(y), WithinAbs(1.0f, 0.02f));
+    REQUIRE_THAT(agc.rssi_db(), WithinAbs(20.0f * std::log10(in_amp), 0.3f));
+  }
+}
+
+TEST_CASE("pll_t and costas_loop_t acquire carrier frequency and phase offsets cleanly", "[sync][pll][costas]")
+{
+  SECTION("pll_t locks onto pilot carrier with +0.012 cycles/sample CFO")
+  {
+    constexpr std::size_t N = 1500;
+    nco_t<float> tx_pilot(0.012f);
+    tx_pilot.set_phase(1.8f);
+    pll_t<float> pll(/*loop_bw=*/0.03, INV_SQRT2<double>);
+
+    std::complex<float> out{};
+    test::alloc_guard_t guard;
+    for (std::size_t n = 0; n < N; ++n)
+    {
+      out = pll.step(tx_pilot.step());
+    }
+    REQUIRE(guard.allocations() == 0u);
+    REQUIRE(pll.locked());
+    REQUIRE_THAT(pll.normalized_frequency(), WithinAbs(0.012f, 2e-4f));
+    REQUIRE_THAT(out.real(), WithinAbs(1.0f, 1e-2f));
+    REQUIRE_THAT(out.imag(), WithinAbs(0.0f, 1e-2f));
+  }
+
+  SECTION("costas_loop_t locks onto suppressed-carrier QPSK symbols with CFO")
+  {
+    constexpr std::size_t N = 2000;
+    psk_modem_t<float, 4> qpsk;
+    prng_t rng(33);
+    nco_t<float> cfo_osc(-0.005f);
+    cfo_osc.set_phase(0.45f); // Within (-pi/4, pi/4) so unambiguous quadrant lock occurs without 90-deg slip
+
+    costas_loop_t<float> costas(costas_mode_e::qpsk, /*loop_bw=*/0.025);
+    aligned_buffer_t<uint32_t> tx_syms(N);
+    aligned_buffer_t<std::complex<float>> rx_syms(N);
+
+    test::alloc_guard_t guard;
+    for (std::size_t n = 0; n < N; ++n)
+    {
+      tx_syms[n] = static_cast<uint32_t>(rng.next_u64() & 3ULL);
+      const auto rotated = cfo_osc.mix_up_step(qpsk.modulate_symbol(tx_syms[n]));
+      rx_syms[n] = costas.step(rotated);
+    }
+    REQUIRE(guard.allocations() == 0u);
+    REQUIRE(costas.locked());
+    REQUIRE_THAT(costas.normalized_frequency(), WithinAbs(-0.005f, 3e-4f));
+
+    // Determine constant pi/2 quadrant ambiguity from symbol 1000 and verify 0 errors across last 800 symbols!
+    const auto ref1000 = qpsk.modulate_symbol(tx_syms[1000]);
+    const auto ambig = rx_syms[1000] * std::conj(ref1000);
+    const auto derot = std::conj(ambig) / std::abs(ambig);
+
+    for (std::size_t n = 1200; n < N; ++n)
+    {
+      REQUIRE(qpsk.slice_symbol(rx_syms[n] * derot) == tx_syms[n]);
+    }
+  }
+}
+
+TEST_CASE("Gardner and Mueller-Muller timing synchronizers recover RRC pulse-shaped symbols under timing and clock offset", "[sync][timing]")
+{
+  constexpr std::size_t SPS = 4;
+  constexpr std::size_t NUM_SYMS = 1200;
+  const auto rrc = design_rrc<float, 49>(static_cast<double>(SPS), 0.35);
+
+  psk_modem_t<float, 4> qpsk;
+  prng_t rng(808);
+  aligned_buffer_t<uint32_t> sym_words(NUM_SYMS);
+  aligned_buffer_t<std::complex<float>> symbols(NUM_SYMS);
+  for (std::size_t i = 0; i < NUM_SYMS; ++i)
+  {
+    sym_words[i] = static_cast<uint32_t>(rng.next_u64() & 3ULL);
+    symbols[i] = qpsk.modulate_symbol(sym_words[i]);
+  }
+
+  // TX RRC upsample by 4x -> apply +500 ppm sample-clock offset + fractional delay -> RX matched RRC filter!
+  fir_interpolator_t<std::complex<float>, float> tx_interp(rrc, SPS, /*scale_by_factor=*/false);
+  // Scale TX by sqrt(SPS) so matched RX RRC yields unit symbol peak amplitude!
+  aligned_buffer_t<std::complex<float>> tx_iq(NUM_SYMS * SPS);
+  (void)tx_interp.process(symbols.span(), tx_iq.span());
+  simd::complex_scale(tx_iq.span(), static_cast<float>(SPS), tx_iq.span());
+
+  arbitrary_resampler_t<std::complex<float>> clock_drift(1.0005, 16, 64, 80.0);
+  aligned_buffer_t<std::complex<float>> drifted_iq(NUM_SYMS * SPS + 64);
+  const auto dr = clock_drift.process(tx_iq.span(), drifted_iq.span());
+
+  fir_t<std::complex<float>, float, 49> rx_mf(rrc);
+  aligned_buffer_t<std::complex<float>> mf_iq(dr.produced);
+  (void)rx_mf.process(drifted_iq.span().subspan(0, dr.produced), mf_iq.span());
+  // Divide by SPS to normalize unit symbol magnitude after TX*SPS gain:
+  simd::complex_scale(mf_iq.span(), 1.0f / static_cast<float>(SPS), mf_iq.span());
+
+  symbol_sync_gardner_t<float> gardner(static_cast<double>(SPS), /*loop_bw=*/0.015);
+  aligned_buffer_t<std::complex<float>> synced(NUM_SYMS + 64);
+
+  test::alloc_guard_t guard;
+  const auto tc = gardner.process(mf_iq.span(), synced.span());
+  REQUIRE(guard.allocations() == 0u);
+  REQUIRE(tc.produced > 1000u);
+
+  // Measure post-convergence EVM against nearest QPSK decision points (eye must be wide open!).
+  double evm_num = 0.0;
+  double evm_den = 0.0;
+  for (std::size_t k = 500; k + 20 < tc.produced; ++k)
+  {
+    const auto s = synced[k];
+    const auto ideal = qpsk.modulate_symbol(qpsk.slice_symbol(s));
+    evm_num += std::norm(s - ideal);
+    evm_den += std::norm(ideal);
+  }
+  const double evm_rms = std::sqrt(evm_num / evm_den);
+  REQUIRE(evm_rms < 0.08);
+
+  SECTION("Mueller-Muller symbol_sync_mm_t also opens the eye cleanly")
+  {
+    symbol_sync_mm_t<float> mm(static_cast<double>(SPS), 0.012);
+    aligned_buffer_t<std::complex<float>> mm_out(NUM_SYMS + 64);
+    const auto mc = mm.process(mf_iq.span(), mm_out.span());
+    REQUIRE(mc.produced > 1000u);
+
+    double m_num = 0.0;
+    double m_den = 0.0;
+    for (std::size_t k = 500; k + 20 < mc.produced; ++k)
+    {
+      const auto s = mm_out[k];
+      const auto ideal = qpsk.modulate_symbol(qpsk.slice_symbol(s));
+      m_num += std::norm(s - ideal);
+      m_den += std::norm(ideal);
+    }
+    REQUIRE(std::sqrt(m_num / m_den) < 0.10);
+  }
+}
+
+TEST_CASE("nlms_equalizer_t and blind cma_equalizer_t restore multipath-corrupted QPSK constellations", "[sync][equalizer]")
+{
+  constexpr std::size_t N = 7000;
+  psk_modem_t<float, 4> qpsk;
+  prng_t rng(909);
+  aligned_buffer_t<uint32_t> tx_words(N);
+  aligned_buffer_t<std::complex<float>> tx_syms(N);
+  aligned_buffer_t<std::complex<float>> rx_distorted(N);
+
+  for (std::size_t i = 0; i < N; ++i)
+  {
+    tx_words[i] = static_cast<uint32_t>(rng.next_u64() & 3ULL);
+    tx_syms[i] = qpsk.modulate_symbol(tx_words[i]);
+  }
+
+  const std::array<std::complex<float>, 3> isi_taps = {{
+      {0.85f, 0.10f},
+      {0.42f, -0.25f},
+      {-0.15f, 0.12f},
+  }};
+  channel_sim_t<float> chan(111);
+  REQUIRE(chan.set_multipath(isi_taps).has_value());
+  (void)chan.apply(tx_syms.span(), rx_distorted.span());
+
+  SECTION("Trained + Decision-Directed NLMS equalizer achieves zero steady-state bit errors")
+  {
+    constexpr std::size_t EQ_TAPS = 11;
+    constexpr std::size_t DELAY = EQ_TAPS / 2; // Center-tap reference alignment
+    nlms_equalizer_t<float> nlms(EQ_TAPS, /*step_size=*/0.25f);
+    REQUIRE(nlms.valid());
+
+    aligned_buffer_t<std::complex<float>> eq_out(N);
+    test::alloc_guard_t guard;
+    for (std::size_t n = 0; n < N; ++n)
+    {
+      if (n < 500)
+      {
+        const auto desired = (n >= DELAY) ? tx_syms[n - DELAY] : std::complex<float>{0.0f, 0.0f};
+        eq_out[n] = nlms.step_train(rx_distorted[n], desired);
+      }
+      else
+      {
+        eq_out[n] = nlms.step_dd(rx_distorted[n], [&](std::complex<float> y)
+                                 {
+                                   return qpsk.modulate_symbol(qpsk.slice_symbol(y));
+                                 });
+      }
+    }
+    REQUIRE(guard.allocations() == 0u);
+
+    for (std::size_t n = 800; n < N; ++n)
+    {
+      REQUIRE(qpsk.slice_symbol(eq_out[n]) == tx_words[n - DELAY]);
+    }
+  }
+
+  SECTION("Blind CMA equalizer + Costas loop restores unit-modulus QPSK without training pilots")
+  {
+    cma_equalizer_t<float> cma(/*num_taps=*/25, /*step_size=*/0.22f, /*R2=*/1.0f);
+    costas_loop_t<float> costas(costas_mode_e::qpsk, 0.02);
+    aligned_buffer_t<std::complex<float>> recovered(N);
+
+    test::alloc_guard_t guard;
+    for (std::size_t n = 0; n < N; ++n)
+    {
+      if (n == 4500)
+      {
+        cma.set_step_size(0.05f);
+      }
+      recovered[n] = costas.step(cma.step(rx_distorted[n]));
+    }
+    REQUIRE(guard.allocations() == 0u);
+
+    double evm_num = 0.0;
+    for (std::size_t n = 5500; n < N; ++n)
+    {
+      const auto ideal = qpsk.modulate_symbol(qpsk.slice_symbol(recovered[n]));
+      evm_num += std::norm(recovered[n] - ideal);
+    }
+    REQUIRE(std::sqrt(evm_num / static_cast<double>(N - 5500)) < 0.06);
+  }
+}
+
+TEST_CASE("Barker, Zadoff-Chu CAZAC, and frame_correlator_t detect bursts and estimate complex channel gain", "[sync][frame_sync]")
+{
+  SECTION("Barker-13 and Zadoff-Chu-63 autocorrelation properties")
+  {
+    std::array<float, 13> b13{};
+    REQUIRE(fill_barker<float>(b13).has_value());
+    for (std::size_t lag = 1; lag < 13; ++lag)
+    {
+      float corr = 0.0f;
+      for (std::size_t i = 0; i + lag < 13; ++i)
+      {
+        corr += b13[i] * b13[i + lag];
+      }
+      REQUIRE(std::abs(corr) <= 1.0001f);
+    }
+
+    constexpr std::size_t ZC_LEN = 63;
+    aligned_buffer_t<std::complex<float>> zc(ZC_LEN);
+    REQUIRE(fill_zadoff_chu<float>(25, zc.span()).has_value());
+    for (std::size_t lag = 1; lag < ZC_LEN; ++lag)
+    {
+      std::complex<float> periodic_corr{0.0f, 0.0f};
+      for (std::size_t n = 0; n < ZC_LEN; ++n)
+      {
+        periodic_corr += zc[n] * std::conj(zc[(n + lag) % ZC_LEN]);
+      }
+      REQUIRE(std::abs(periodic_corr) < 1e-4f);
+    }
+  }
+
+  SECTION("frame_correlator_t locates scaled/rotated Zadoff-Chu preamble inside noisy burst")
+  {
+    constexpr std::size_t ZC_LEN = 61; // Prime length -> every root 1..60 is valid
+    aligned_buffer_t<std::complex<float>> preamble(ZC_LEN);
+    REQUIRE(fill_zadoff_chu<float>(7, preamble.span()).has_value());
+
+    constexpr std::size_t BURST_START = 137;
+    constexpr std::size_t TOTAL = 400;
+    const auto true_gain = std::polar(0.045f, 1.27f); // -27 dB attenuation + 1.27 rad phase rotation!
+
+    aligned_buffer_t<std::complex<float>> rx(TOTAL);
+    prng_t rng(2026);
+    for (std::size_t i = 0; i < TOTAL; ++i)
+    {
+      rx[i] = 0.004f * rng.complex_normal_unit<float>();
+    }
+    for (std::size_t i = 0; i < ZC_LEN; ++i)
+    {
+      rx[BURST_START + i] += true_gain * preamble[i];
+    }
+
+    frame_correlator_t<float> det(preamble.span(), /*threshold=*/0.75f);
+    REQUIRE(det.valid());
+
+    test::alloc_guard_t guard;
+    const auto hit = det.find_best(rx.span());
+    REQUIRE(guard.allocations() == 0u);
+    REQUIRE(hit.detected);
+    REQUIRE(hit.end_sample_index == BURST_START + ZC_LEN - 1);
+    REQUIRE(hit.score > 0.95f);
+    REQUIRE_THAT(hit.channel_gain().real(), WithinAbs(true_gain.real(), 2e-3f));
+    REQUIRE_THAT(hit.channel_gain().imag(), WithinAbs(true_gain.imag(), 2e-3f));
+  }
+}

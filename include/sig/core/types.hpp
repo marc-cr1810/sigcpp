@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <complex>
+#include <concepts>
+#include <cstdint>
+#include <span>
+#include <type_traits>
+
+#include "sig/core/config.hpp"
+
+namespace sig
+{
+
+template <typename T>
+concept real_sample_c = std::floating_point<std::remove_cv_t<T>>;
+
+namespace detail
+{
+
+template <typename T>
+struct is_complex_t : std::false_type
+{
+};
+
+template <std::floating_point T>
+struct is_complex_t<std::complex<T>> : std::true_type
+{
+};
+
+template <typename T>
+struct real_of_impl_t
+{
+  using type = T;
+};
+
+template <typename T>
+struct real_of_impl_t<std::complex<T>>
+{
+  using type = T;
+};
+
+} // namespace detail
+
+template <typename T>
+concept complex_sample_c = detail::is_complex_t<std::remove_cv_t<T>>::value;
+
+template <typename T>
+concept sample_c = real_sample_c<T> || complex_sample_c<T>;
+
+template <sample_c T>
+using real_of_t = typename detail::real_of_impl_t<std::remove_cv_t<T>>::type;
+
+template <real_sample_c T>
+using complex_of_t = std::complex<std::remove_cv_t<T>>;
+
+// Signed Q1.15 saturating fixed-point sample in [-1.0, +32767/32768].
+struct q15_t
+{
+  int16_t raw = 0;
+
+  constexpr q15_t() noexcept = default;
+
+  explicit constexpr q15_t(int16_t v) noexcept : raw(v)
+  {
+  }
+
+  [[nodiscard]] static constexpr auto from_float(float x) noexcept -> q15_t
+  {
+    const float scaled = x * 32768.0f;
+    if (scaled >= 32767.0f)
+    {
+      return q15_t{int16_t{32767}};
+    }
+    if (scaled <= -32768.0f)
+    {
+      return q15_t{int16_t{-32768}};
+    }
+    const int32_t rounded = static_cast<int32_t>(scaled >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f));
+    return q15_t{static_cast<int16_t>(std::clamp<int32_t>(rounded, -32768, 32767))};
+  }
+
+  [[nodiscard]] constexpr auto to_float() const noexcept -> float
+  {
+    return static_cast<float>(raw) * (1.0f / 32768.0f);
+  }
+
+  [[nodiscard]] static constexpr auto sat_add(q15_t a, q15_t b) noexcept -> q15_t
+  {
+    const int32_t sum = static_cast<int32_t>(a.raw) + static_cast<int32_t>(b.raw);
+    return q15_t{static_cast<int16_t>(std::clamp<int32_t>(sum, -32768, 32767))};
+  }
+
+  [[nodiscard]] static constexpr auto sat_sub(q15_t a, q15_t b) noexcept -> q15_t
+  {
+    const int32_t diff = static_cast<int32_t>(a.raw) - static_cast<int32_t>(b.raw);
+    return q15_t{static_cast<int16_t>(std::clamp<int32_t>(diff, -32768, 32767))};
+  }
+
+  [[nodiscard]] static constexpr auto sat_mul(q15_t a, q15_t b) noexcept -> q15_t
+  {
+    // Q1.15 * Q1.15 -> Q2.30; add 0x4000 for symmetric rounding before >> 15.
+    // (-32768 * -32768) overflows Q1.15 (+1.0), so clamp to +32767.
+    const int32_t prod = (static_cast<int32_t>(a.raw) * static_cast<int32_t>(b.raw) + 0x4000) >> 15;
+    return q15_t{static_cast<int16_t>(std::clamp<int32_t>(prod, -32768, 32767))};
+  }
+
+  auto operator==(const q15_t&) const noexcept -> bool = default;
+};
+
+// Signed Q1.31 saturating fixed-point sample.
+struct q31_t
+{
+  int32_t raw = 0;
+
+  constexpr q31_t() noexcept = default;
+
+  explicit constexpr q31_t(int32_t v) noexcept : raw(v)
+  {
+  }
+
+  [[nodiscard]] static constexpr auto from_double(double x) noexcept -> q31_t
+  {
+    constexpr double SCALE = 2147483648.0;
+    const double scaled = x * SCALE;
+    if (scaled >= 2147483647.0)
+    {
+      return q31_t{int32_t{2147483647}};
+    }
+    if (scaled <= -2147483648.0)
+    {
+      return q31_t{static_cast<int32_t>(-2147483647 - 1)};
+    }
+    const int64_t rounded = static_cast<int64_t>(scaled >= 0.0 ? (scaled + 0.5) : (scaled - 0.5));
+    return q31_t{static_cast<int32_t>(std::clamp<int64_t>(rounded, -2147483648LL, 2147483647LL))};
+  }
+
+  [[nodiscard]] constexpr auto to_double() const noexcept -> double
+  {
+    return static_cast<double>(raw) * (1.0 / 2147483648.0);
+  }
+
+  auto operator==(const q31_t&) const noexcept -> bool = default;
+};
+
+// Interleaved 16-bit signed IQ wire sample (USRP sc16 / BladeRF / PlutoSDR ci16).
+struct iq16_t
+{
+  int16_t i = 0;
+  int16_t q = 0;
+
+  [[nodiscard]] constexpr auto to_cf32() const noexcept -> std::complex<float>
+  {
+    constexpr float INV_SCALE = 1.0f / 32768.0f;
+    return {static_cast<float>(i) * INV_SCALE, static_cast<float>(q) * INV_SCALE};
+  }
+
+  [[nodiscard]] static constexpr auto from_cf32(std::complex<float> c) noexcept -> iq16_t
+  {
+    return {q15_t::from_float(c.real()).raw, q15_t::from_float(c.imag()).raw};
+  }
+
+  auto operator==(const iq16_t&) const noexcept -> bool = default;
+};
+
+// Interleaved 8-bit signed IQ wire sample (HackRF cs8).
+struct iq8_t
+{
+  int8_t i = 0;
+  int8_t q = 0;
+
+  auto operator==(const iq8_t&) const noexcept -> bool = default;
+};
+
+// Interleaved 8-bit unsigned offset-binary IQ wire sample (RTL-SDR cu8, midpoint 127.5).
+struct iqu8_t
+{
+  uint8_t i = 128;
+  uint8_t q = 128;
+
+  [[nodiscard]] constexpr auto to_cf32() const noexcept -> std::complex<float>
+  {
+    constexpr float INV_SCALE = 1.0f / 127.5f;
+    return {(static_cast<float>(i) - 127.5f) * INV_SCALE, (static_cast<float>(q) - 127.5f) * INV_SCALE};
+  }
+
+  auto operator==(const iqu8_t&) const noexcept -> bool = default;
+};
+
+// Symmetric saturating 8-bit soft-decision log-likelihood ratio in [-127, +127].
+//
+// Restricting the domain to exclude INT8_MIN (-128) is deliberate: negating an
+// LLR (bit-flipping or BPSK sign application via psignb) must be closed without
+// wrapping -128 back onto -128. Positive values favour bit 0; negative favour 1.
+struct llr8_t
+{
+  int8_t raw = 0;
+
+  static constexpr int8_t MIN_VAL = -127;
+  static constexpr int8_t MAX_VAL = 127;
+
+  constexpr llr8_t() noexcept = default;
+
+  explicit constexpr llr8_t(int32_t v) noexcept
+      : raw(static_cast<int8_t>(std::clamp<int32_t>(v, MIN_VAL, MAX_VAL)))
+  {
+  }
+
+  [[nodiscard]] static constexpr auto quantize(float llr, float scale = 16.0f) noexcept -> llr8_t
+  {
+    const float s = llr * scale;
+    if (s >= 127.0f)
+    {
+      return llr8_t{127};
+    }
+    if (s <= -127.0f)
+    {
+      return llr8_t{-127};
+    }
+    const int32_t rounded = static_cast<int32_t>(s >= 0.0f ? (s + 0.5f) : (s - 0.5f));
+    return llr8_t{rounded};
+  }
+
+  [[nodiscard]] constexpr auto hard_bit() const noexcept -> uint8_t
+  {
+    return raw < 0 ? uint8_t{1} : uint8_t{0};
+  }
+
+  [[nodiscard]] constexpr auto operator-() const noexcept -> llr8_t
+  {
+    return llr8_t{-static_cast<int32_t>(raw)};
+  }
+
+  [[nodiscard]] static constexpr auto sat_add(llr8_t a, llr8_t b) noexcept -> llr8_t
+  {
+    return llr8_t{static_cast<int32_t>(a.raw) + static_cast<int32_t>(b.raw)};
+  }
+
+  auto operator==(const llr8_t&) const noexcept -> bool = default;
+};
+
+// Non-owning view over split planar (I, Q) buffers.
+template <typename T>
+struct planar_span_t
+{
+  std::span<T> i;
+  std::span<T> q;
+
+  [[nodiscard]] constexpr auto size() const noexcept -> std::size_t
+  {
+    return std::min(i.size(), q.size());
+  }
+
+  [[nodiscard]] constexpr auto valid() const noexcept -> bool
+  {
+    return i.size() == q.size();
+  }
+};
+
+} // namespace sig

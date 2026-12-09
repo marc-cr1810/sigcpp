@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <complex>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+#include "sig/core/types.hpp"
+#include "sig/simd/dispatch.hpp"
+
+namespace sig::simd
+{
+
+// Elementwise complex product: out[k] = a[k] * b[k]. In-place (out == a or b) is allowed.
+auto complex_mul(
+    std::span<const std::complex<float>> a,
+    std::span<const std::complex<float>> b,
+    std::span<std::complex<float>> out) noexcept -> void;
+
+// Elementwise conjugate product: out[k] = a[k] * conj(b[k]).
+auto complex_conj_mul(
+    std::span<const std::complex<float>> a,
+    std::span<const std::complex<float>> b,
+    std::span<std::complex<float>> out) noexcept -> void;
+
+// Elementwise squared magnitude: out[k] = re(in[k])^2 + im(in[k])^2.
+auto complex_mag_sq(
+    std::span<const std::complex<float>> in,
+    std::span<float> out) noexcept -> void;
+
+// Elementwise real scalar gain on complex IQ: out[k] = gain * in[k].
+auto complex_scale(
+    std::span<const std::complex<float>> in,
+    float gain,
+    std::span<std::complex<float>> out) noexcept -> void;
+
+// Apply real window taper to complex or real samples.
+auto apply_window(
+    std::span<const std::complex<float>> in,
+    std::span<const float> window,
+    std::span<std::complex<float>> out) noexcept -> void;
+
+auto apply_window(
+    std::span<const float> in,
+    std::span<const float> window,
+    std::span<float> out) noexcept -> void;
+
+// Dot products and signal energy reductions.
+[[nodiscard]] auto dot_product(
+    std::span<const float> a,
+    std::span<const float> b) noexcept -> float;
+
+[[nodiscard]] auto dot_product(
+    std::span<const std::complex<float>> iq,
+    std::span<const float> real_taps) noexcept -> std::complex<float>;
+
+[[nodiscard]] auto dot_product(
+    std::span<const std::complex<float>> a,
+    std::span<const std::complex<float>> b) noexcept -> std::complex<float>;
+
+// Hermitian inner product: sum_k a[k] * conj(b[k]).
+[[nodiscard]] auto dot_conj_product(
+    std::span<const std::complex<float>> a,
+    std::span<const std::complex<float>> b) noexcept -> std::complex<float>;
+
+[[nodiscard]] auto energy(std::span<const float> in) noexcept -> float;
+[[nodiscard]] auto energy(std::span<const std::complex<float>> in) noexcept -> float;
+
+// Interleaved AoS <-> Planar SoA IQ shuffles.
+auto deinterleave_iq(
+    std::span<const std::complex<float>> in,
+    std::span<float> out_i,
+    std::span<float> out_q) noexcept -> void;
+
+auto interleave_iq(
+    std::span<const float> in_i,
+    std::span<const float> in_q,
+    std::span<std::complex<float>> out) noexcept -> void;
+
+// Hardware SDR wire-format conversions.
+auto ci16_to_cf32(
+    std::span<const iq16_t> in,
+    std::span<std::complex<float>> out) noexcept -> void;
+
+auto cf32_to_ci16(
+    std::span<const std::complex<float>> in,
+    std::span<iq16_t> out) noexcept -> void;
+
+auto cu8_to_cf32(
+    std::span<const iqu8_t> in,
+    std::span<std::complex<float>> out) noexcept -> void;
+
+// Soft-decision FEC LLR quantization and symmetric [-127, +127] saturating add.
+auto quantize_llr8(
+    std::span<const float> llr_in,
+    float scale,
+    std::span<llr8_t> llr_out) noexcept -> void;
+
+auto llr8_sat_add(
+    std::span<const llr8_t> a,
+    std::span<const llr8_t> b,
+    std::span<llr8_t> out) noexcept -> void;
+
+// Drift-free 64-bit modular phase NCO tone generation (in == empty) or
+// single-pass complex frequency mixing: out[k] = in[k] * exp(j * sign * phi[k]).
+// `sign` must be +1.0f (mix up / +freq) or -1.0f (mix down / -freq).
+auto nco_mix_or_generate(
+    const std::complex<float>* in_nullable,
+    std::complex<float>* out,
+    std::size_t count,
+    uint64_t& phase_inout,
+    uint64_t phase_inc,
+    float sign) noexcept -> void;
+
+// Fused stages 0 & 1 (radix-4 twiddle-free pass) on bit-reversed data (n divisible by 4).
+auto fft_radix4_first_pass(
+    std::complex<float>* data,
+    std::size_t n,
+    bool inverse) noexcept -> void;
+
+// Contiguous-twiddle radix-2 DIT butterfly stage for m = 2 * half_m.
+// `twiddles` holds `half_m` forward twiddles exp(-j * 2 * pi * k / m); when
+// `inverse` is true, conjugate multiplication applies exp(+j * 2 * pi * k / m)
+// without requiring a second twiddle table.
+auto fft_radix2_stage(
+    std::complex<float>* data,
+    const std::complex<float>* twiddles,
+    std::size_t n,
+    std::size_t half_m,
+    bool inverse) noexcept -> void;
+
+// Vectorized Viterbi Add-Compare-Select (ACS) trellis butterfly for
+// `num_states = 2 * half_states` states (saturating int16_t path metrics).
+// `sym_lut16` holds the 16 branch correlations for 4-bit output codewords [0..15];
+// `decisions[ns]` receives 0 if predecessor `ns / 2` won, 1 if `ns / 2 + half_states` won.
+auto viterbi_acs_step(
+    const int16_t* prev_metrics,
+    const int8_t* sym_lut16,
+    const uint8_t* out_lo_u0,
+    const uint8_t* out_hi_u0,
+    const uint8_t* out_lo_u1,
+    const uint8_t* out_hi_u1,
+    int16_t* next_metrics,
+    uint8_t* decisions,
+    std::size_t half_states) noexcept -> void;
+
+// Un-finalized reflected CRC-32 accumulators (hardware PCLMULQDQ / SSE4.2 CRC32C when available):
+// - IEEE 802.3 / Ethernet / MPEG / ZIP reflected polynomial 0xEDB88320 (normal 0x04C11DB7)
+// - Castagnoli / iSCSI / 5G-style CRC-32C reflected polynomial 0x82F63B78 (normal 0x1EDC6F41)
+[[nodiscard]] auto crc32_ieee_update(
+    uint32_t state,
+    std::span<const uint8_t> bytes) noexcept -> uint32_t;
+
+[[nodiscard]] auto crc32c_update(
+    uint32_t state,
+    std::span<const uint8_t> bytes) noexcept -> uint32_t;
+
+} // namespace sig::simd

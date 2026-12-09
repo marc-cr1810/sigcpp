@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+#include "sig/core/config.hpp"
+#include "sig/core/types.hpp"
+#include "sig/fec/bits.hpp"
+
+namespace sig
+{
+
+// Frame-synchronous additive (XOR) LFSR PRBS scrambler / descrambler.
+//
+// Convention:
+// - `degree` in [2, 32] is the shift-register length m.
+// - Bit 0 (LSB) of `m_state` holds delay stage x^-1, ..., bit (m - 1) holds x^-m.
+// - `tap_mask` has bit (k - 1) set for each feedback tap x^-k in 1 + sum c_k x^-k.
+//   For example, IEEE 802.11 WLAN 1 + x^-4 + x^-7 has degree = 7 and
+//   tap_mask = (1u << 3) | (1u << 6) = 0x48.
+// - At each step, `prbs_bit = popcount(m_state & tap_mask) & 1`, and the register
+//   shifts left by 1 (`m_state = ((m_state << 1) | prbs_bit) & reg_mask`).
+//
+// Because XOR is its own inverse, calling `process_bits` or `process_bytes` with
+// the same initial seed scrambles on TX and descrambles on RX; for soft-decision
+// receivers, `descramble_llrs` flips LLR signs wherever `prbs_bit == 1`!
+class additive_scrambler_t
+{
+public:
+  constexpr additive_scrambler_t() noexcept = default;
+
+  constexpr additive_scrambler_t(unsigned degree, uint32_t tap_mask, uint32_t init_state) noexcept
+  {
+    configure(degree, tap_mask, init_state);
+  }
+
+  constexpr auto configure(unsigned degree, uint32_t tap_mask, uint32_t init_state) noexcept -> bool
+  {
+    if (degree < 2 || degree > 32)
+    {
+      m_valid = false;
+      return false;
+    }
+    m_reg_mask = (degree == 32) ? ~0U : ((1U << degree) - 1U);
+    m_tap_mask = tap_mask & m_reg_mask;
+    m_init = init_state & m_reg_mask;
+    if (m_tap_mask == 0U || m_init == 0U)
+    {
+      m_valid = false;
+      return false;
+    }
+    m_state = m_init;
+    m_valid = true;
+    return true;
+  }
+
+  constexpr auto reset() noexcept -> void
+  {
+    m_state = m_init;
+  }
+
+  constexpr auto reset(uint32_t seed) noexcept -> void
+  {
+    m_state = seed & m_reg_mask;
+  }
+
+  [[nodiscard]] constexpr auto valid() const noexcept -> bool
+  {
+    return m_valid;
+  }
+
+  [[nodiscard]] constexpr auto state() const noexcept -> uint32_t
+  {
+    return m_state;
+  }
+
+  // Generate next PRBS bit in {0, 1}.
+  [[nodiscard]] SIG_ALWAYS_INLINE constexpr auto next_bit() noexcept -> uint8_t
+  {
+    const auto fb = static_cast<uint32_t>(std::popcount(m_state & m_tap_mask) & 1);
+    m_state = ((m_state << 1) | fb) & m_reg_mask;
+    return static_cast<uint8_t>(fb);
+  }
+
+  // Scramble or descramble unpacked {0, 1} bits (in-place safe).
+  constexpr auto process_bits(std::span<const uint8_t> in, std::span<uint8_t> out) noexcept -> std::size_t
+  {
+    const std::size_t n = in.size() < out.size() ? in.size() : out.size();
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      out[i] = static_cast<uint8_t>((in[i] & 1U) ^ next_bit());
+    }
+    return n;
+  }
+
+  // Scramble or descramble packed bytes according to `order` (in-place safe).
+  constexpr auto process_bytes(
+      std::span<const uint8_t> in,
+      std::span<uint8_t> out,
+      bit_order_e order = bit_order_e::msb_first) noexcept -> std::size_t
+  {
+    const std::size_t n = in.size() < out.size() ? in.size() : out.size();
+    for (std::size_t b = 0; b < n; ++b)
+    {
+      uint8_t mask = 0;
+      if (order == bit_order_e::msb_first)
+      {
+        for (int i = 7; i >= 0; --i)
+        {
+          mask = static_cast<uint8_t>(mask | (next_bit() << i));
+        }
+      }
+      else
+      {
+        for (int i = 0; i < 8; ++i)
+        {
+          mask = static_cast<uint8_t>(mask | (next_bit() << i));
+        }
+      }
+      out[b] = static_cast<uint8_t>(in[b] ^ mask);
+    }
+    return n;
+  }
+
+  // Soft-domain descrambling: negates LLRs where PRBS bit == 1 (`-llr8_t` is closed on [-127, +127]).
+  constexpr auto descramble_llrs(std::span<const llr8_t> in, std::span<llr8_t> out) noexcept -> std::size_t
+  {
+    const std::size_t n = in.size() < out.size() ? in.size() : out.size();
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      out[i] = (next_bit() != 0U) ? (-in[i]) : in[i];
+    }
+    return n;
+  }
+
+  constexpr auto descramble_llrs(std::span<const float> in, std::span<float> out) noexcept -> std::size_t
+  {
+    const std::size_t n = in.size() < out.size() ? in.size() : out.size();
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      out[i] = (next_bit() != 0U) ? (-in[i]) : in[i];
+    }
+    return n;
+  }
+
+  // --- Standard communications presets -------------------------------------
+
+  // IEEE 802.11a/g/n/ac/ax WLAN: S(x) = x^7 + x^4 + 1 (default all-ones 0x7F seed).
+  [[nodiscard]] static constexpr auto ieee80211(uint32_t seed = 0x7FU) noexcept -> additive_scrambler_t
+  {
+    return additive_scrambler_t{7, (1U << 3) | (1U << 6), seed};
+  }
+
+  // DVB-S / DVB-T / MPEG-2 energy dispersal: 1 + x^-14 + x^-15 (init 0b100101010000000 reflected -> 0x00A9).
+  [[nodiscard]] static constexpr auto dvb(uint32_t seed = 0x4A80U) noexcept -> additive_scrambler_t
+  {
+    return additive_scrambler_t{15, (1U << 13) | (1U << 14), seed};
+  }
+
+  // CCSDS 131.0-B pseudo-randomizer: h(x) = x^8 + x^7 + x^5 + x^3 + 1.
+  [[nodiscard]] static constexpr auto ccsds(uint32_t seed = 0xFFU) noexcept -> additive_scrambler_t
+  {
+    return additive_scrambler_t{8, (1U << 2) | (1U << 4) | (1U << 6) | (1U << 7), seed};
+  }
+
+  // ITU-T O.150 PRBS-15: 1 + x^-14 + x^-15.
+  [[nodiscard]] static constexpr auto prbs15(uint32_t seed = 0x7FFFU) noexcept -> additive_scrambler_t
+  {
+    return additive_scrambler_t{15, (1U << 13) | (1U << 14), seed};
+  }
+
+  // ITU-T O.150 PRBS-23: 1 + x^-18 + x^-23.
+  [[nodiscard]] static constexpr auto prbs23(uint32_t seed = 0x7FFFFFU) noexcept -> additive_scrambler_t
+  {
+    return additive_scrambler_t{23, (1U << 17) | (1U << 22), seed};
+  }
+
+private:
+  uint32_t m_tap_mask = (1U << 3) | (1U << 6);
+  uint32_t m_reg_mask = 0x7FU;
+  uint32_t m_init = 0x7FU;
+  uint32_t m_state = 0x7FU;
+  bool m_valid = true;
+};
+
+// Self-synchronizing (multiplicative) LFSR scrambler & descrambler.
+//
+// TX: y[n] = x[n] ^ popcount(state & tap_mask), then shifts y[n] into `state`.
+// RX: x_hat[n] = y[n] ^ popcount(state & tap_mask), then shifts y[n] into `state`.
+// Automatically synchronizes after `degree` error-free received bits with no
+// frame-boundary reset required (e.g. G3RUH / AX.25 9600-baud `1 + x^-12 + x^-17`
+// or ITU-T V.34 `1 + x^-18 + x^-23`).
+class multiplicative_scrambler_t
+{
+public:
+  constexpr multiplicative_scrambler_t() noexcept = default;
+
+  constexpr multiplicative_scrambler_t(unsigned degree, uint32_t tap_mask, uint32_t init_state = 0U) noexcept
+  {
+    configure(degree, tap_mask, init_state);
+  }
+
+  constexpr auto configure(unsigned degree, uint32_t tap_mask, uint32_t init_state = 0U) noexcept -> bool
+  {
+    if (degree < 2 || degree > 32)
+    {
+      m_valid = false;
+      return false;
+    }
+    m_reg_mask = (degree == 32) ? ~0U : ((1U << degree) - 1U);
+    m_tap_mask = tap_mask & m_reg_mask;
+    if (m_tap_mask == 0U)
+    {
+      m_valid = false;
+      return false;
+    }
+    m_init = init_state & m_reg_mask;
+    m_state = m_init;
+    m_valid = true;
+    return true;
+  }
+
+  constexpr auto reset() noexcept -> void
+  {
+    m_state = m_init;
+  }
+
+  [[nodiscard]] constexpr auto valid() const noexcept -> bool
+  {
+    return m_valid;
+  }
+
+  [[nodiscard]] SIG_ALWAYS_INLINE constexpr auto scramble_bit(uint8_t in_bit) noexcept -> uint8_t
+  {
+    const auto fb = static_cast<uint32_t>(std::popcount(m_state & m_tap_mask) & 1);
+    const uint32_t y = (in_bit & 1U) ^ fb;
+    m_state = ((m_state << 1) | y) & m_reg_mask;
+    return static_cast<uint8_t>(y);
+  }
+
+  [[nodiscard]] SIG_ALWAYS_INLINE constexpr auto descramble_bit(uint8_t rx_bit) noexcept -> uint8_t
+  {
+    const uint32_t y = rx_bit & 1U;
+    const auto fb = static_cast<uint32_t>(std::popcount(m_state & m_tap_mask) & 1);
+    m_state = ((m_state << 1) | y) & m_reg_mask;
+    return static_cast<uint8_t>(y ^ fb);
+  }
+
+  constexpr auto scramble_bits(std::span<const uint8_t> in, std::span<uint8_t> out) noexcept -> std::size_t
+  {
+    const std::size_t n = in.size() < out.size() ? in.size() : out.size();
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      out[i] = scramble_bit(in[i]);
+    }
+    return n;
+  }
+
+  constexpr auto descramble_bits(std::span<const uint8_t> in, std::span<uint8_t> out) noexcept -> std::size_t
+  {
+    const std::size_t n = in.size() < out.size() ? in.size() : out.size();
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      out[i] = descramble_bit(in[i]);
+    }
+    return n;
+  }
+
+  // Amateur satellite G3RUH / K9NG scrambler: 1 + x^-12 + x^-17.
+  [[nodiscard]] static constexpr auto g3ruh(uint32_t init_state = 0U) noexcept -> multiplicative_scrambler_t
+  {
+    return multiplicative_scrambler_t{17, (1U << 11) | (1U << 16), init_state};
+  }
+
+  // ITU-T V.34 / SONET / SDH style 23-stage: 1 + x^-18 + x^-23.
+  [[nodiscard]] static constexpr auto itu_v34(uint32_t init_state = 0U) noexcept -> multiplicative_scrambler_t
+  {
+    return multiplicative_scrambler_t{23, (1U << 17) | (1U << 22), init_state};
+  }
+
+private:
+  uint32_t m_tap_mask = (1U << 11) | (1U << 16);
+  uint32_t m_reg_mask = (1U << 17) - 1U;
+  uint32_t m_init = 0U;
+  uint32_t m_state = 0U;
+  bool m_valid = true;
+};
+
+} // namespace sig

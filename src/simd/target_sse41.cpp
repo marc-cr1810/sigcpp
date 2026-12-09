@@ -1,0 +1,658 @@
+// SPDX-License-Identifier: MIT
+#include "simd/target_table.hpp"
+#include "simd/x86_fec_kernels.hpp"
+
+#include <immintrin.h>
+
+namespace sig::simd::detail
+{
+
+namespace
+{
+
+SIG_ALWAYS_INLINE auto hsum_ps(__m128 v) noexcept -> float
+{
+  __m128 shuf = _mm_movehdup_ps(v);
+  __m128 sums = _mm_add_ps(v, shuf);
+  shuf = _mm_movehl_ps(shuf, sums);
+  sums = _mm_add_ss(sums, shuf);
+  return _mm_cvtss_f32(sums);
+}
+
+// 2 complex samples per 128-bit register: (a_r + j*a_i) * (b_r + j*b_i) via addsubps.
+SIG_ALWAYS_INLINE auto cmul_sse(__m128 a, __m128 b) noexcept -> __m128
+{
+  const __m128 a_re = _mm_moveldup_ps(a);
+  const __m128 a_im = _mm_movehdup_ps(a);
+  const __m128 b_sw = _mm_shuffle_ps(b, b, _MM_SHUFFLE(2, 3, 0, 1));
+  return _mm_addsub_ps(_mm_mul_ps(a_re, b), _mm_mul_ps(a_im, b_sw));
+}
+
+// Conjugate multiply a * conj(b): real = b_r*a_r + b_i*a_i, imag = b_r*a_i - b_i*a_r.
+SIG_ALWAYS_INLINE auto cconj_mul_sse(__m128 a, __m128 b) noexcept -> __m128
+{
+  const __m128 b_re = _mm_moveldup_ps(b);
+  const __m128 b_im = _mm_movehdup_ps(b);
+  const __m128 a_sw = _mm_shuffle_ps(a, a, _MM_SHUFFLE(2, 3, 0, 1));
+  const __m128 sign_flip = _mm_setr_ps(1.0f, -1.0f, 1.0f, -1.0f);
+  return _mm_add_ps(_mm_mul_ps(b_re, a), _mm_mul_ps(_mm_mul_ps(b_im, a_sw), sign_flip));
+}
+
+auto sse41_complex_mul_cf32(
+    const std::complex<float>* a,
+    const std::complex<float>* b,
+    std::complex<float>* out,
+    std::size_t n) noexcept -> void
+{
+  const auto* pa = reinterpret_cast<const float*>(a);
+  const auto* pb = reinterpret_cast<const float*>(b);
+  auto* po = reinterpret_cast<float*>(out);
+  std::size_t k = 0;
+  for (; k + 2 <= n; k += 2)
+  {
+    const __m128 va = _mm_loadu_ps(pa + 2 * k);
+    const __m128 vb = _mm_loadu_ps(pb + 2 * k);
+    _mm_storeu_ps(po + 2 * k, cmul_sse(va, vb));
+  }
+  scalar::complex_mul_tail(a, b, out, k, n);
+}
+
+auto sse41_complex_conj_mul_cf32(
+    const std::complex<float>* a,
+    const std::complex<float>* b,
+    std::complex<float>* out,
+    std::size_t n) noexcept -> void
+{
+  const auto* pa = reinterpret_cast<const float*>(a);
+  const auto* pb = reinterpret_cast<const float*>(b);
+  auto* po = reinterpret_cast<float*>(out);
+  std::size_t k = 0;
+  for (; k + 2 <= n; k += 2)
+  {
+    const __m128 va = _mm_loadu_ps(pa + 2 * k);
+    const __m128 vb = _mm_loadu_ps(pb + 2 * k);
+    _mm_storeu_ps(po + 2 * k, cconj_mul_sse(va, vb));
+  }
+  scalar::complex_conj_mul_tail(a, b, out, k, n);
+}
+
+auto sse41_complex_mag_sq_cf32(
+    const std::complex<float>* in,
+    float* out,
+    std::size_t n) noexcept -> void
+{
+  const auto* pin = reinterpret_cast<const float*>(in);
+  std::size_t k = 0;
+  for (; k + 4 <= n; k += 4)
+  {
+    const __m128 v0 = _mm_loadu_ps(pin + 2 * k);
+    const __m128 v1 = _mm_loadu_ps(pin + 2 * k + 4);
+    const __m128 sq0 = _mm_mul_ps(v0, v0);
+    const __m128 sq1 = _mm_mul_ps(v1, v1);
+    _mm_storeu_ps(out + k, _mm_hadd_ps(sq0, sq1));
+  }
+  for (; k < n; ++k)
+  {
+    out[k] = in[k].real() * in[k].real() + in[k].imag() * in[k].imag();
+  }
+}
+
+auto sse41_complex_scale_cf32(
+    const std::complex<float>* in,
+    float gain,
+    std::complex<float>* out,
+    std::size_t n) noexcept -> void
+{
+  const auto* pin = reinterpret_cast<const float*>(in);
+  auto* po = reinterpret_cast<float*>(out);
+  const __m128 vg = _mm_set1_ps(gain);
+  std::size_t k = 0;
+  for (; k + 2 <= n; k += 2)
+  {
+    _mm_storeu_ps(po + 2 * k, _mm_mul_ps(_mm_loadu_ps(pin + 2 * k), vg));
+  }
+  for (; k < n; ++k)
+  {
+    out[k] = {in[k].real() * gain, in[k].imag() * gain};
+  }
+}
+
+auto sse41_apply_window_cf32(
+    const std::complex<float>* in,
+    const float* win,
+    std::complex<float>* out,
+    std::size_t n) noexcept -> void
+{
+  const auto* pin = reinterpret_cast<const float*>(in);
+  auto* po = reinterpret_cast<float*>(out);
+  std::size_t k = 0;
+  for (; k + 4 <= n; k += 4)
+  {
+    const __m128 w = _mm_loadu_ps(win + k);
+    const __m128 w_lo = _mm_unpacklo_ps(w, w);
+    const __m128 w_hi = _mm_unpackhi_ps(w, w);
+    _mm_storeu_ps(po + 2 * k, _mm_mul_ps(_mm_loadu_ps(pin + 2 * k), w_lo));
+    _mm_storeu_ps(po + 2 * k + 4, _mm_mul_ps(_mm_loadu_ps(pin + 2 * k + 4), w_hi));
+  }
+  for (; k < n; ++k)
+  {
+    out[k] = {in[k].real() * win[k], in[k].imag() * win[k]};
+  }
+}
+
+auto sse41_apply_window_f32(
+    const float* in,
+    const float* win,
+    float* out,
+    std::size_t n) noexcept -> void
+{
+  std::size_t k = 0;
+  for (; k + 4 <= n; k += 4)
+  {
+    _mm_storeu_ps(out + k, _mm_mul_ps(_mm_loadu_ps(in + k), _mm_loadu_ps(win + k)));
+  }
+  for (; k < n; ++k)
+  {
+    out[k] = in[k] * win[k];
+  }
+}
+
+auto sse41_dot_f32(
+    const float* a,
+    const float* b,
+    std::size_t n) noexcept -> float
+{
+  __m128 acc0 = _mm_setzero_ps();
+  __m128 acc1 = _mm_setzero_ps();
+  std::size_t k = 0;
+  for (; k + 8 <= n; k += 8)
+  {
+    acc0 = _mm_add_ps(acc0, _mm_mul_ps(_mm_loadu_ps(a + k), _mm_loadu_ps(b + k)));
+    acc1 = _mm_add_ps(acc1, _mm_mul_ps(_mm_loadu_ps(a + k + 4), _mm_loadu_ps(b + k + 4)));
+  }
+  for (; k + 4 <= n; k += 4)
+  {
+    acc0 = _mm_add_ps(acc0, _mm_mul_ps(_mm_loadu_ps(a + k), _mm_loadu_ps(b + k)));
+  }
+  float sum = hsum_ps(_mm_add_ps(acc0, acc1));
+  for (; k < n; ++k)
+  {
+    sum += a[k] * b[k];
+  }
+  return sum;
+}
+
+auto sse41_dot_cf32_f32(
+    const std::complex<float>* iq,
+    const float* taps,
+    std::size_t n) noexcept -> std::complex<float>
+{
+  const auto* piq = reinterpret_cast<const float*>(iq);
+  __m128 acc0 = _mm_setzero_ps();
+  __m128 acc1 = _mm_setzero_ps();
+  std::size_t k = 0;
+  for (; k + 4 <= n; k += 4)
+  {
+    const __m128 h = _mm_loadu_ps(taps + k);
+    acc0 = _mm_add_ps(acc0, _mm_mul_ps(_mm_loadu_ps(piq + 2 * k), _mm_unpacklo_ps(h, h)));
+    acc1 = _mm_add_ps(acc1, _mm_mul_ps(_mm_loadu_ps(piq + 2 * k + 4), _mm_unpackhi_ps(h, h)));
+  }
+  const __m128 sum2 = _mm_add_ps(acc0, acc1);
+  const __m128 hi = _mm_movehl_ps(sum2, sum2);
+  const __m128 pair = _mm_add_ps(sum2, hi);
+  alignas(16) float out[4];
+  _mm_store_ps(out, pair);
+  float re = out[0];
+  float im = out[1];
+  for (; k < n; ++k)
+  {
+    re += iq[k].real() * taps[k];
+    im += iq[k].imag() * taps[k];
+  }
+  return {re, im};
+}
+
+auto sse41_dot_cf32(
+    const std::complex<float>* a,
+    const std::complex<float>* b,
+    std::size_t n) noexcept -> std::complex<float>
+{
+  const auto* pa = reinterpret_cast<const float*>(a);
+  const auto* pb = reinterpret_cast<const float*>(b);
+  __m128 acc = _mm_setzero_ps();
+  std::size_t k = 0;
+  for (; k + 2 <= n; k += 2)
+  {
+    acc = _mm_add_ps(acc, cmul_sse(_mm_loadu_ps(pa + 2 * k), _mm_loadu_ps(pb + 2 * k)));
+  }
+  const __m128 pair = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
+  alignas(16) float out[4];
+  _mm_store_ps(out, pair);
+  float re = out[0];
+  float im = out[1];
+  for (; k < n; ++k)
+  {
+    const float ar = a[k].real();
+    const float ai = a[k].imag();
+    const float br = b[k].real();
+    const float bi = b[k].imag();
+    re += ar * br - ai * bi;
+    im += ar * bi + ai * br;
+  }
+  return {re, im};
+}
+
+auto sse41_dot_conj_cf32(
+    const std::complex<float>* a,
+    const std::complex<float>* b,
+    std::size_t n) noexcept -> std::complex<float>
+{
+  const auto* pa = reinterpret_cast<const float*>(a);
+  const auto* pb = reinterpret_cast<const float*>(b);
+  __m128 acc = _mm_setzero_ps();
+  std::size_t k = 0;
+  for (; k + 2 <= n; k += 2)
+  {
+    acc = _mm_add_ps(acc, cconj_mul_sse(_mm_loadu_ps(pa + 2 * k), _mm_loadu_ps(pb + 2 * k)));
+  }
+  const __m128 pair = _mm_add_ps(acc, _mm_movehl_ps(acc, acc));
+  alignas(16) float out[4];
+  _mm_store_ps(out, pair);
+  float re = out[0];
+  float im = out[1];
+  for (; k < n; ++k)
+  {
+    const float ar = a[k].real();
+    const float ai = a[k].imag();
+    const float br = b[k].real();
+    const float bi = b[k].imag();
+    re += ar * br + ai * bi;
+    im += ai * br - ar * bi;
+  }
+  return {re, im};
+}
+
+auto sse41_energy_f32(const float* in, std::size_t n) noexcept -> float
+{
+  return sse41_dot_f32(in, in, n);
+}
+
+auto sse41_energy_cf32(const std::complex<float>* in, std::size_t n) noexcept -> float
+{
+  const auto* p = reinterpret_cast<const float*>(in);
+  return sse41_dot_f32(p, p, 2 * n);
+}
+
+auto sse41_deinterleave_cf32(
+    const std::complex<float>* in,
+    float* out_i,
+    float* out_q,
+    std::size_t n) noexcept -> void
+{
+  const auto* pin = reinterpret_cast<const float*>(in);
+  std::size_t k = 0;
+  for (; k + 4 <= n; k += 4)
+  {
+    const __m128 v0 = _mm_loadu_ps(pin + 2 * k);
+    const __m128 v1 = _mm_loadu_ps(pin + 2 * k + 4);
+    _mm_storeu_ps(out_i + k, _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(2, 0, 2, 0)));
+    _mm_storeu_ps(out_q + k, _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 1, 3, 1)));
+  }
+  for (; k < n; ++k)
+  {
+    out_i[k] = in[k].real();
+    out_q[k] = in[k].imag();
+  }
+}
+
+auto sse41_interleave_cf32(
+    const float* in_i,
+    const float* in_q,
+    std::complex<float>* out,
+    std::size_t n) noexcept -> void
+{
+  auto* po = reinterpret_cast<float*>(out);
+  std::size_t k = 0;
+  for (; k + 4 <= n; k += 4)
+  {
+    const __m128 vi = _mm_loadu_ps(in_i + k);
+    const __m128 vq = _mm_loadu_ps(in_q + k);
+    _mm_storeu_ps(po + 2 * k, _mm_unpacklo_ps(vi, vq));
+    _mm_storeu_ps(po + 2 * k + 4, _mm_unpackhi_ps(vi, vq));
+  }
+  for (; k < n; ++k)
+  {
+    out[k] = {in_i[k], in_q[k]};
+  }
+}
+
+auto sse41_ci16_to_cf32(
+    const iq16_t* in,
+    std::complex<float>* out,
+    std::size_t n) noexcept -> void
+{
+  const auto* pin = reinterpret_cast<const int16_t*>(in);
+  auto* po = reinterpret_cast<float*>(out);
+  const __m128 scale = _mm_set1_ps(1.0f / 32768.0f);
+  std::size_t k = 0;
+  for (; k + 4 <= n; k += 4)
+  {
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pin + 2 * k));
+    const __m128i lo32 = _mm_cvtepi16_epi32(raw);
+    const __m128i hi32 = _mm_cvtepi16_epi32(_mm_srli_si128(raw, 8));
+    _mm_storeu_ps(po + 2 * k, _mm_mul_ps(_mm_cvtepi32_ps(lo32), scale));
+    _mm_storeu_ps(po + 2 * k + 4, _mm_mul_ps(_mm_cvtepi32_ps(hi32), scale));
+  }
+  for (; k < n; ++k)
+  {
+    out[k] = in[k].to_cf32();
+  }
+}
+
+auto sse41_cf32_to_ci16(
+    const std::complex<float>* in,
+    iq16_t* out,
+    std::size_t n) noexcept -> void
+{
+  const auto* pin = reinterpret_cast<const float*>(in);
+  auto* po = reinterpret_cast<int16_t*>(out);
+  const __m128 scale = _mm_set1_ps(32768.0f);
+  const __m128 vmin = _mm_set1_ps(-32768.0f);
+  const __m128 vmax = _mm_set1_ps(32767.0f);
+  std::size_t k = 0;
+  for (; k + 4 <= n; k += 4)
+  {
+    const __m128 f0 = _mm_min_ps(_mm_max_ps(_mm_mul_ps(_mm_loadu_ps(pin + 2 * k), scale), vmin), vmax);
+    const __m128 f1 = _mm_min_ps(_mm_max_ps(_mm_mul_ps(_mm_loadu_ps(pin + 2 * k + 4), scale), vmin), vmax);
+    const __m128i packed = _mm_packs_epi32(_mm_cvtps_epi32(f0), _mm_cvtps_epi32(f1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(po + 2 * k), packed);
+  }
+  for (; k < n; ++k)
+  {
+    const float sr = std::clamp(in[k].real() * 32768.0f, -32768.0f, 32767.0f);
+    const float si = std::clamp(in[k].imag() * 32768.0f, -32768.0f, 32767.0f);
+    out[k] = {static_cast<int16_t>(std::lrintf(sr)), static_cast<int16_t>(std::lrintf(si))};
+  }
+}
+
+auto sse41_cu8_to_cf32(
+    const iqu8_t* in,
+    std::complex<float>* out,
+    std::size_t n) noexcept -> void
+{
+  const auto* pin = reinterpret_cast<const uint8_t*>(in);
+  auto* po = reinterpret_cast<float*>(out);
+  const __m128 scale = _mm_set1_ps(1.0f / 127.5f);
+  const __m128 bias = _mm_set1_ps(-1.0f);
+  std::size_t k = 0;
+  for (; k + 4 <= n; k += 4)
+  {
+    const __m128i raw8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(pin + 2 * k));
+    const __m128i lo32 = _mm_cvtepu8_epi32(raw8);
+    const __m128i hi32 = _mm_cvtepu8_epi32(_mm_srli_si128(raw8, 4));
+    _mm_storeu_ps(po + 2 * k, _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(lo32), scale), bias));
+    _mm_storeu_ps(po + 2 * k + 4, _mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(hi32), scale), bias));
+  }
+  for (; k < n; ++k)
+  {
+    out[k] = in[k].to_cf32();
+  }
+}
+
+auto sse41_quantize_llr8_f32(
+    const float* in,
+    float scale,
+    llr8_t* out,
+    std::size_t n) noexcept -> void
+{
+  auto* po = reinterpret_cast<int8_t*>(out);
+  const __m128 vscale = _mm_set1_ps(scale);
+  const __m128 vmin = _mm_set1_ps(-127.0f);
+  const __m128 vmax = _mm_set1_ps(127.0f);
+  std::size_t k = 0;
+  for (; k + 16 <= n; k += 16)
+  {
+    const __m128 f0 = _mm_min_ps(_mm_max_ps(_mm_mul_ps(_mm_loadu_ps(in + k + 0), vscale), vmin), vmax);
+    const __m128 f1 = _mm_min_ps(_mm_max_ps(_mm_mul_ps(_mm_loadu_ps(in + k + 4), vscale), vmin), vmax);
+    const __m128 f2 = _mm_min_ps(_mm_max_ps(_mm_mul_ps(_mm_loadu_ps(in + k + 8), vscale), vmin), vmax);
+    const __m128 f3 = _mm_min_ps(_mm_max_ps(_mm_mul_ps(_mm_loadu_ps(in + k + 12), vscale), vmin), vmax);
+    const __m128i p16_0 = _mm_packs_epi32(_mm_cvtps_epi32(f0), _mm_cvtps_epi32(f1));
+    const __m128i p16_1 = _mm_packs_epi32(_mm_cvtps_epi32(f2), _mm_cvtps_epi32(f3));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(po + k), _mm_packs_epi16(p16_0, p16_1));
+  }
+  for (; k < n; ++k)
+  {
+    const float s = std::clamp(in[k] * scale, -127.0f, 127.0f);
+    out[k] = llr8_t{static_cast<int32_t>(std::lrintf(s))};
+  }
+}
+
+auto sse41_llr8_sat_add(
+    const llr8_t* a,
+    const llr8_t* b,
+    llr8_t* out,
+    std::size_t n) noexcept -> void
+{
+  const auto* pa = reinterpret_cast<const int8_t*>(a);
+  const auto* pb = reinterpret_cast<const int8_t*>(b);
+  auto* po = reinterpret_cast<int8_t*>(out);
+  const __m128i floor_m127 = _mm_set1_epi8(-127);
+  std::size_t k = 0;
+  for (; k + 16 <= n; k += 16)
+  {
+    const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pa + k));
+    const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pb + k));
+    const __m128i sum = _mm_max_epi8(_mm_adds_epi8(va, vb), floor_m127);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(po + k), sum);
+  }
+  for (; k < n; ++k)
+  {
+    out[k] = llr8_t::sat_add(a[k], b[k]);
+  }
+}
+
+auto sse41_nco_mix_cf32(
+    const std::complex<float>* in_nullable,
+    std::complex<float>* out,
+    std::size_t n,
+    uint64_t& phase_inout,
+    uint64_t phase_inc,
+    float sign) noexcept -> void
+{
+  const auto* pin = reinterpret_cast<const float*>(in_nullable);
+  auto* po = reinterpret_cast<float*>(out);
+
+  const __m128 v_phase_scale = _mm_set1_ps(PI<float> / 2147483648.0f);
+  const __m128 v_inv_pio2 = _mm_set1_ps(0.63661977236758134308f);
+  const __m128 v_pio2_hi = _mm_set1_ps(1.57079625129699707031f);
+  const __m128 v_pio2_lo = _mm_set1_ps(7.54978941586159635335e-8f);
+  const __m128 v_s4 = _mm_set1_ps(0.00000275573192239859f);
+  const __m128 v_s3 = _mm_set1_ps(-0.00019841270113829523f);
+  const __m128 v_s2 = _mm_set1_ps(0.00833333376795053482f);
+  const __m128 v_s1 = _mm_set1_ps(-0.16666667163372039795f);
+  const __m128 v_c4 = _mm_set1_ps(0.00002480158728947673f);
+  const __m128 v_c3 = _mm_set1_ps(-0.00138888892251998186f);
+  const __m128 v_c2 = _mm_set1_ps(0.04166666790843010000f);
+  const __m128 v_c1 = _mm_set1_ps(-0.5f);
+  const __m128 v_one = _mm_set1_ps(1.0f);
+  const __m128i v_one_i32 = _mm_set1_epi32(1);
+  const __m128i v_sign_mask = _mm_set1_epi32(static_cast<int32_t>(0x80000000U));
+  const __m128i v_nco_sign = _mm_set1_epi32(sign < 0.0f ? static_cast<int32_t>(0x80000000U) : 0);
+
+  uint64_t p = phase_inout;
+  __m128i p_lo = _mm_set_epi64x(static_cast<int64_t>(p + phase_inc), static_cast<int64_t>(p));
+  __m128i p_hi = _mm_set_epi64x(static_cast<int64_t>(p + 3ULL * phase_inc), static_cast<int64_t>(p + 2ULL * phase_inc));
+  const __m128i step4 = _mm_set1_epi64x(static_cast<int64_t>(4ULL * phase_inc));
+
+  std::size_t k = 0;
+  for (; k + 4 <= n; k += 4)
+  {
+    const __m128 top_f = _mm_shuffle_ps(_mm_castsi128_ps(p_lo), _mm_castsi128_ps(p_hi), _MM_SHUFFLE(3, 1, 3, 1));
+    p_lo = _mm_add_epi64(p_lo, step4);
+    p_hi = _mm_add_epi64(p_hi, step4);
+
+    const __m128 rad = _mm_mul_ps(_mm_cvtepi32_ps(_mm_castps_si128(top_f)), v_phase_scale);
+    const __m128i q = _mm_cvtps_epi32(_mm_mul_ps(rad, v_inv_pio2));
+    const __m128 qf = _mm_cvtepi32_ps(q);
+    const __m128 r = _mm_sub_ps(_mm_sub_ps(rad, _mm_mul_ps(qf, v_pio2_hi)), _mm_mul_ps(qf, v_pio2_lo));
+    const __m128 r2 = _mm_mul_ps(r, r);
+
+    __m128 sp = _mm_add_ps(_mm_mul_ps(r2, v_s4), v_s3);
+    sp = _mm_add_ps(_mm_mul_ps(r2, sp), v_s2);
+    sp = _mm_add_ps(_mm_mul_ps(r2, sp), v_s1);
+    const __m128 s = _mm_add_ps(r, _mm_mul_ps(_mm_mul_ps(r, r2), sp));
+
+    __m128 cp = _mm_add_ps(_mm_mul_ps(r2, v_c4), v_c3);
+    cp = _mm_add_ps(_mm_mul_ps(r2, cp), v_c2);
+    cp = _mm_add_ps(_mm_mul_ps(r2, cp), v_c1);
+    const __m128 c = _mm_add_ps(v_one, _mm_mul_ps(r2, cp));
+
+    const __m128 swap_mask = _mm_castsi128_ps(_mm_slli_epi32(q, 31));
+    const __m128 sin_base = _mm_blendv_ps(s, c, swap_mask);
+    const __m128 cos_base = _mm_blendv_ps(c, s, swap_mask);
+
+    const __m128 sin_sign = _mm_castsi128_ps(_mm_xor_si128(_mm_and_si128(_mm_slli_epi32(q, 30), v_sign_mask), v_nco_sign));
+    const __m128 cos_sign = _mm_castsi128_ps(_mm_and_si128(_mm_slli_epi32(_mm_add_epi32(q, v_one_i32), 30), v_sign_mask));
+
+    const __m128 vsin = _mm_xor_ps(sin_base, sin_sign);
+    const __m128 vcos = _mm_xor_ps(cos_base, cos_sign);
+
+    const __m128 tone0 = _mm_unpacklo_ps(vcos, vsin);
+    const __m128 tone1 = _mm_unpackhi_ps(vcos, vsin);
+
+    if (pin == nullptr)
+    {
+      _mm_storeu_ps(po + 2 * k, tone0);
+      _mm_storeu_ps(po + 2 * k + 4, tone1);
+    }
+    else
+    {
+      _mm_storeu_ps(po + 2 * k, cmul_sse(_mm_loadu_ps(pin + 2 * k), tone0));
+      _mm_storeu_ps(po + 2 * k + 4, cmul_sse(_mm_loadu_ps(pin + 2 * k + 4), tone1));
+    }
+  }
+
+  p += static_cast<uint64_t>(k) * phase_inc;
+  scalar::nco_mix_tail(in_nullable, out, k, n, p, phase_inc, sign);
+  phase_inout = p;
+}
+
+auto sse41_fft_radix4_first_cf32(
+    std::complex<float>* data,
+    std::size_t n,
+    bool inverse) noexcept -> void
+{
+  scalar::fft_radix4_first_scalar(data, n, inverse);
+}
+
+auto sse41_fft_radix2_stage_cf32(
+    std::complex<float>* data,
+    const std::complex<float>* twiddles,
+    std::size_t n,
+    std::size_t half_m,
+    bool inverse) noexcept -> void
+{
+  const std::size_t m = 2 * half_m;
+  const auto* pw = reinterpret_cast<const float*>(twiddles);
+  for (std::size_t base = 0; base + m <= n; base += m)
+  {
+    auto* u_ptr = data + base;
+    auto* v_ptr = data + base + half_m;
+    auto* pu = reinterpret_cast<float*>(u_ptr);
+    auto* pv = reinterpret_cast<float*>(v_ptr);
+    std::size_t j = 0;
+    if (!inverse)
+    {
+      for (; j + 2 <= half_m; j += 2)
+      {
+        const __m128 u = _mm_loadu_ps(pu + 2 * j);
+        const __m128 t = cmul_sse(_mm_loadu_ps(pv + 2 * j), _mm_loadu_ps(pw + 2 * j));
+        _mm_storeu_ps(pu + 2 * j, _mm_add_ps(u, t));
+        _mm_storeu_ps(pv + 2 * j, _mm_sub_ps(u, t));
+      }
+    }
+    else
+    {
+      for (; j + 2 <= half_m; j += 2)
+      {
+        const __m128 u = _mm_loadu_ps(pu + 2 * j);
+        const __m128 t = cconj_mul_sse(_mm_loadu_ps(pv + 2 * j), _mm_loadu_ps(pw + 2 * j));
+        _mm_storeu_ps(pu + 2 * j, _mm_add_ps(u, t));
+        _mm_storeu_ps(pv + 2 * j, _mm_sub_ps(u, t));
+      }
+    }
+    scalar::fft_radix2_group_tail(u_ptr, v_ptr, twiddles, j, half_m, inverse);
+  }
+}
+
+auto sse41_viterbi_acs_i16(
+    const int16_t* prev,
+    const int8_t* sym_lut16,
+    const uint8_t* lo_u0,
+    const uint8_t* hi_u0,
+    const uint8_t* lo_u1,
+    const uint8_t* hi_u1,
+    int16_t* next,
+    uint8_t* dec,
+    std::size_t half) noexcept -> void
+{
+  const std::size_t j = acs_i16_sse(prev, sym_lut16, lo_u0, hi_u0, lo_u1, hi_u1, next, dec, half);
+  scalar::viterbi_acs_tail(prev, sym_lut16, lo_u0, hi_u0, lo_u1, hi_u1, next, dec, j, half);
+}
+
+auto sse41_crc32_ieee(uint32_t state, const uint8_t* data, std::size_t len) noexcept -> uint32_t
+{
+#if defined(__PCLMUL__) && defined(__SSE4_1__)
+  return crc32_ieee_clmul(state, data, len);
+#else
+  return scalar::crc32_ref_scalar<0xEDB88320U>(state, data, len);
+#endif
+}
+
+auto sse41_crc32c(uint32_t state, const uint8_t* data, std::size_t len) noexcept -> uint32_t
+{
+#if defined(__SSE4_2__) && (defined(__x86_64__) || defined(_M_X64))
+  return crc32c_sse42(state, data, len);
+#else
+  return scalar::crc32_ref_scalar<0x82F63B78U>(state, data, len);
+#endif
+}
+
+const target_table_t SSE41_TABLE = {
+    arch_e::sse41,
+    "sse41",
+    sse41_complex_mul_cf32,
+    sse41_complex_conj_mul_cf32,
+    sse41_complex_mag_sq_cf32,
+    sse41_complex_scale_cf32,
+    sse41_apply_window_cf32,
+    sse41_apply_window_f32,
+    sse41_dot_f32,
+    sse41_dot_cf32_f32,
+    sse41_dot_cf32,
+    sse41_dot_conj_cf32,
+    sse41_energy_f32,
+    sse41_energy_cf32,
+    sse41_deinterleave_cf32,
+    sse41_interleave_cf32,
+    sse41_ci16_to_cf32,
+    sse41_cf32_to_ci16,
+    sse41_cu8_to_cf32,
+    sse41_quantize_llr8_f32,
+    sse41_llr8_sat_add,
+    sse41_nco_mix_cf32,
+    sse41_fft_radix4_first_cf32,
+    sse41_fft_radix2_stage_cf32,
+    sse41_viterbi_acs_i16,
+    sse41_crc32_ieee,
+    sse41_crc32c,
+};
+
+} // namespace
+
+auto get_sse41_table() noexcept -> const target_table_t&
+{
+  return SSE41_TABLE;
+}
+
+} // namespace sig::simd::detail

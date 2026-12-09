@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: MIT
+#include "simd/target_table.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace sig::simd::detail
+{
+
+namespace
+{
+
+auto scalar_complex_mul_cf32(
+    const std::complex<float>* a,
+    const std::complex<float>* b,
+    std::complex<float>* out,
+    std::size_t n) noexcept -> void
+{
+  scalar::complex_mul_tail(a, b, out, 0, n);
+}
+
+auto scalar_complex_conj_mul_cf32(
+    const std::complex<float>* a,
+    const std::complex<float>* b,
+    std::complex<float>* out,
+    std::size_t n) noexcept -> void
+{
+  scalar::complex_conj_mul_tail(a, b, out, 0, n);
+}
+
+auto scalar_complex_mag_sq_cf32(
+    const std::complex<float>* in,
+    float* out,
+    std::size_t n) noexcept -> void
+{
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    const float r = in[k].real();
+    const float i = in[k].imag();
+    out[k] = r * r + i * i;
+  }
+}
+
+auto scalar_complex_scale_cf32(
+    const std::complex<float>* in,
+    float gain,
+    std::complex<float>* out,
+    std::size_t n) noexcept -> void
+{
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    out[k] = {in[k].real() * gain, in[k].imag() * gain};
+  }
+}
+
+auto scalar_apply_window_cf32(
+    const std::complex<float>* in,
+    const float* win,
+    std::complex<float>* out,
+    std::size_t n) noexcept -> void
+{
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    const float w = win[k];
+    out[k] = {in[k].real() * w, in[k].imag() * w};
+  }
+}
+
+auto scalar_apply_window_f32(
+    const float* in,
+    const float* win,
+    float* out,
+    std::size_t n) noexcept -> void
+{
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    out[k] = in[k] * win[k];
+  }
+}
+
+auto scalar_dot_f32(
+    const float* a,
+    const float* b,
+    std::size_t n) noexcept -> float
+{
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  float acc2 = 0.0f;
+  float acc3 = 0.0f;
+  std::size_t k = 0;
+  for (; k + 4 <= n; k += 4)
+  {
+    acc0 += a[k + 0] * b[k + 0];
+    acc1 += a[k + 1] * b[k + 1];
+    acc2 += a[k + 2] * b[k + 2];
+    acc3 += a[k + 3] * b[k + 3];
+  }
+  float acc = (acc0 + acc1) + (acc2 + acc3);
+  for (; k < n; ++k)
+  {
+    acc += a[k] * b[k];
+  }
+  return acc;
+}
+
+auto scalar_dot_cf32_f32(
+    const std::complex<float>* iq,
+    const float* taps,
+    std::size_t n) noexcept -> std::complex<float>
+{
+  float re = 0.0f;
+  float im = 0.0f;
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    const float h = taps[k];
+    re += iq[k].real() * h;
+    im += iq[k].imag() * h;
+  }
+  return {re, im};
+}
+
+auto scalar_dot_cf32(
+    const std::complex<float>* a,
+    const std::complex<float>* b,
+    std::size_t n) noexcept -> std::complex<float>
+{
+  float re = 0.0f;
+  float im = 0.0f;
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    const float ar = a[k].real();
+    const float ai = a[k].imag();
+    const float br = b[k].real();
+    const float bi = b[k].imag();
+    re += ar * br - ai * bi;
+    im += ar * bi + ai * br;
+  }
+  return {re, im};
+}
+
+auto scalar_dot_conj_cf32(
+    const std::complex<float>* a,
+    const std::complex<float>* b,
+    std::size_t n) noexcept -> std::complex<float>
+{
+  float re = 0.0f;
+  float im = 0.0f;
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    const float ar = a[k].real();
+    const float ai = a[k].imag();
+    const float br = b[k].real();
+    const float bi = b[k].imag();
+    re += ar * br + ai * bi;
+    im += ai * br - ar * bi;
+  }
+  return {re, im};
+}
+
+auto scalar_energy_f32(const float* in, std::size_t n) noexcept -> float
+{
+  return scalar_dot_f32(in, in, n);
+}
+
+auto scalar_energy_cf32(const std::complex<float>* in, std::size_t n) noexcept -> float
+{
+  const auto* as_floats = reinterpret_cast<const float*>(in);
+  return scalar_dot_f32(as_floats, as_floats, 2 * n);
+}
+
+auto scalar_deinterleave_cf32(
+    const std::complex<float>* in,
+    float* out_i,
+    float* out_q,
+    std::size_t n) noexcept -> void
+{
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    out_i[k] = in[k].real();
+    out_q[k] = in[k].imag();
+  }
+}
+
+auto scalar_interleave_cf32(
+    const float* in_i,
+    const float* in_q,
+    std::complex<float>* out,
+    std::size_t n) noexcept -> void
+{
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    out[k] = {in_i[k], in_q[k]};
+  }
+}
+
+auto scalar_ci16_to_cf32(
+    const iq16_t* in,
+    std::complex<float>* out,
+    std::size_t n) noexcept -> void
+{
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    out[k] = in[k].to_cf32();
+  }
+}
+
+auto scalar_cf32_to_ci16(
+    const std::complex<float>* in,
+    iq16_t* out,
+    std::size_t n) noexcept -> void
+{
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    const float sr = std::clamp(in[k].real() * 32768.0f, -32768.0f, 32767.0f);
+    const float si = std::clamp(in[k].imag() * 32768.0f, -32768.0f, 32767.0f);
+    out[k] = {static_cast<int16_t>(std::lrintf(sr)), static_cast<int16_t>(std::lrintf(si))};
+  }
+}
+
+auto scalar_cu8_to_cf32(
+    const iqu8_t* in,
+    std::complex<float>* out,
+    std::size_t n) noexcept -> void
+{
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    out[k] = in[k].to_cf32();
+  }
+}
+
+auto scalar_quantize_llr8_f32(
+    const float* in,
+    float scale,
+    llr8_t* out,
+    std::size_t n) noexcept -> void
+{
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    const float s = std::clamp(in[k] * scale, -127.0f, 127.0f);
+    out[k] = llr8_t{static_cast<int32_t>(std::lrintf(s))};
+  }
+}
+
+auto scalar_llr8_sat_add(
+    const llr8_t* a,
+    const llr8_t* b,
+    llr8_t* out,
+    std::size_t n) noexcept -> void
+{
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    out[k] = llr8_t::sat_add(a[k], b[k]);
+  }
+}
+
+auto scalar_nco_mix_cf32(
+    const std::complex<float>* in_nullable,
+    std::complex<float>* out,
+    std::size_t n,
+    uint64_t& phase_inout,
+    uint64_t phase_inc,
+    float sign) noexcept -> void
+{
+  scalar::nco_mix_tail(in_nullable, out, 0, n, phase_inout, phase_inc, sign);
+}
+
+auto scalar_fft_radix4_first_cf32(
+    std::complex<float>* data,
+    std::size_t n,
+    bool inverse) noexcept -> void
+{
+  scalar::fft_radix4_first_scalar(data, n, inverse);
+}
+
+auto scalar_fft_radix2_stage_cf32(
+    std::complex<float>* data,
+    const std::complex<float>* twiddles,
+    std::size_t n,
+    std::size_t half_m,
+    bool inverse) noexcept -> void
+{
+  const std::size_t m = 2 * half_m;
+  for (std::size_t base = 0; base + m <= n; base += m)
+  {
+    scalar::fft_radix2_group_tail(data + base, data + base + half_m, twiddles, 0, half_m, inverse);
+  }
+}
+
+auto scalar_viterbi_acs_i16(
+    const int16_t* prev,
+    const int8_t* sym_lut16,
+    const uint8_t* lo_u0,
+    const uint8_t* hi_u0,
+    const uint8_t* lo_u1,
+    const uint8_t* hi_u1,
+    int16_t* next,
+    uint8_t* dec,
+    std::size_t half) noexcept -> void
+{
+  scalar::viterbi_acs_tail(prev, sym_lut16, lo_u0, hi_u0, lo_u1, hi_u1, next, dec, 0, half);
+}
+
+auto scalar_crc32_ieee(uint32_t state, const uint8_t* data, std::size_t len) noexcept -> uint32_t
+{
+  return scalar::crc32_ref_scalar<0xEDB88320U>(state, data, len);
+}
+
+auto scalar_crc32c(uint32_t state, const uint8_t* data, std::size_t len) noexcept -> uint32_t
+{
+  return scalar::crc32_ref_scalar<0x82F63B78U>(state, data, len);
+}
+
+const target_table_t SCALAR_TABLE = {
+    arch_e::scalar,
+    "scalar",
+    scalar_complex_mul_cf32,
+    scalar_complex_conj_mul_cf32,
+    scalar_complex_mag_sq_cf32,
+    scalar_complex_scale_cf32,
+    scalar_apply_window_cf32,
+    scalar_apply_window_f32,
+    scalar_dot_f32,
+    scalar_dot_cf32_f32,
+    scalar_dot_cf32,
+    scalar_dot_conj_cf32,
+    scalar_energy_f32,
+    scalar_energy_cf32,
+    scalar_deinterleave_cf32,
+    scalar_interleave_cf32,
+    scalar_ci16_to_cf32,
+    scalar_cf32_to_ci16,
+    scalar_cu8_to_cf32,
+    scalar_quantize_llr8_f32,
+    scalar_llr8_sat_add,
+    scalar_nco_mix_cf32,
+    scalar_fft_radix4_first_cf32,
+    scalar_fft_radix2_stage_cf32,
+    scalar_viterbi_acs_i16,
+    scalar_crc32_ieee,
+    scalar_crc32c,
+};
+
+} // namespace
+
+auto get_scalar_table() noexcept -> const target_table_t&
+{
+  return SCALAR_TABLE;
+}
+
+} // namespace sig::simd::detail

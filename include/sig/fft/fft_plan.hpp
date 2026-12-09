@@ -1,0 +1,667 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <complex>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <type_traits>
+#include <utility>
+
+#include "sig/core/buffer.hpp"
+#include "sig/core/config.hpp"
+#include "sig/core/error.hpp"
+#include "sig/core/math.hpp"
+#include "sig/core/types.hpp"
+#include "sig/fft/fft_util.hpp"
+#include "sig/simd/kernels.hpp"
+
+namespace sig
+{
+
+#if SIG_HOSTED
+
+// Arbitrary-length complex FFT plan without global state or planner locks.
+//
+// Three specialized execution strategies are selected automatically at construction:
+// 1. Power-of-two (N = 2^k): fused radix-4 initial pass + SIMD contiguous-twiddle
+//    radix-2 stages. Requires 0 scratch elements, so even `const fft_plan_t<T>`
+//    runs concurrently across threads with no external workspace.
+// 2. 5-smooth composite (N = 2^a * 3^b * 5^c, e.g. 1200, 1536, 1920, 3840):
+//    auto-sorting Stockham mixed-radix {4, 2, 3, 5} stages with unit-stride inner
+//    loops and zero irregular scatter.
+// 3. Arbitrary prime / general length N: exact modular-(2N) Bluestein Chirp-Z
+//    reduction mapped onto a power-of-two fast convolution of size M >= 2N - 1.
+template <real_sample_c T = float>
+class fft_plan_t
+{
+public:
+  fft_plan_t() noexcept = default;
+
+  explicit fft_plan_t(std::size_t n) noexcept
+  {
+    (void)configure(n);
+  }
+
+  fft_plan_t(fft_plan_t&&) noexcept = default;
+  auto operator=(fft_plan_t&&) noexcept -> fft_plan_t& = default;
+  fft_plan_t(const fft_plan_t&) = delete;
+  auto operator=(const fft_plan_t&) -> fft_plan_t& = delete;
+
+  [[nodiscard]] auto configure(std::size_t n) noexcept -> result_t<void>
+  {
+    m_valid = false;
+    m_n = 0;
+    m_scratch_needed = 0;
+    if (n == 0)
+    {
+      return std::unexpected(error_e::invalid_size);
+    }
+
+    m_n = n;
+    if (n == 1)
+    {
+      m_mode = mode_e::trivial;
+      m_valid = true;
+      return {};
+    }
+
+    if (is_power_of_two(n))
+    {
+      return init_pow2(n);
+    }
+
+    if (is_smooth_235(n))
+    {
+      return init_stockham_235(n);
+    }
+
+    return init_bluestein(n);
+  }
+
+  [[nodiscard]] auto valid() const noexcept -> bool
+  {
+    return m_valid;
+  }
+
+  [[nodiscard]] auto size() const noexcept -> std::size_t
+  {
+    return m_n;
+  }
+
+  // Scratch complex<T> elements required when executing a shared `const fft_plan_t`
+  // concurrently across multiple threads. Always 0 for power-of-two lengths.
+  [[nodiscard]] auto scratch_size() const noexcept -> std::size_t
+  {
+    return m_scratch_needed;
+  }
+
+  // Single-thread / per-thread plan execution using pre-allocated internal scratch (0 heap allocs).
+  auto forward(
+      std::span<const std::complex<T>> in,
+      std::span<std::complex<T>> out,
+      fft_norm_e norm = fft_norm_e::backward) noexcept -> result_t<void>
+  {
+    return execute(in, out, m_scratch.span(), false, norm);
+  }
+
+  auto inverse(
+      std::span<const std::complex<T>> in,
+      std::span<std::complex<T>> out,
+      fft_norm_e norm = fft_norm_e::backward) noexcept -> result_t<void>
+  {
+    return execute(in, out, m_scratch.span(), true, norm);
+  }
+
+  // Concurrent `const` execution using caller-supplied thread-local scratch (or empty span when scratch_size() == 0).
+  auto forward(
+      std::span<const std::complex<T>> in,
+      std::span<std::complex<T>> out,
+      std::span<std::complex<T>> scratch,
+      fft_norm_e norm = fft_norm_e::backward) const noexcept -> result_t<void>
+  {
+    return execute(in, out, scratch, false, norm);
+  }
+
+  auto inverse(
+      std::span<const std::complex<T>> in,
+      std::span<std::complex<T>> out,
+      std::span<std::complex<T>> scratch,
+      fft_norm_e norm = fft_norm_e::backward) const noexcept -> result_t<void>
+  {
+    return execute(in, out, scratch, true, norm);
+  }
+
+private:
+  enum class mode_e : uint8_t
+  {
+    trivial = 0,
+    pow2,
+    stockham_235,
+    bluestein,
+  };
+
+  struct stockham_stage_t
+  {
+    uint8_t radix = 2;
+    std::size_t sub_len = 1;     // L before this stage
+    std::size_t next_stride = 1; // M_next = N / (radix * L)
+    std::size_t tw_offset = 0;   // offset into m_twiddles (size (radix - 1) * L)
+  };
+
+  auto init_pow2(std::size_t n) noexcept -> result_t<void>
+  {
+    m_mode = mode_e::pow2;
+    m_scratch_needed = 0;
+    if (!m_bitrev.resize(n) || !m_twiddles.resize(n - 1))
+    {
+      return std::unexpected(error_e::out_of_memory);
+    }
+
+    unsigned bits = 0;
+    while ((std::size_t{1} << bits) < n)
+    {
+      ++bits;
+    }
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      std::size_t x = i;
+      std::size_t r = 0;
+      for (unsigned b = 0; b < bits; ++b)
+      {
+        r = (r << 1) | (x & 1U);
+        x >>= 1;
+      }
+      m_bitrev[i] = static_cast<uint32_t>(r);
+    }
+
+    std::size_t offset = 0;
+    for (std::size_t half_m = 1; half_m < n; half_m <<= 1)
+    {
+      const double step = -PI<double> / static_cast<double>(half_m);
+      for (std::size_t j = 0; j < half_m; ++j)
+      {
+        const auto sc = cx::sincos_double(step * static_cast<double>(j));
+        m_twiddles[offset + j] = {static_cast<T>(sc.cos), static_cast<T>(sc.sin)};
+      }
+      offset += half_m;
+    }
+
+    m_valid = true;
+    return {};
+  }
+
+  auto init_stockham_235(std::size_t n) noexcept -> result_t<void>
+  {
+    m_mode = mode_e::stockham_235;
+    m_stage_count = 0;
+
+    // Factorize prioritizing radix-4, then 5, 3, 2 to minimize total memory passes.
+    std::size_t rem = n;
+    while ((rem % 4) == 0)
+    {
+      m_stages[m_stage_count++].radix = 4;
+      rem /= 4;
+    }
+    while ((rem % 5) == 0)
+    {
+      m_stages[m_stage_count++].radix = 5;
+      rem /= 5;
+    }
+    while ((rem % 3) == 0)
+    {
+      m_stages[m_stage_count++].radix = 3;
+      rem /= 3;
+    }
+    while ((rem % 2) == 0)
+    {
+      m_stages[m_stage_count++].radix = 2;
+      rem /= 2;
+    }
+
+    std::size_t sub_len = 1;
+    std::size_t total_tw = 0;
+    for (std::size_t s = 0; s < m_stage_count; ++s)
+    {
+      const std::size_t r = m_stages[s].radix;
+      m_stages[s].sub_len = sub_len;
+      m_stages[s].next_stride = n / (r * sub_len);
+      m_stages[s].tw_offset = total_tw;
+      total_tw += (r - 1) * sub_len;
+      sub_len *= r;
+    }
+
+    if (!m_twiddles.resize(std::max<std::size_t>(1, total_tw)))
+    {
+      return std::unexpected(error_e::out_of_memory);
+    }
+
+    for (std::size_t s = 0; s < m_stage_count; ++s)
+    {
+      const std::size_t r = m_stages[s].radix;
+      const std::size_t l = m_stages[s].sub_len;
+      const std::size_t off = m_stages[s].tw_offset;
+      const double base_angle = -TWO_PI<double> / static_cast<double>(r * l);
+      for (std::size_t k = 0; k < l; ++k)
+      {
+        for (std::size_t p = 1; p < r; ++p)
+        {
+          const auto sc = cx::sincos_double(base_angle * static_cast<double>(k * p));
+          m_twiddles[off + k * (r - 1) + (p - 1)] = {static_cast<T>(sc.cos), static_cast<T>(sc.sin)};
+        }
+      }
+    }
+
+    // Stockham ping-pongs between `out` and one N-element buffer; 2*N handles in==out cleanly.
+    m_scratch_needed = 2 * n;
+    if (!m_scratch.resize(m_scratch_needed))
+    {
+      return std::unexpected(error_e::out_of_memory);
+    }
+
+    m_valid = true;
+    return {};
+  }
+
+  auto init_bluestein(std::size_t n) noexcept -> result_t<void>
+  {
+    m_mode = mode_e::bluestein;
+    const std::size_t conv_m = next_power_of_two(2 * n - 1);
+    m_bluestein_m = conv_m;
+
+    m_sub_fft = std::make_unique<fft_plan_t<T>>();
+    if (!m_sub_fft || !m_sub_fft->configure(conv_m))
+    {
+      return std::unexpected(error_e::out_of_memory);
+    }
+
+    if (!m_chirp.resize(n) || !m_chirp_fft.resize(conv_m))
+    {
+      return std::unexpected(error_e::out_of_memory);
+    }
+
+    // Modular (k^2 mod 2N) prevents large-k^2 floating-point phase catastrophic loss.
+    const uint64_t mod_2n = 2ULL * static_cast<uint64_t>(n);
+    for (std::size_t k = 0; k < n; ++k)
+    {
+      const uint64_t kk_mod = (static_cast<uint64_t>(k) * static_cast<uint64_t>(k)) % mod_2n;
+      const double angle = -PI<double> * static_cast<double>(kk_mod) / static_cast<double>(n);
+      const auto sc = cx::sincos_double(angle);
+      m_chirp[k] = {static_cast<T>(sc.cos), static_cast<T>(sc.sin)};
+    }
+
+    aligned_buffer_t<std::complex<T>> kernel_time(conv_m, {T{0}, T{0}});
+    kernel_time[0] = std::conj(m_chirp[0]);
+    for (std::size_t k = 1; k < n; ++k)
+    {
+      const auto c = std::conj(m_chirp[k]);
+      kernel_time[k] = c;
+      kernel_time[conv_m - k] = c;
+    }
+
+    if (const auto r = m_sub_fft->forward(kernel_time.span(), m_chirp_fft.span(), fft_norm_e::none); !r)
+    {
+      return r;
+    }
+
+    // Pre-divide kernel spectrum by conv_m so runtime execution needs only unscaled forward + inverse.
+    const T inv_m = T{1} / static_cast<T>(conv_m);
+    for (std::size_t i = 0; i < conv_m; ++i)
+    {
+      m_chirp_fft[i] *= inv_m;
+    }
+
+    m_scratch_needed = conv_m;
+    if (!m_scratch.resize(m_scratch_needed))
+    {
+      return std::unexpected(error_e::out_of_memory);
+    }
+
+    m_valid = true;
+    return {};
+  }
+
+  auto execute(
+      std::span<const std::complex<T>> in,
+      std::span<std::complex<T>> out,
+      std::span<std::complex<T>> scratch,
+      bool is_inverse,
+      fft_norm_e norm) const noexcept -> result_t<void>
+  {
+    if (!m_valid)
+    {
+      return std::unexpected(error_e::invalid_size);
+    }
+    if (in.size() < m_n || out.size() < m_n || scratch.size() < m_scratch_needed)
+    {
+      return std::unexpected(error_e::buffer_too_small);
+    }
+
+    switch (m_mode)
+    {
+    case mode_e::trivial:
+      out[0] = in[0];
+      return {};
+    case mode_e::pow2:
+      exec_pow2(in, out.subspan(0, m_n), is_inverse);
+      break;
+    case mode_e::stockham_235:
+      exec_stockham(in, out.subspan(0, m_n), scratch, is_inverse);
+      break;
+    case mode_e::bluestein:
+      exec_bluestein(in, out.subspan(0, m_n), scratch.subspan(0, m_bluestein_m), is_inverse);
+      break;
+    }
+
+    const T scale = detail::fft_scale_factor<T>(m_n, is_inverse, norm);
+    if (scale != T{1})
+    {
+      if constexpr (std::is_same_v<T, float>)
+      {
+        simd::complex_scale(out.subspan(0, m_n), scale, out.subspan(0, m_n));
+      }
+      else
+      {
+        for (std::size_t i = 0; i < m_n; ++i)
+        {
+          out[i] *= scale;
+        }
+      }
+    }
+    return {};
+  }
+
+  auto exec_pow2(
+      std::span<const std::complex<T>> in,
+      std::span<std::complex<T>> out,
+      bool is_inverse) const noexcept -> void
+  {
+    if (in.data() == out.data())
+    {
+      for (std::size_t i = 0; i < m_n; ++i)
+      {
+        const std::size_t r = m_bitrev[i];
+        if (i < r)
+        {
+          std::swap(out[i], out[r]);
+        }
+      }
+    }
+    else
+    {
+      for (std::size_t i = 0; i < m_n; ++i)
+      {
+        out[i] = in[m_bitrev[i]];
+      }
+    }
+
+    if constexpr (std::is_same_v<T, float>)
+    {
+      if (m_n >= 4)
+      {
+        simd::fft_radix4_first_pass(out.data(), m_n, is_inverse);
+        std::size_t offset = 3;
+        for (std::size_t half_m = 4; half_m < m_n; half_m <<= 1)
+        {
+          simd::fft_radix2_stage(out.data(), m_twiddles.data() + offset, m_n, half_m, is_inverse);
+          offset += half_m;
+        }
+        return;
+      }
+    }
+
+    std::size_t offset = 0;
+    for (std::size_t half_m = 1; half_m < m_n; half_m <<= 1)
+    {
+      const std::size_t m = half_m << 1;
+      for (std::size_t base = 0; base < m_n; base += m)
+      {
+        for (std::size_t j = 0; j < half_m; ++j)
+        {
+          const auto u = out[base + j];
+          const auto v = out[base + half_m + j];
+          const auto w = m_twiddles[offset + j];
+          const std::complex<T> t = !is_inverse
+                                        ? std::complex<T>{v.real() * w.real() - v.imag() * w.imag(),
+                                                          v.real() * w.imag() + v.imag() * w.real()}
+                                        : std::complex<T>{v.real() * w.real() + v.imag() * w.imag(),
+                                                          v.imag() * w.real() - v.real() * w.imag()};
+          out[base + j] = u + t;
+          out[base + half_m + j] = u - t;
+        }
+      }
+      offset += half_m;
+    }
+  }
+
+  SIG_ALWAYS_INLINE static auto tw_mul(std::complex<T> v, std::complex<T> w, bool is_inverse) noexcept -> std::complex<T>
+  {
+    if (!is_inverse)
+    {
+      return {v.real() * w.real() - v.imag() * w.imag(), v.real() * w.imag() + v.imag() * w.real()};
+    }
+    return {v.real() * w.real() + v.imag() * w.imag(), v.imag() * w.real() - v.real() * w.imag()};
+  }
+
+  auto exec_stockham(
+      std::span<const std::complex<T>> in,
+      std::span<std::complex<T>> out,
+      std::span<std::complex<T>> scratch,
+      bool is_inverse) const noexcept -> void
+  {
+    std::complex<T>* buf_a = scratch.data();
+    std::complex<T>* buf_b = scratch.data() + m_n;
+
+    // Choose initial ping-pong destinations so the final stage lands directly in `out`.
+    const bool odd_stages = (m_stage_count & 1U) != 0U;
+    std::complex<T>* dst0 = odd_stages ? out.data() : buf_a;
+    if (in.data() == out.data() && odd_stages)
+    {
+      std::copy_n(in.data(), m_n, buf_b);
+      in = {buf_b, m_n};
+    }
+
+    const T sgn = is_inverse ? T{1} : T{-1};
+    // Constants for radix-3 and radix-5 butterflies.
+    constexpr T SIN_120 = T{0.86602540378443864676}; // sqrt(3)/2
+    constexpr T C5_1 = T{0.30901699437494742410};    // cos(2*pi/5)
+    constexpr T C5_2 = T{-0.80901699437494742410};   // cos(4*pi/5)
+    constexpr T S5_1 = T{0.95105651629515357212};    // sin(2*pi/5)
+    constexpr T S5_2 = T{0.58778525229247312917};    // sin(4*pi/5)
+
+    const std::complex<T>* src = in.data();
+    std::complex<T>* dst = dst0;
+
+    for (std::size_t s = 0; s < m_stage_count; ++s)
+    {
+      const auto& st = m_stages[s];
+      const std::size_t r = st.radix;
+      const std::size_t l = st.sub_len;
+      const std::size_t m_next = st.next_stride;
+      const std::size_t rl = r * l;
+      const std::complex<T>* tw = m_twiddles.data() + st.tw_offset;
+
+      if (r == 2)
+      {
+        for (std::size_t q = 0; q < m_next; ++q)
+        {
+          for (std::size_t k = 0; k < l; ++k)
+          {
+            const auto z0 = src[k + l * q];
+            const auto z1 = (k == 0) ? src[k + l * (q + m_next)] : tw_mul(src[k + l * (q + m_next)], tw[k], is_inverse);
+            dst[k + rl * q] = z0 + z1;
+            dst[k + l + rl * q] = z0 - z1;
+          }
+        }
+      }
+      else if (r == 4)
+      {
+        for (std::size_t q = 0; q < m_next; ++q)
+        {
+          for (std::size_t k = 0; k < l; ++k)
+          {
+            const auto z0 = src[k + l * q];
+            std::complex<T> z1 = src[k + l * (q + m_next)];
+            std::complex<T> z2 = src[k + l * (q + 2 * m_next)];
+            std::complex<T> z3 = src[k + l * (q + 3 * m_next)];
+            if (k != 0)
+            {
+              const auto* tk = tw + 3 * k;
+              z1 = tw_mul(z1, tk[0], is_inverse);
+              z2 = tw_mul(z2, tk[1], is_inverse);
+              z3 = tw_mul(z3, tk[2], is_inverse);
+            }
+            const auto a0 = z0 + z2;
+            const auto a1 = z0 - z2;
+            const auto a2 = z1 + z3;
+            const auto d13 = z1 - z3;
+            const std::complex<T> t3{-sgn * d13.imag(), sgn * d13.real()};
+
+            dst[k + 0 * l + rl * q] = a0 + a2;
+            dst[k + 1 * l + rl * q] = a1 + t3;
+            dst[k + 2 * l + rl * q] = a0 - a2;
+            dst[k + 3 * l + rl * q] = a1 - t3;
+          }
+        }
+      }
+      else if (r == 3)
+      {
+        for (std::size_t q = 0; q < m_next; ++q)
+        {
+          for (std::size_t k = 0; k < l; ++k)
+          {
+            const auto z0 = src[k + l * q];
+            std::complex<T> z1 = src[k + l * (q + m_next)];
+            std::complex<T> z2 = src[k + l * (q + 2 * m_next)];
+            if (k != 0)
+            {
+              const auto* tk = tw + 2 * k;
+              z1 = tw_mul(z1, tk[0], is_inverse);
+              z2 = tw_mul(z2, tk[1], is_inverse);
+            }
+            const auto s12 = z1 + z2;
+            const auto d12 = z1 - z2;
+            const auto center = z0 - T{0.5} * s12;
+            const std::complex<T> rot{-sgn * SIN_120 * d12.imag(), sgn * SIN_120 * d12.real()};
+
+            dst[k + 0 * l + rl * q] = z0 + s12;
+            dst[k + 1 * l + rl * q] = center + rot;
+            dst[k + 2 * l + rl * q] = center - rot;
+          }
+        }
+      }
+      else // r == 5
+      {
+        for (std::size_t q = 0; q < m_next; ++q)
+        {
+          for (std::size_t k = 0; k < l; ++k)
+          {
+            const auto z0 = src[k + l * q];
+            std::complex<T> z1 = src[k + l * (q + 1 * m_next)];
+            std::complex<T> z2 = src[k + l * (q + 2 * m_next)];
+            std::complex<T> z3 = src[k + l * (q + 3 * m_next)];
+            std::complex<T> z4 = src[k + l * (q + 4 * m_next)];
+            if (k != 0)
+            {
+              const auto* tk = tw + 4 * k;
+              z1 = tw_mul(z1, tk[0], is_inverse);
+              z2 = tw_mul(z2, tk[1], is_inverse);
+              z3 = tw_mul(z3, tk[2], is_inverse);
+              z4 = tw_mul(z4, tk[3], is_inverse);
+            }
+            const auto s14 = z1 + z4;
+            const auto s23 = z2 + z3;
+            const auto d14 = z1 - z4;
+            const auto d23 = z2 - z3;
+
+            const auto r1 = z0 + C5_1 * s14 + C5_2 * s23;
+            const auto r2 = z0 + C5_2 * s14 + C5_1 * s23;
+            const auto q1_raw = S5_1 * d14 + S5_2 * d23;
+            const auto q2_raw = S5_2 * d14 - S5_1 * d23;
+            const std::complex<T> q1{-sgn * q1_raw.imag(), sgn * q1_raw.real()};
+            const std::complex<T> q2{-sgn * q2_raw.imag(), sgn * q2_raw.real()};
+
+            dst[k + 0 * l + rl * q] = z0 + s14 + s23;
+            dst[k + 1 * l + rl * q] = r1 + q1;
+            dst[k + 2 * l + rl * q] = r2 + q2;
+            dst[k + 3 * l + rl * q] = r2 - q2;
+            dst[k + 4 * l + rl * q] = r1 - q1;
+          }
+        }
+      }
+
+      src = dst;
+      const bool next_is_last = (s + 2 == m_stage_count);
+      if (next_is_last)
+      {
+        dst = out.data();
+      }
+      else
+      {
+        dst = (src == buf_a) ? buf_b : buf_a;
+      }
+    }
+  }
+
+  auto exec_bluestein(
+      std::span<const std::complex<T>> in,
+      std::span<std::complex<T>> out,
+      std::span<std::complex<T>> work,
+      bool is_inverse) const noexcept -> void
+  {
+    // Inverse DFT via conj(DFT(conj(x))): keeps one pre-transformed forward chirp spectrum.
+    for (std::size_t k = 0; k < m_n; ++k)
+    {
+      const auto x = is_inverse ? std::conj(in[k]) : in[k];
+      work[k] = x * m_chirp[k];
+    }
+    std::fill(work.begin() + static_cast<std::ptrdiff_t>(m_n), work.end(), std::complex<T>{T{0}, T{0}});
+
+    (void)m_sub_fft->forward(work, work, std::span<std::complex<T>>{}, fft_norm_e::none);
+
+    if constexpr (std::is_same_v<T, float>)
+    {
+      simd::complex_mul(work, m_chirp_fft.span(), work);
+    }
+    else
+    {
+      for (std::size_t i = 0; i < m_bluestein_m; ++i)
+      {
+        work[i] *= m_chirp_fft[i];
+      }
+    }
+
+    (void)m_sub_fft->inverse(work, work, std::span<std::complex<T>>{}, fft_norm_e::none);
+
+    for (std::size_t k = 0; k < m_n; ++k)
+    {
+      const auto y = work[k] * m_chirp[k];
+      out[k] = is_inverse ? std::conj(y) : y;
+    }
+  }
+
+  std::size_t m_n = 0;
+  std::size_t m_scratch_needed = 0;
+  mode_e m_mode = mode_e::trivial;
+  bool m_valid = false;
+
+  aligned_buffer_t<uint32_t> m_bitrev;
+  aligned_buffer_t<std::complex<T>> m_twiddles;
+
+  std::array<stockham_stage_t, 32> m_stages{};
+  std::size_t m_stage_count = 0;
+
+  std::size_t m_bluestein_m = 0;
+  std::unique_ptr<fft_plan_t<T>> m_sub_fft;
+  aligned_buffer_t<std::complex<T>> m_chirp;
+  aligned_buffer_t<std::complex<T>> m_chirp_fft;
+
+  aligned_buffer_t<std::complex<T>> m_scratch;
+};
+
+#endif // SIG_HOSTED
+
+} // namespace sig

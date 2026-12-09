@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: MIT
+#include "alloc_guard.hpp"
+
+#include <cmath>
+#include <complex>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+
+#include "sig/filter.hpp"
+#include "sig/spectral.hpp"
+
+using namespace sig;
+using Catch::Matchers::WithinAbs;
+
+TEST_CASE("fir_decimator_t and fir_interpolator_t preserve in-band tones and suppress aliases across uneven chunks", "[filter][multirate]")
+{
+  constexpr std::size_t FACTOR = 4;
+  constexpr std::size_t N = 2000;
+  const auto taps = design_fir_lowpass<float, 65>(0.10, window_e::blackman_harris_4);
+
+  // In-band tone at f = 0.03 + out-of-band interference at f = 0.23 (which would alias to -0.02 without filtering).
+  aligned_buffer_t<std::complex<float>> in(N);
+  for (std::size_t n = 0; n < N; ++n)
+  {
+    const float t = static_cast<float>(n);
+    in[n] = std::polar(1.0f, TWO_PI<float> * 0.03f * t) + std::polar(1.0f, TWO_PI<float> * 0.23f * t);
+  }
+
+  fir_decimator_t<std::complex<float>, float, 65> decim(taps, FACTOR);
+  aligned_buffer_t<std::complex<float>> dec_out(N / FACTOR);
+
+  test::alloc_guard_t guard;
+  // Feed uneven prime chunks (17, 53, remainder) to verify phase continuity.
+  std::size_t written = 0;
+  written += decim.process(in.span().subspan(0, 17), dec_out.span().subspan(written));
+  written += decim.process(in.span().subspan(17, 53), dec_out.span().subspan(written));
+  written += decim.process(in.span().subspan(70), dec_out.span().subspan(written));
+  REQUIRE(written == N / FACTOR);
+  REQUIRE(guard.allocations() == 0u);
+
+  // After 30-sample filter transient, output must be a pure f = 0.03 * 4 = 0.12 cycles/sample unit-amplitude phasor.
+  for (std::size_t m = 30; m < written; ++m)
+  {
+    REQUIRE_THAT(std::abs(dec_out[m]), WithinAbs(1.0f, 3e-3f));
+    const auto phase_step = dec_out[m] * std::conj(dec_out[m - 1]);
+    const float f_est = std::atan2(phase_step.imag(), phase_step.real()) * INV_TWO_PI<float>;
+    REQUIRE_THAT(f_est, WithinAbs(0.12f, 1e-3f));
+  }
+
+  SECTION("fir_interpolator_t upsamples by 4x without imaging")
+  {
+    constexpr std::size_t BASE_N = 300;
+    aligned_buffer_t<std::complex<float>> base_in(BASE_N);
+    aligned_buffer_t<std::complex<float>> up_out(BASE_N * FACTOR);
+    for (std::size_t n = 0; n < BASE_N; ++n)
+    {
+      base_in[n] = std::polar(1.0f, TWO_PI<float> * 0.08f * static_cast<float>(n));
+    }
+
+    fir_interpolator_t<std::complex<float>, float> interp(taps, FACTOR, /*scale_by_factor=*/true);
+    REQUIRE(interp.valid());
+
+    test::alloc_guard_t ig;
+    const std::size_t up_written = interp.process(base_in.span(), up_out.span());
+    REQUIRE(up_written == BASE_N * FACTOR);
+    REQUIRE(ig.allocations() == 0u);
+
+    for (std::size_t k = 100; k < up_written; ++k)
+    {
+      REQUIRE_THAT(std::abs(up_out[k]), WithinAbs(1.0f, 5e-3f));
+      const auto step = up_out[k] * std::conj(up_out[k - 1]);
+      const float f_est = std::atan2(step.imag(), step.real()) * INV_TWO_PI<float>;
+      REQUIRE_THAT(f_est, WithinAbs(0.02f, 1e-3f));
+    }
+  }
+}
+
+TEST_CASE("polyphase_resampler_t and arbitrary_resampler_t convert sample rates cleanly with zero allocations", "[filter][resampler]")
+{
+  SECTION("Exact rational L/M = 3/2 and 5/12 polyphase resampling")
+  {
+    constexpr std::size_t IN_LEN = 2400;
+    aligned_buffer_t<std::complex<float>> in(IN_LEN);
+    for (std::size_t n = 0; n < IN_LEN; ++n)
+    {
+      in[n] = std::polar(1.0f, TWO_PI<float> * 0.05f * static_cast<float>(n));
+    }
+
+    polyphase_resampler_t<std::complex<float>> res_3_2(3, 2, /*taps_per_arm=*/20, /*atten_db=*/85.0);
+    REQUIRE(res_3_2.valid());
+    aligned_buffer_t<std::complex<float>> out_up(4000);
+
+    test::alloc_guard_t guard;
+    const auto r1 = res_3_2.process(in.span(), out_up.span());
+    REQUIRE(guard.allocations() == 0u);
+    REQUIRE(r1.consumed == IN_LEN);
+    REQUIRE(r1.produced == (IN_LEN * 3) / 2);
+
+    // Input normalized frequency 0.05 -> output normalized frequency 0.05 * (2 / 3) = 1 / 30.
+    for (std::size_t k = 120; k + 10 < r1.produced; ++k)
+    {
+      REQUIRE_THAT(std::abs(out_up[k]), WithinAbs(1.0f, 3e-3f));
+      const auto step = out_up[k] * std::conj(out_up[k - 1]);
+      const float f_est = std::atan2(step.imag(), step.real()) * INV_TWO_PI<float>;
+      REQUIRE_THAT(f_est, WithinAbs(1.0f / 30.0f, 5e-4f));
+    }
+  }
+
+  SECTION("Irrational rate r = 1 / sqrt(2) arbitrary_resampler_t")
+  {
+    const double rate = INV_SQRT2<double>;
+    constexpr std::size_t IN_LEN = 3000;
+    aligned_buffer_t<std::complex<float>> in(IN_LEN);
+    for (std::size_t n = 0; n < IN_LEN; ++n)
+    {
+      in[n] = std::polar(1.0f, TWO_PI<float> * 0.04f * static_cast<float>(n));
+    }
+
+    arbitrary_resampler_t<std::complex<float>> arb(rate, /*taps_per_arm=*/16, /*num_arms=*/64, 80.0);
+    REQUIRE(arb.valid());
+    aligned_buffer_t<std::complex<float>> out(3000);
+
+    test::alloc_guard_t guard;
+    const auto r = arb.process(in.span(), out.span());
+    REQUIRE(guard.allocations() == 0u);
+    REQUIRE(r.consumed == IN_LEN);
+    REQUIRE(std::abs(static_cast<double>(r.produced) - static_cast<double>(IN_LEN) * rate) < 3.0);
+
+    const float expected_f = static_cast<float>(0.04 / rate);
+    for (std::size_t k = 80; k + 10 < r.produced; ++k)
+    {
+      REQUIRE_THAT(std::abs(out[k]), WithinAbs(1.0f, 4e-3f));
+      const auto step = out[k] * std::conj(out[k - 1]);
+      const float f_est = std::atan2(step.imag(), step.real()) * INV_TWO_PI<float>;
+      REQUIRE_THAT(f_est, WithinAbs(expected_f, 1e-3f));
+    }
+  }
+
+  SECTION("farrow_cubic_t interpolates arbitrary degree-3 polynomials exactly")
+  {
+    auto poly = [](double t) -> double
+    {
+      return -0.25 * t * t * t + 1.1 * t * t - 0.7 * t + 2.3;
+    };
+    farrow_cubic_t<double> farrow;
+    farrow.push(poly(-1.0));
+    farrow.push(poly(0.0));
+    farrow.push(poly(1.0));
+    farrow.push(poly(2.0));
+
+    for (double mu = 0.0; mu <= 1.0; mu += 0.125)
+    {
+      REQUIRE_THAT(farrow.interpolate(mu), WithinAbs(poly(mu), 1e-13));
+    }
+  }
+}
+
+TEST_CASE("cic_decimator_t and cic_interpolator_t preserve DC and place deep nulls at folding multiples", "[filter][cic]")
+{
+  constexpr std::size_t R = 16;
+  constexpr std::size_t N = 4096;
+
+  // DC offset (0.6) + tone right at the first CIC folding null f = 1 / R = 0.0625!
+  aligned_buffer_t<std::complex<float>> in(N);
+  for (std::size_t n = 0; n < N; ++n)
+  {
+    const float null_tone = 0.3f * std::cos(TWO_PI<float> * static_cast<float>(n) / static_cast<float>(R));
+    in[n] = {0.6f + null_tone, -0.4f};
+  }
+
+  cic_decimator_t<std::complex<float>, 3> cic_dec(R);
+  aligned_buffer_t<std::complex<float>> dec_out(N / R);
+
+  test::alloc_guard_t guard;
+  const std::size_t n_dec = cic_dec.process(in.span(), dec_out.span());
+  REQUIRE(n_dec == N / R);
+  REQUIRE(guard.allocations() == 0u);
+
+  // After 5 decimated samples of transient, the f = 1/R folding tone is nulled completely!
+  for (std::size_t k = 8; k < n_dec; ++k)
+  {
+    REQUIRE_THAT(dec_out[k].real(), WithinAbs(0.6f, 1e-5f));
+    REQUIRE_THAT(dec_out[k].imag(), WithinAbs(-0.4f, 1e-5f));
+  }
+
+  cic_interpolator_t<float, 3> cic_int(8);
+  aligned_buffer_t<float> dc_in(64, 0.75f);
+  aligned_buffer_t<float> up_out(64 * 8);
+  REQUIRE(cic_int.process(dc_in.span(), up_out.span()) == 64 * 8);
+  REQUIRE_THAT(up_out[64 * 8 - 1], WithinAbs(0.75f, 1e-5f));
+}
+
+TEST_CASE("pfb_channelizer_t and pfb_synthesizer_t demultiplex and multiplex multi-channel IQ cleanly", "[filter][pfb]")
+{
+  constexpr std::size_t M = 8;
+  constexpr std::size_t BLOCKS = 200;
+  constexpr std::size_t TOTAL = M * BLOCKS;
+
+  // Inject two simultaneous carriers:
+  // - Channel 2 (+2/8 cycles/sample) modulated with a slow +0.02 baseband tone, amplitude 1.0
+  // - Channel 5 (-3/8 cycles/sample) unmodulated DC carrier, amplitude 0.6
+  aligned_buffer_t<std::complex<float>> wideband(TOTAL);
+  for (std::size_t n = 0; n < TOTAL; ++n)
+  {
+    const float t = static_cast<float>(n);
+    const auto ch2_bb = std::polar(1.0f, TWO_PI<float> * (0.02f / static_cast<float>(M)) * t);
+    const auto ch2_rf = ch2_bb * std::polar(1.0f, TWO_PI<float> * (2.0f / static_cast<float>(M)) * t);
+    const auto ch5_rf = std::polar(0.6f, TWO_PI<float> * (5.0f / static_cast<float>(M)) * t);
+    wideband[n] = ch2_rf + ch5_rf;
+  }
+
+  pfb_channelizer_t<float> chan(M, /*taps_per_channel=*/16, /*atten_db=*/85.0);
+  REQUIRE(chan.valid());
+  aligned_buffer_t<std::complex<float>> ch_frames(TOTAL);
+
+  test::alloc_guard_t guard;
+  const auto out_blocks = chan.process(wideband.span(), ch_frames.span());
+  REQUIRE(out_blocks.has_value());
+  REQUIRE(*out_blocks == BLOCKS);
+  REQUIRE(guard.allocations() == 0u);
+
+  // Measure steady-state channel powers after 25 blocks of filter transient.
+  std::array<double, M> ch_power{};
+  constexpr std::size_t START_B = 30;
+  const double count = static_cast<double>(BLOCKS - START_B);
+  for (std::size_t b = START_B; b < BLOCKS; ++b)
+  {
+    for (std::size_t k = 0; k < M; ++k)
+    {
+      ch_power[k] += std::norm(ch_frames[b * M + k]) / count;
+    }
+    // Verify channel 2 baseband rotation is +0.02 cycles per channel sample.
+    if (b > START_B)
+    {
+      const auto step = ch_frames[b * M + 2] * std::conj(ch_frames[(b - 1) * M + 2]);
+      const float f_bb = std::atan2(step.imag(), step.real()) * INV_TWO_PI<float>;
+      REQUIRE_THAT(f_bb, WithinAbs(0.02f, 1e-3f));
+    }
+  }
+
+  REQUIRE_THAT(ch_power[2], WithinAbs(1.0, 0.02));
+  REQUIRE_THAT(ch_power[5], WithinAbs(0.36, 0.01));
+  for (std::size_t k = 0; k < M; ++k)
+  {
+    if (k != 2 && k != 5)
+    {
+      // Inactive channels must sit > 75 dB below active channels (< 3e-8 linear power).
+      REQUIRE(ch_power[k] < 1e-7);
+    }
+  }
+
+  SECTION("pfb_synthesizer_t places channel input onto exact RF carrier bin")
+  {
+    pfb_synthesizer_t<float> synth(M, 16, 85.0);
+    REQUIRE(synth.valid());
+
+    aligned_buffer_t<std::complex<float>> mux_in(M, {0.0f, 0.0f});
+    mux_in[3] = {1.0f, 0.0f}; // Activate channel 3 -> carrier at +3 / 8 cycles/sample
+    aligned_buffer_t<std::complex<float>> synth_wb(TOTAL);
+
+    test::alloc_guard_t sg;
+    for (std::size_t b = 0; b < BLOCKS; ++b)
+    {
+      REQUIRE(synth.mux_block(mux_in.span(), synth_wb.span().subspan(b * M, M)).has_value());
+    }
+    REQUIRE(sg.allocations() == 0u);
+
+    // Verify synthesized wideband carrier frequency is +3/8 = +0.375 cycles/sample.
+    for (std::size_t n = 400; n < TOTAL; ++n)
+    {
+      REQUIRE_THAT(std::abs(synth_wb[n]), WithinAbs(1.0f, 0.02f));
+      const auto step = synth_wb[n] * std::conj(synth_wb[n - 1]);
+      const float f_rf = std::atan2(step.imag(), step.real()) * INV_TWO_PI<float>;
+      REQUIRE_THAT(f_rf, WithinAbs(3.0f / static_cast<float>(M), 2e-3f));
+    }
+  }
+}

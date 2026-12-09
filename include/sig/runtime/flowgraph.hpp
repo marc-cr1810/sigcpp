@@ -1,0 +1,594 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "sig/core/config.hpp"
+
+#if SIG_HOSTED
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include "sig/core/error.hpp"
+#include "sig/pipe/concepts.hpp"
+#include "sig/runtime/stream_tags.hpp"
+#include "sig/runtime/vm_ring_buffer.hpp"
+
+namespace sig
+{
+
+enum class work_status_e : uint8_t
+{
+  progressed = 0,
+  idle,
+  done,
+};
+
+// Typed lock-free stream edge pairing a double-mapped virtual sample ring buffer
+// (`vm_ring_buffer_t<T>`) with a zero-allocation `tag_ring_t` metadata sideband
+// and an atomic end-of-stream (`closed`) latch.
+template <typename T, std::size_t TagCapacity = 512>
+class channel_t
+{
+public:
+  class writer_t
+  {
+  public:
+    writer_t() noexcept = default;
+
+    explicit writer_t(channel_t* ch) noexcept : m_ch(ch)
+    {
+    }
+
+    [[nodiscard]] auto valid() const noexcept -> bool
+    {
+      return m_ch != nullptr && m_ch->valid();
+    }
+
+    [[nodiscard]] auto write_span() noexcept -> std::span<T>
+    {
+      return m_ch != nullptr ? m_ch->m_ring.write_span() : std::span<T>{};
+    }
+
+    [[nodiscard]] auto write_offset() const noexcept -> uint64_t
+    {
+      return m_ch != nullptr ? m_ch->m_ring.write_offset() : 0ULL;
+    }
+
+    auto push_tag(const stream_tag_t& tag) noexcept -> bool
+    {
+      return m_ch != nullptr && m_ch->m_tags.push(tag);
+    }
+
+    // Attach a tag at `write_offset() + relative_offset` inside the current `write_span()`.
+    auto push_relative_tag(uint64_t relative_offset, stream_tag_t tag) noexcept -> bool
+    {
+      if (m_ch == nullptr)
+      {
+        return false;
+      }
+      tag.offset = m_ch->m_ring.write_offset() + relative_offset;
+      return m_ch->m_tags.push(tag);
+    }
+
+    auto commit(std::size_t count) noexcept -> void
+    {
+      if (m_ch != nullptr)
+      {
+        m_ch->m_ring.commit_write(count);
+      }
+    }
+
+    auto close() noexcept -> void
+    {
+      if (m_ch != nullptr)
+      {
+        m_ch->close();
+      }
+    }
+
+    [[nodiscard]] auto is_closed() const noexcept -> bool
+    {
+      return m_ch == nullptr || m_ch->is_closed();
+    }
+
+  private:
+    channel_t* m_ch = nullptr;
+  };
+
+  class reader_t
+  {
+  public:
+    reader_t() noexcept = default;
+
+    reader_t(channel_t* ch, std::size_t reader_id) noexcept
+        : m_ch(ch),
+          m_reader_id(reader_id)
+    {
+    }
+
+    [[nodiscard]] auto valid() const noexcept -> bool
+    {
+      return m_ch != nullptr && m_ch->valid() && m_reader_id < m_ch->m_ring.num_readers();
+    }
+
+    [[nodiscard]] auto reader_id() const noexcept -> std::size_t
+    {
+      return m_reader_id;
+    }
+
+    [[nodiscard]] auto read_span() const noexcept -> std::span<const T>
+    {
+      return m_ch != nullptr ? m_ch->m_ring.read_span(m_reader_id) : std::span<const T>{};
+    }
+
+    [[nodiscard]] auto read_offset() const noexcept -> uint64_t
+    {
+      return m_ch != nullptr ? m_ch->m_ring.read_offset(m_reader_id) : 0ULL;
+    }
+
+    // Query stream tags falling in `[read_offset(), read_offset() + window_len)`.
+    [[nodiscard]] auto read_tags(std::size_t window_len, std::span<stream_tag_t> out) const noexcept -> std::size_t
+    {
+      if (m_ch == nullptr || window_len == 0)
+      {
+        return 0;
+      }
+      const uint64_t r0 = m_ch->m_ring.read_offset(m_reader_id);
+      return m_ch->m_tags.query_range(r0, r0 + window_len, out);
+    }
+
+    auto commit(std::size_t count) noexcept -> void
+    {
+      if (m_ch != nullptr && count > 0)
+      {
+        m_ch->m_ring.commit_read(count, m_reader_id);
+        m_ch->m_tags.prune_before(m_ch->m_ring.min_read_offset());
+      }
+    }
+
+    [[nodiscard]] auto is_closed() const noexcept -> bool
+    {
+      return m_ch == nullptr || m_ch->is_closed();
+    }
+
+    // True when upstream closed the channel AND all buffered samples have been read.
+    [[nodiscard]] auto eof() const noexcept -> bool
+    {
+      if (m_ch == nullptr)
+      {
+        return true;
+      }
+      // Check closed BEFORE read_span() so samples published right before close() are never missed!
+      const bool closed = m_ch->is_closed();
+      if (!closed)
+      {
+        return false;
+      }
+      return m_ch->m_ring.read_span(m_reader_id).empty();
+    }
+
+  private:
+    channel_t* m_ch = nullptr;
+    std::size_t m_reader_id = 0;
+  };
+
+  channel_t() noexcept = default;
+
+  explicit channel_t(std::size_t min_capacity_elements, std::size_t num_readers = 1) noexcept
+  {
+    (void)configure(min_capacity_elements, num_readers);
+  }
+
+  [[nodiscard]] auto configure(
+      std::size_t min_capacity_elements,
+      std::size_t num_readers = 1) noexcept -> result_t<void>
+  {
+    m_closed.store(false, std::memory_order_relaxed);
+    m_tags.reset();
+    return m_ring.configure(min_capacity_elements, num_readers);
+  }
+
+  [[nodiscard]] auto add_reader() noexcept -> result_t<reader_t>
+  {
+    const auto id = m_ring.add_reader();
+    if (!id)
+    {
+      return std::unexpected(id.error());
+    }
+    return reader_t{this, *id};
+  }
+
+  auto reset() noexcept -> void
+  {
+    m_closed.store(false, std::memory_order_relaxed);
+    m_ring.reset();
+    m_tags.reset();
+  }
+
+  [[nodiscard]] auto valid() const noexcept -> bool
+  {
+    return m_ring.valid();
+  }
+
+  [[nodiscard]] auto capacity() const noexcept -> std::size_t
+  {
+    return m_ring.capacity();
+  }
+
+  [[nodiscard]] auto writer() noexcept -> writer_t
+  {
+    return writer_t{this};
+  }
+
+  [[nodiscard]] auto reader(std::size_t reader_id = 0) noexcept -> reader_t
+  {
+    return reader_t{this, reader_id};
+  }
+
+  auto close() noexcept -> void
+  {
+    m_closed.store(true, std::memory_order_release);
+  }
+
+  [[nodiscard]] auto is_closed() const noexcept -> bool
+  {
+    return m_closed.load(std::memory_order_acquire);
+  }
+
+private:
+  vm_ring_buffer_t<T> m_ring;
+  tag_ring_t<TagCapacity> m_tags;
+  alignas(CACHE_LINE_BYTES) std::atomic<bool> m_closed{false};
+};
+
+// Layer 3 Streaming Flowgraph Runner.
+//
+// Executes arbitrary topologies of source, DSP/pipeline, fan-out (`1 -> N`),
+// combiner (`N -> 1`), and sink nodes connected via `channel_t<T>` double-mapped
+// virtual ring buffers. Supports both deterministic single-threaded execution
+// (`run_until_done()`, ideal for reproducible simulations and tests) and
+// lock-free multi-threaded execution (`start()` / `wait()` / `run_threaded()`).
+class flowgraph_t
+{
+public:
+  using work_fn_t = std::move_only_function<auto() noexcept -> work_status_e>;
+
+  flowgraph_t() = default;
+
+  ~flowgraph_t() noexcept
+  {
+    stop_and_join();
+  }
+
+  flowgraph_t(const flowgraph_t&) = delete;
+  auto operator=(const flowgraph_t&) -> flowgraph_t& = delete;
+
+  [[nodiscard]] auto num_nodes() const noexcept -> std::size_t
+  {
+    return m_nodes.size();
+  }
+
+  auto add_node(std::string_view name, work_fn_t fn) -> std::size_t
+  {
+    const std::size_t idx = m_nodes.size();
+    auto node = std::make_unique<node_t>();
+    node->name = std::string{name};
+    node->work = std::move(fn);
+    m_nodes.push_back(std::move(node));
+    return idx;
+  }
+
+  // Register a source node: `produce_fn(writer_t& out) -> bool` returns `true` while
+  // more samples remain to be generated, or `false` when finished (automatically closing `out`).
+  template <typename OutT, std::size_t TagCap, typename Fn>
+  auto add_source(
+      std::string_view name,
+      typename channel_t<OutT, TagCap>::writer_t out,
+      Fn&& produce_fn) -> std::size_t
+  {
+    return add_node(
+        name,
+        [out, fn = std::forward<Fn>(produce_fn)]() mutable noexcept -> work_status_e
+        {
+          if (out.is_closed())
+          {
+            return work_status_e::done;
+          }
+          const uint64_t before = out.write_offset();
+          const bool keep_going = fn(out);
+          const uint64_t after = out.write_offset();
+          if (!keep_going)
+          {
+            out.close();
+            return work_status_e::done;
+          }
+          return (after > before) ? work_status_e::progressed : work_status_e::idle;
+        });
+  }
+
+  // Register any Layer 1 DSP block or Layer 2 fused `pipe_chain_t` (`a | b | c`)
+  // as a zero-copy streaming node executing directly from `in.read_span()` into
+  // `out.write_span()`, propagating stream tags scaled by `interp_l / decim_m`.
+  template <typename InT, typename OutT, std::size_t InTagCap, std::size_t OutTagCap, typename StageT>
+  auto add_stage(
+      std::string_view name,
+      typename channel_t<InT, InTagCap>::reader_t in,
+      typename channel_t<OutT, OutTagCap>::writer_t out,
+      StageT&& stage,
+      std::size_t interp_l = 1,
+      std::size_t decim_m = 1,
+      std::size_t max_chunk_samples = 16384) -> std::size_t
+  {
+    return add_node(
+        name,
+        [in, out, st = std::forward<StageT>(stage), interp_l, decim_m, max_chunk_samples]() mutable noexcept -> work_status_e
+        {
+          if (out.is_closed())
+          {
+            return work_status_e::done;
+          }
+
+          const bool upstream_closed = in.is_closed();
+          auto r_span = in.read_span();
+          if (r_span.empty())
+          {
+            if (upstream_closed)
+            {
+              out.close();
+              return work_status_e::done;
+            }
+            return work_status_e::idle;
+          }
+
+          auto w_span = out.write_span();
+          if (w_span.empty())
+          {
+            return work_status_e::idle;
+          }
+
+          if (r_span.size() > max_chunk_samples)
+          {
+            r_span = r_span.first(max_chunk_samples);
+          }
+          if (w_span.size() > max_chunk_samples)
+          {
+            w_span = w_span.first(max_chunk_samples);
+          }
+
+          const uint64_t in_base = in.read_offset();
+          const uint64_t out_base = out.write_offset();
+
+          const pipe_io_t io = detail::invoke_stage<InT, OutT>(st, r_span, w_span);
+          if (io.consumed == 0 && io.produced == 0)
+          {
+            if (upstream_closed && in.read_span().size() <= r_span.size())
+            {
+              // Remaining fractional tail is smaller than one decimation/resampler block.
+              in.commit(r_span.size());
+              out.close();
+              return work_status_e::done;
+            }
+            return work_status_e::idle;
+          }
+
+          if (io.consumed > 0)
+          {
+            std::array<stream_tag_t, 32> tag_buf{};
+            const std::size_t n_tags = in.read_tags(io.consumed, tag_buf);
+            for (std::size_t k = 0; k < n_tags; ++k)
+            {
+              stream_tag_t fwd = tag_buf[k];
+              const uint64_t rel_in = fwd.offset - in_base;
+              const uint64_t rel_out = (decim_m > 0)
+                                           ? ((rel_in * static_cast<uint64_t>(interp_l)) / static_cast<uint64_t>(decim_m))
+                                           : rel_in;
+              fwd.offset = out_base + rel_out;
+              (void)out.push_tag(fwd);
+            }
+            in.commit(io.consumed);
+          }
+
+          if (io.produced > 0)
+          {
+            out.commit(io.produced);
+          }
+
+          if (in.eof())
+          {
+            out.close();
+            return work_status_e::done;
+          }
+          return work_status_e::progressed;
+        });
+  }
+
+  // Register a sink node: `consume_fn(reader_t& in)` reads and commits samples/tags from `in`.
+  template <typename InT, std::size_t TagCap, typename Fn>
+  auto add_sink(
+      std::string_view name,
+      typename channel_t<InT, TagCap>::reader_t in,
+      Fn&& consume_fn) -> std::size_t
+  {
+    return add_node(
+        name,
+        [in, fn = std::forward<Fn>(consume_fn)]() mutable noexcept -> work_status_e
+        {
+          if (in.eof())
+          {
+            return work_status_e::done;
+          }
+          const auto avail = in.read_span();
+          if (avail.empty())
+          {
+            return in.eof() ? work_status_e::done : work_status_e::idle;
+          }
+          const uint64_t before = in.read_offset();
+          fn(in);
+          const uint64_t after = in.read_offset();
+          if (in.eof())
+          {
+            return work_status_e::done;
+          }
+          return (after > before) ? work_status_e::progressed : work_status_e::idle;
+        });
+  }
+
+  // Deterministic single-threaded round-robin execution until all nodes finish.
+  [[nodiscard]] auto run_until_done(std::size_t max_idle_sweeps = 100000) noexcept -> result_t<void>
+  {
+    for (auto& n : m_nodes)
+    {
+      n->done.store(false, std::memory_order_relaxed);
+    }
+
+    std::size_t idle_sweeps = 0;
+    while (true)
+    {
+      bool all_done = true;
+      bool any_progressed = false;
+
+      for (auto& n : m_nodes)
+      {
+        if (n->done.load(std::memory_order_relaxed))
+        {
+          continue;
+        }
+        all_done = false;
+        const work_status_e st = n->work();
+        if (st == work_status_e::done)
+        {
+          n->done.store(true, std::memory_order_relaxed);
+          any_progressed = true;
+        }
+        else if (st == work_status_e::progressed)
+        {
+          any_progressed = true;
+        }
+      }
+
+      if (all_done)
+      {
+        return {};
+      }
+
+      if (any_progressed)
+      {
+        idle_sweeps = 0;
+      }
+      else
+      {
+        ++idle_sweeps;
+        if (idle_sweeps > max_idle_sweeps)
+        {
+          return std::unexpected(error_e::not_converged);
+        }
+      }
+    }
+  }
+
+  // Spawn one worker `std::jthread` per node.
+  auto start() -> void
+  {
+    stop_and_join();
+    m_stop_requested.store(false, std::memory_order_relaxed);
+    m_threads.reserve(m_nodes.size());
+
+    for (auto& node_ptr : m_nodes)
+    {
+      node_t* raw = node_ptr.get();
+      raw->done.store(false, std::memory_order_relaxed);
+
+      m_threads.emplace_back(
+          [this, raw](std::stop_token stoken) noexcept
+          {
+            std::size_t idle_spins = 0;
+            while (!stoken.stop_requested() && !m_stop_requested.load(std::memory_order_acquire))
+            {
+              const work_status_e status = raw->work();
+              if (status == work_status_e::done)
+              {
+                raw->done.store(true, std::memory_order_release);
+                break;
+              }
+              if (status == work_status_e::progressed)
+              {
+                idle_spins = 0;
+                continue;
+              }
+
+              ++idle_spins;
+              if (idle_spins < 64)
+              {
+                std::this_thread::yield();
+              }
+              else
+              {
+                std::this_thread::sleep_for(std::chrono::microseconds{25});
+              }
+            }
+          });
+    }
+  }
+
+  auto request_stop() noexcept -> void
+  {
+    m_stop_requested.store(true, std::memory_order_release);
+    for (auto& th : m_threads)
+    {
+      (void)th.request_stop();
+    }
+  }
+
+  auto wait() noexcept -> void
+  {
+    for (auto& th : m_threads)
+    {
+      if (th.joinable())
+      {
+        th.join();
+      }
+    }
+    m_threads.clear();
+  }
+
+  auto stop_and_join() noexcept -> void
+  {
+    request_stop();
+    wait();
+  }
+
+  auto run_threaded() -> void
+  {
+    start();
+    wait();
+  }
+
+private:
+  struct node_t
+  {
+    std::string name;
+    work_fn_t work;
+    std::atomic<bool> done{false};
+  };
+
+  std::vector<std::unique_ptr<node_t>> m_nodes;
+  std::vector<std::jthread> m_threads;
+  std::atomic<bool> m_stop_requested{false};
+};
+
+} // namespace sig
+
+#endif // SIG_HOSTED

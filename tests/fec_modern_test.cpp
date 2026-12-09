@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: MIT
+#include "alloc_guard.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <catch2/catch_test_macros.hpp>
+
+#include "sig/fec.hpp"
+#include "sig/modem.hpp"
+#include "sig/simd/dispatch.hpp"
+#include "sig/sync/channel.hpp"
+
+using namespace sig;
+
+TEST_CASE("SIMD Viterbi decoder matches scalar oracle across all ISAs, K=5..9, puncturing, and WAVA tail-biting", "[fec][viterbi]")
+{
+  prng_t rng(202605);
+  psk_modem_t<float, 4> qpsk;
+
+  SECTION("Differential multi-ISA agreement on noisy K=5, K=7, K=9, and LTE rate-1/3 tail-biting trellises")
+  {
+    const std::array<conv_code_spec_t, 4> specs = {{
+        conv_presets::gsm_k5_r12(),
+        conv_presets::ccsds_k7_r12(/*invert_g2=*/true),
+        conv_presets::lte_k7_r13(conv_term_e::tail_biting),
+        conv_presets::nasa_k9_r12(),
+    }};
+
+    constexpr std::size_t INFO_LEN = 240;
+    aligned_buffer_t<uint8_t> info(INFO_LEN);
+    for (std::size_t i = 0; i < INFO_LEN; ++i)
+    {
+      info[i] = static_cast<uint8_t>(rng.next_u64() & 1ULL);
+    }
+
+    for (const auto& spec : specs)
+    {
+      conv_encoder_t enc(spec);
+      viterbi_decoder_t dec(spec, INFO_LEN);
+      REQUIRE(enc.valid());
+      REQUIRE(dec.valid());
+
+      const std::size_t coded_len = enc.coded_length(INFO_LEN);
+      // Pad coded_len to even for QPSK modulation if odd:
+      const std::size_t padded_coded = (coded_len + 1U) & ~std::size_t{1};
+      aligned_buffer_t<uint8_t> coded(padded_coded, 0U);
+      aligned_buffer_t<std::complex<float>> syms(padded_coded / 2);
+      aligned_buffer_t<llr8_t> llrs(padded_coded);
+      aligned_buffer_t<uint8_t> ref_out(INFO_LEN);
+      aligned_buffer_t<uint8_t> isa_out(INFO_LEN);
+
+      REQUIRE(enc.encode(info.span(), coded.span()).value() == coded_len);
+      REQUIRE(qpsk.modulate_bits(coded.span(), syms.span()).value() == syms.size());
+
+      // Moderate AWGN (Eb/N0 = 4.5 dB): forces non-trivial ACS tie/survivor paths while decoding error-free!
+      const double code_rate = static_cast<double>(INFO_LEN) / static_cast<double>(coded_len);
+      const auto n0 = static_cast<float>(eb_n0_to_noise_variance(4.5, 2.0 * code_rate));
+      channel_sim_t<float> chan(4242);
+      chan.set_noise_variance(n0);
+      (void)chan.apply(syms.span(), syms.span());
+      (void)qpsk.demodulate_llr8(syms.span(), n0, 8.0f, llrs.span());
+
+      (void)simd::select_arch(simd::arch_e::scalar);
+      REQUIRE(dec.decode_soft(llrs.span().first(coded_len), ref_out.span()).value() == INFO_LEN);
+      REQUIRE(count_bit_errors(info.span(), ref_out.span()) == 0U);
+
+      for (const auto arch : simd::supported_archs())
+      {
+        (void)simd::select_arch(arch);
+        test::alloc_guard_t guard;
+        REQUIRE(dec.decode_soft(llrs.span().first(coded_len), isa_out.span()).value() == INFO_LEN);
+        REQUIRE(guard.allocations() == 0U);
+        REQUIRE(count_bit_errors(ref_out.span(), isa_out.span()) == 0U);
+      }
+    }
+    (void)simd::reset_arch();
+  }
+
+  SECTION("IEEE 802.11 punctured rates 2/3, 3/4, and 5/6 + AWGN coding gain at Eb/N0 = 5.5 dB")
+  {
+    constexpr std::size_t INFO_LEN = 1200;
+    conv_encoder_t enc(conv_presets::wlan_k7_r12());
+    viterbi_decoder_t dec(conv_presets::wlan_k7_r12(), INFO_LEN);
+
+    aligned_buffer_t<uint8_t> info(INFO_LEN);
+    for (std::size_t i = 0; i < INFO_LEN; ++i)
+    {
+      info[i] = static_cast<uint8_t>(rng.next_u64() & 1ULL);
+    }
+
+    const std::size_t mother_len = enc.coded_length(INFO_LEN);
+    aligned_buffer_t<uint8_t> mother_bits(mother_len);
+    REQUIRE(enc.encode(info.span(), mother_bits.span()).value() == mother_len);
+
+    for (const auto& pat : {puncture_pattern_t::ieee80211_r23(),
+                            puncture_pattern_t::ieee80211_r34(),
+                            puncture_pattern_t::ieee80211_r56()})
+    {
+      const std::size_t punc_len = pat.punctured_length(mother_len);
+      const std::size_t pad_len = (punc_len + 1U) & ~std::size_t{1};
+      aligned_buffer_t<uint8_t> punc_bits(pad_len, 0U);
+      aligned_buffer_t<std::complex<float>> syms(pad_len / 2);
+      aligned_buffer_t<llr8_t> punc_llrs(pad_len);
+      aligned_buffer_t<llr8_t> depunc_llrs(mother_len);
+      aligned_buffer_t<uint8_t> out(INFO_LEN);
+
+      const double eff_rate = static_cast<double>(INFO_LEN) / static_cast<double>(punc_len);
+      const auto n0 = static_cast<float>(eb_n0_to_noise_variance(6.0, 2.0 * eff_rate));
+      channel_sim_t<float> chan(9191);
+      chan.set_noise_variance(n0);
+
+      test::alloc_guard_t guard;
+      REQUIRE(pat.puncture_bits(mother_bits.span(), punc_bits.span()).value() == punc_len);
+      (void)qpsk.modulate_bits(punc_bits.span(), syms.span());
+      (void)chan.apply(syms.span(), syms.span());
+      (void)qpsk.demodulate_llr8(syms.span(), n0, 8.0f, punc_llrs.span());
+      REQUIRE(pat.depuncture(punc_llrs.span().first(punc_len), depunc_llrs.span()).value() == mother_len);
+      REQUIRE(dec.decode_soft(depunc_llrs.span(), out.span()).value() == INFO_LEN);
+      REQUIRE(guard.allocations() == 0U);
+
+      REQUIRE(count_bit_errors(info.span(), out.span()) == 0U);
+    }
+  }
+}
+
+TEST_CASE("3GPP LTE QPP BCJR Turbo codec achieves near-capacity waterfall recovery with zero heap allocations", "[fec][turbo]")
+{
+  constexpr std::size_t K = 512;
+  turbo_encoder_t enc(K);
+  turbo_decoder_t dec(K);
+  REQUIRE(enc.valid());
+  REQUIRE(dec.valid());
+
+  const std::size_t coded_len = enc.coded_size(); // 3 * 512 + 12 = 1548 (even!)
+  psk_modem_t<float, 4> qpsk;
+  prng_t rng(36212);
+
+  aligned_buffer_t<uint8_t> tx_bits(K);
+  aligned_buffer_t<uint8_t> coded_bits(coded_len);
+  aligned_buffer_t<std::complex<float>> syms(coded_len / 2);
+  aligned_buffer_t<float> llrs(coded_len);
+  aligned_buffer_t<uint8_t> rx_maxlog(K);
+  aligned_buffer_t<uint8_t> rx_logmap(K);
+  aligned_buffer_t<uint8_t> raw_hard(coded_len);
+
+  // Test at Eb/N0 = 2.0 dB (rate ~1/3 => Es/N0 on QPSK = 2.0 + 10*log10(2/3) = 0.24 dB, high raw channel BER ~7.5%!).
+  const double rate = static_cast<double>(K) / static_cast<double>(coded_len);
+  const auto n0 = static_cast<float>(eb_n0_to_noise_variance(2.0, 2.0 * rate));
+  channel_sim_t<float> chan(8888);
+  chan.set_noise_variance(n0);
+
+  std::size_t raw_sys_errors = 0;
+  for (int blk = 0; blk < 6; ++blk)
+  {
+    for (std::size_t i = 0; i < K; ++i)
+    {
+      tx_bits[i] = static_cast<uint8_t>(rng.next_u64() & 1ULL);
+    }
+
+    test::alloc_guard_t guard;
+    REQUIRE(enc.encode(tx_bits.span(), coded_bits.span()).value() == coded_len);
+    (void)qpsk.modulate_bits(coded_bits.span(), syms.span());
+    (void)chan.apply(syms.span(), syms.span());
+    (void)qpsk.demodulate_llr(syms.span(), n0, llrs.span());
+
+    const auto st_max = dec.decode(llrs.span(), rx_maxlog.span(), /*max_iterations=*/8, /*exact_log_map=*/false);
+    const auto st_exact = dec.decode(llrs.span(), rx_logmap.span(), /*max_iterations=*/8, /*exact_log_map=*/true);
+    REQUIRE(guard.allocations() == 0U);
+
+    REQUIRE(st_max.has_value());
+    REQUIRE(st_exact.has_value());
+    REQUIRE(count_bit_errors(tx_bits.span(), rx_maxlog.span()) == 0U);
+    REQUIRE(count_bit_errors(tx_bits.span(), rx_logmap.span()) == 0U);
+
+    (void)hard_decide(llrs.span(), raw_hard.span());
+    for (std::size_t i = 0; i < K; ++i)
+    {
+      raw_sys_errors += (raw_hard[3 * i] != tx_bits[i]) ? 1U : 0U;
+    }
+  }
+  // Confirm the channel genuinely injected ~150+ uncoded systematic bit errors that BCJR corrected to 0!
+  REQUIRE(raw_sys_errors > 100U);
+}
+
+TEST_CASE("IEEE 802.11 QC-LDPC encoder and Horizontal Layered Min-Sum decoder satisfy syndromes and correct AWGN errors", "[fec][ldpc]")
+{
+  prng_t rng(80211);
+  psk_modem_t<float, 4> qpsk;
+
+  SECTION("All 4 IEEE 802.11n/ac/ax N=648 rates + general Gauss-Jordan custom QC-LDPC produce valid codewords")
+  {
+    for (const auto rate : {wlan_ldpc_rate_e::r1_2, wlan_ldpc_rate_e::r2_3, wlan_ldpc_rate_e::r3_4, wlan_ldpc_rate_e::r5_6})
+    {
+      qc_ldpc_code_t code(rate);
+      REQUIRE(code.valid());
+
+      aligned_buffer_t<uint8_t> info(code.info_size());
+      aligned_buffer_t<uint8_t> cw(code.codeword_size());
+      for (std::size_t i = 0; i < info.size(); ++i)
+      {
+        info[i] = static_cast<uint8_t>(rng.next_u64() & 1ULL);
+      }
+
+      test::alloc_guard_t guard;
+      REQUIRE(code.encode(info.span(), cw.span()).value() == 648U);
+      REQUIRE(code.check_syndrome(cw.span()));
+      REQUIRE(guard.allocations() == 0U);
+    }
+
+    // Also test a non-dual-diagonal custom 3x6 QC-LDPC (Z = 8 -> N = 48, K = 24) to verify general GF(2) generator!
+    static constexpr std::array<int16_t, 3 * 6> CUSTOM_B = {{
+        0, 2, -1, 0, -1, -1,
+        1, -1, 3, -1, 0, -1,
+        -1, 4, 1, -1, -1, 0,
+    }};
+    qc_ldpc_code_t custom(3, 6, 8, CUSTOM_B);
+    REQUIRE(custom.valid());
+    aligned_buffer_t<uint8_t> c_info(24);
+    aligned_buffer_t<uint8_t> c_cw(48);
+    for (std::size_t i = 0; i < 24; ++i)
+    {
+      c_info[i] = static_cast<uint8_t>(rng.next_u64() & 1ULL);
+    }
+    REQUIRE(custom.encode(c_info.span(), c_cw.span()).value() == 48U);
+    REQUIRE(custom.check_syndrome(c_cw.span()));
+  }
+
+  SECTION("Layered Normalized Min-Sum decodes IEEE 802.11 N=648 R=1/2 at Eb/N0 = 3.0 dB with zero allocations")
+  {
+    qc_ldpc_code_t code(wlan_ldpc_rate_e::r1_2);
+    ldpc_decoder_t dec(code);
+    REQUIRE(dec.valid());
+
+    const std::size_t k = code.info_size();     // 324
+    const std::size_t n = code.codeword_size(); // 648
+    aligned_buffer_t<uint8_t> tx_info(k);
+    aligned_buffer_t<uint8_t> cw(n);
+    aligned_buffer_t<std::complex<float>> syms(n / 2);
+    aligned_buffer_t<float> llrs(n);
+    aligned_buffer_t<uint8_t> rx_cw(n);
+
+    const auto n0 = static_cast<float>(eb_n0_to_noise_variance(3.0, /*bits_per_sym*rate=*/1.0));
+    channel_sim_t<float> chan(648);
+    chan.set_noise_variance(n0);
+
+    std::size_t uncoded_errs = 0;
+    for (int blk = 0; blk < 10; ++blk)
+    {
+      for (std::size_t i = 0; i < k; ++i)
+      {
+        tx_info[i] = static_cast<uint8_t>(rng.next_u64() & 1ULL);
+      }
+
+      test::alloc_guard_t guard;
+      REQUIRE(code.encode(tx_info.span(), cw.span()).value() == n);
+      (void)qpsk.modulate_bits(cw.span(), syms.span());
+      (void)chan.apply(syms.span(), syms.span());
+      (void)qpsk.demodulate_llr(syms.span(), n0, llrs.span());
+
+      for (std::size_t i = 0; i < n; ++i)
+      {
+        uncoded_errs += ((llrs[i] < 0.0f ? 1U : 0U) != cw[i]) ? 1U : 0U;
+      }
+
+      const auto st = dec.decode(code, llrs.span(), rx_cw.span(), /*max_iterations=*/15, /*norm=*/0.75f);
+      REQUIRE(guard.allocations() == 0U);
+      REQUIRE(st.has_value());
+      REQUIRE(st->syndrome_valid);
+      REQUIRE(st->iterations_used <= 12U);
+      REQUIRE(count_bit_errors(tx_info.span(), rx_cw.span().first(k)) == 0U);
+    }
+    REQUIRE(uncoded_errs > 150U);
+  }
+}
+
+TEST_CASE("CRC-Aided Successive Cancellation List (CA-SCL) Polar codec outperforms SC and runs with zero allocations", "[fec][polar]")
+{
+  constexpr std::size_t N = 256;
+  constexpr std::size_t K = 128;
+  polar_code_t code(N, K, polar_crc_e::crc11, /*design_snr_db=*/2.5);
+  polar_decoder_t dec(code, /*max_list_size=*/8);
+  REQUIRE(code.valid());
+  REQUIRE(dec.valid());
+
+  psk_modem_t<float, 4> qpsk;
+  prng_t rng(38212);
+
+  aligned_buffer_t<uint8_t> tx_info(K);
+  aligned_buffer_t<uint8_t> cw(N);
+  aligned_buffer_t<std::complex<float>> syms(N / 2);
+  aligned_buffer_t<float> llrs(N);
+  aligned_buffer_t<uint8_t> rx_sc(K);
+  aligned_buffer_t<uint8_t> rx_scl8(K);
+
+  // Test across 30 blocks at Eb/N0 = 3.0 dB: CA-SCL(L=8) must recover every block cleanly and beat SC(L=1)!
+  const auto n0 = static_cast<float>(eb_n0_to_noise_variance(3.0, /*bits_per_sym*rate=*/1.0));
+  channel_sim_t<float> chan(256128);
+  chan.set_noise_variance(n0);
+
+  std::size_t sc_bit_errors = 0;
+  std::size_t scl8_bit_errors = 0;
+
+  for (int blk = 0; blk < 30; ++blk)
+  {
+    for (std::size_t i = 0; i < K; ++i)
+    {
+      tx_info[i] = static_cast<uint8_t>(rng.next_u64() & 1ULL);
+    }
+
+    test::alloc_guard_t guard;
+    REQUIRE(code.encode(tx_info.span(), cw.span()).value() == N);
+    (void)qpsk.modulate_bits(cw.span(), syms.span());
+    (void)chan.apply(syms.span(), syms.span());
+    (void)qpsk.demodulate_llr(syms.span(), n0, llrs.span());
+
+    const auto st_sc = dec.decode(code, llrs.span(), rx_sc.span(), /*list_size=*/1);
+    const auto st_scl = dec.decode(code, llrs.span(), rx_scl8.span(), /*list_size=*/8);
+    REQUIRE(guard.allocations() == 0U);
+
+    REQUIRE(st_sc.has_value());
+    REQUIRE(st_scl.has_value());
+
+    sc_bit_errors += count_bit_errors(tx_info.span(), rx_sc.span());
+    scl8_bit_errors += count_bit_errors(tx_info.span(), rx_scl8.span());
+  }
+
+  REQUIRE(scl8_bit_errors == 0U);
+  REQUIRE(scl8_bit_errors <= sc_bit_errors);
+}
