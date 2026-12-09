@@ -417,3 +417,150 @@ TEST_CASE("fast_convolver_t matches direct time-domain FIR across arbitrary stre
     REQUIRE_THAT(y_full[n].imag(), WithinAbs(y_ref[n].imag(), 1e-4f));
   }
 }
+
+TEST_CASE("Many-transform execution matches a loop over single transforms", "[fft][many]")
+{
+  // `forward_many` exists for layout and convenience, not speed, so what has to
+  // hold is that it is indistinguishable from the caller's own loop -- bit for
+  // bit, not to a tolerance, since it runs the identical kernels.
+  SECTION("packed batches agree bit for bit, forward and inverse")
+  {
+    for (const std::size_t n : {1u, 2u, 7u, 8u, 15u, 16u, 56u, 64u, 97u, 128u, 1400u})
+    {
+      fft_plan_t<float> plan;
+      REQUIRE(plan.configure(n).has_value());
+      constexpr std::size_t COUNT = 5;
+
+      std::mt19937 rng(0x3A11u + static_cast<unsigned>(n));
+      std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+      aligned_buffer_t<std::complex<float>> in(n * COUNT);
+      for (std::size_t i = 0; i < in.size(); ++i)
+      {
+        in[i] = std::complex<float>{dist(rng), dist(rng)};
+      }
+
+      aligned_buffer_t<std::complex<float>> ref(n * COUNT);
+      aligned_buffer_t<std::complex<float>> many(n * COUNT);
+      for (const bool inv : {false, true})
+      {
+        for (std::size_t t = 0; t < COUNT; ++t)
+        {
+          const auto src = in.span().subspan(t * n, n);
+          const auto dst = ref.span().subspan(t * n, n);
+          REQUIRE((inv ? plan.inverse(src, dst) : plan.forward(src, dst)).has_value());
+        }
+        REQUIRE((inv ? plan.inverse_many(in.span(), many.span(), COUNT)
+                     : plan.forward_many(in.span(), many.span(), COUNT))
+                    .has_value());
+        for (std::size_t i = 0; i < n * COUNT; ++i)
+        {
+          REQUIRE(many[i] == ref[i]);
+        }
+      }
+    }
+  }
+
+  SECTION("strides let a batch live inside a wider buffer")
+  {
+    constexpr std::size_t N = 60;
+    constexpr std::size_t COUNT = 4;
+    constexpr std::size_t IN_STRIDE = 77;   // gaps between transforms
+    constexpr std::size_t OUT_STRIDE = 64;
+
+    fft_plan_t<float> plan;
+    REQUIRE(plan.configure(N).has_value());
+
+    std::mt19937 rng(0x5712u);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    aligned_buffer_t<std::complex<float>> in((COUNT - 1) * IN_STRIDE + N);
+    for (std::size_t i = 0; i < in.size(); ++i)
+    {
+      in[i] = std::complex<float>{dist(rng), dist(rng)};
+    }
+    aligned_buffer_t<std::complex<float>> out((COUNT - 1) * OUT_STRIDE + N);
+    const std::complex<float> fill{-7.0f, 3.0f};
+    std::fill_n(out.data(), out.size(), fill);
+
+    REQUIRE(plan.forward_many(in.span(), out.span(), COUNT, IN_STRIDE, OUT_STRIDE).has_value());
+
+    aligned_buffer_t<std::complex<float>> ref(N);
+    for (std::size_t t = 0; t < COUNT; ++t)
+    {
+      REQUIRE(plan.forward(in.span().subspan(t * IN_STRIDE, N), ref.span()).has_value());
+      for (std::size_t j = 0; j < N; ++j)
+      {
+        REQUIRE(out[t * OUT_STRIDE + j] == ref[j]);
+      }
+    }
+    // The gaps between output transforms must be untouched.
+    for (std::size_t t = 0; t + 1 < COUNT; ++t)
+    {
+      for (std::size_t j = N; j < OUT_STRIDE; ++j)
+      {
+        REQUIRE(out[t * OUT_STRIDE + j] == fill);
+      }
+    }
+  }
+
+  SECTION("a shared const plan serves a whole batch from one scratch span")
+  {
+    // Bluestein lengths need scratch; one span suffices for any number of
+    // transforms, because they run in sequence.
+    constexpr std::size_t N = 1009;
+    constexpr std::size_t COUNT = 3;
+    fft_plan_t<float> plan;
+    REQUIRE(plan.configure(N).has_value());
+    REQUIRE(plan.scratch_size() > 0U);
+
+    std::mt19937 rng(0x9001u);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    aligned_buffer_t<std::complex<float>> in(N * COUNT);
+    for (std::size_t i = 0; i < in.size(); ++i)
+    {
+      in[i] = std::complex<float>{dist(rng), dist(rng)};
+    }
+    aligned_buffer_t<std::complex<float>> scratch(plan.scratch_size());
+    aligned_buffer_t<std::complex<float>> many(N * COUNT);
+
+    const auto& cplan = plan;
+    REQUIRE(cplan.forward_many(in.span(), many.span(), scratch.span(), COUNT).has_value());
+
+    aligned_buffer_t<std::complex<float>> ref(N);
+    for (std::size_t t = 0; t < COUNT; ++t)
+    {
+      REQUIRE(cplan.forward(in.span().subspan(t * N, N), ref.span(), scratch.span()).has_value());
+      for (std::size_t j = 0; j < N; ++j)
+      {
+        REQUIRE(many[t * N + j] == ref[j]);
+      }
+    }
+
+    // One element short must be refused, not quietly produce garbage.
+    aligned_buffer_t<std::complex<float>> short_scratch(plan.scratch_size() - 1);
+    REQUIRE_FALSE(cplan.forward_many(in.span(), many.span(), short_scratch.span(), COUNT).has_value());
+  }
+
+  SECTION("argument checking")
+  {
+    constexpr std::size_t N = 64;
+    fft_plan_t<float> plan;
+    REQUIRE(plan.configure(N).has_value());
+    aligned_buffer_t<std::complex<float>> in(N * 4);
+    aligned_buffer_t<std::complex<float>> out(N * 4);
+
+    // Zero transforms is a no-op, not an error.
+    REQUIRE(plan.forward_many(in.span(), out.span(), 0).has_value());
+
+    // A stride shorter than the transform would overlap transforms.
+    REQUIRE_FALSE(plan.forward_many(in.span(), out.span(), 4, N - 1, 0).has_value());
+    REQUIRE_FALSE(plan.forward_many(in.span(), out.span(), 4, 0, N - 1).has_value());
+
+    // Buffers must hold the last transform, though not a full stride past it.
+    REQUIRE_FALSE(plan.forward_many(in.span().first(N * 3), out.span(), 4).has_value());
+    REQUIRE_FALSE(plan.forward_many(in.span(), out.span().first(N * 3), 4).has_value());
+    REQUIRE(plan.forward_many(in.span(), out.span(), 4, 0, 0).has_value());
+
+    fft_plan_t<float> unset;
+    REQUIRE_FALSE(unset.forward_many(in.span(), out.span(), 1).has_value());
+  }
+}

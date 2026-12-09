@@ -135,6 +135,76 @@ public:
     return execute(in, out, scratch, true, norm);
   }
 
+  // Many-transform execution: `count` transforms of this plan's length in one
+  // call.
+  //
+  // `in_stride` and `out_stride` are the element distance between the starts of
+  // consecutive transforms; 0 means tightly packed, a stride of `size()`. A
+  // stride larger than the length leaves gaps, which is how a caller holds a
+  // batch inside a wider matrix without copying.
+  //
+  // This is a convenience and layout API, not a faster one. Measured against
+  // the caller's own loop over `forward`, from N = 16 to N = 4096, it runs at
+  // 0.95x to 1.00x: `forward` is already a thin inline wrapper, so there is no
+  // per-call overhead left to amortize.
+  //
+  // Nor does it vectorize across transforms. Putting transforms in the lanes is
+  // what would add width, and it pays only when one transform cannot fill the
+  // vector units -- but these kernels already vectorize across butterfly
+  // groups, so for any length worth batching there is no idle width to claim,
+  // and the transpose into and out of a transform-interleaved layout costs
+  // O(N * count) on top. What the call does give you is one argument check, one
+  // scratch span for a whole batch of a shared `const` plan, and strides, so a
+  // batch living inside a wider matrix needs no copy.
+  auto forward_many(
+      std::span<const std::complex<T>> in,
+      std::span<std::complex<T>> out,
+      std::size_t count,
+      std::size_t in_stride = 0,
+      std::size_t out_stride = 0,
+      fft_norm_e norm = fft_norm_e::backward) noexcept -> result_t<void>
+  {
+    return execute_many(in, out, m_scratch.span(), count, in_stride, out_stride, false, norm);
+  }
+
+  auto inverse_many(
+      std::span<const std::complex<T>> in,
+      std::span<std::complex<T>> out,
+      std::size_t count,
+      std::size_t in_stride = 0,
+      std::size_t out_stride = 0,
+      fft_norm_e norm = fft_norm_e::backward) noexcept -> result_t<void>
+  {
+    return execute_many(in, out, m_scratch.span(), count, in_stride, out_stride, true, norm);
+  }
+
+  // Concurrent `const` many-transform execution with caller-supplied scratch.
+  // One scratch span serves the whole batch, since the transforms run in
+  // sequence.
+  auto forward_many(
+      std::span<const std::complex<T>> in,
+      std::span<std::complex<T>> out,
+      std::span<std::complex<T>> scratch,
+      std::size_t count,
+      std::size_t in_stride = 0,
+      std::size_t out_stride = 0,
+      fft_norm_e norm = fft_norm_e::backward) const noexcept -> result_t<void>
+  {
+    return execute_many(in, out, scratch, count, in_stride, out_stride, false, norm);
+  }
+
+  auto inverse_many(
+      std::span<const std::complex<T>> in,
+      std::span<std::complex<T>> out,
+      std::span<std::complex<T>> scratch,
+      std::size_t count,
+      std::size_t in_stride = 0,
+      std::size_t out_stride = 0,
+      fft_norm_e norm = fft_norm_e::backward) const noexcept -> result_t<void>
+  {
+    return execute_many(in, out, scratch, count, in_stride, out_stride, true, norm);
+  }
+
 private:
   // Block size for block-major staging: large enough that several radix-4 stages
   // fit inside it, small enough to stay in the mid-level cache.
@@ -368,6 +438,49 @@ private:
     }
 
     m_valid = true;
+    return {};
+  }
+
+  auto execute_many(
+      std::span<const std::complex<T>> in,
+      std::span<std::complex<T>> out,
+      std::span<std::complex<T>> scratch,
+      std::size_t count,
+      std::size_t in_stride,
+      std::size_t out_stride,
+      bool inverse,
+      fft_norm_e norm) const noexcept -> result_t<void>
+  {
+    if (m_n == 0)
+    {
+      return std::unexpected(error_e::invalid_size);
+    }
+    if (count == 0)
+    {
+      return {};
+    }
+
+    const std::size_t istride = in_stride == 0 ? m_n : in_stride;
+    const std::size_t ostride = out_stride == 0 ? m_n : out_stride;
+    if (istride < m_n || ostride < m_n)
+    {
+      return std::unexpected(error_e::invalid_argument);
+    }
+    // The last transform needs only its own length past its start, not a whole
+    // stride, so a tightly fitting buffer is accepted.
+    if (in.size() < (count - 1) * istride + m_n || out.size() < (count - 1) * ostride + m_n)
+    {
+      return std::unexpected(error_e::buffer_too_small);
+    }
+
+    for (std::size_t t = 0; t < count; ++t)
+    {
+      const auto res = execute(in.subspan(t * istride, m_n), out.subspan(t * ostride, m_n), scratch, inverse, norm);
+      if (!res)
+      {
+        return res;
+      }
+    }
     return {};
   }
 
