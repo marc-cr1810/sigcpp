@@ -324,6 +324,37 @@ template <real_sample_c T>
   return cx::sincos_double(rad);
 }
 
+// sin and cos of a phase held as a 32-bit turn count (2^32 = one turn), as a
+// phase accumulator keeps it. The quadrant is the top two bits after rounding,
+// so the reduction is exact integer arithmetic and the residual lies in
+// [-pi/4, pi/4]. The quadrant swap and signs are blends by exact 0/1 and +-1
+// factors -- a product by 0 or 1 and a sum with zero are exact, so they select
+// rather than compute -- with no branch and no float compare, which lets a loop
+// of these vectorize on every target with the same bits as the scalar call.
+[[nodiscard]] SIG_ALWAYS_INLINE constexpr auto sincos_turns32(uint32_t phase) noexcept -> sincos_t<float>
+{
+  constexpr float RAD_PER_LSB = static_cast<float>(TWO_PI<double> / 4294967296.0);
+  const uint32_t quad = (phase + (1U << 29)) >> 30;
+  const auto rem = static_cast<int32_t>(phase - (quad << 30));
+  const float r = static_cast<float>(rem) * RAD_PER_LSB;
+  const float r2 = r * r;
+  const float s = r + (r * r2) * (-0.16666667163372039795f + r2 * (0.00833333376795053482f + r2 * (-0.00019841270113829523f + r2 * 0.00000275573192239859f)));
+  const float c = 1.0f + r2 * (-0.5f + r2 * (0.04166666790843010000f + r2 * (-0.00138888892251998186f + r2 * 0.00002480158728947673f)));
+  const auto odd = static_cast<float>(static_cast<int32_t>(quad & 1U));
+  const auto sin_sign = 1.0f - static_cast<float>(static_cast<int32_t>(quad & 2U));
+  const auto cos_sign = 1.0f - static_cast<float>(static_cast<int32_t>((quad + 1U) & 2U));
+  const float even = 1.0f - odd;
+  return {(s * even + c * odd) * sin_sign, (c * even + s * odd) * cos_sign};
+}
+
+// A phase step given in 2^-32 turns, rounded to the accumulator's integer.
+// Through int64, so a step beyond half a turn (an over-deviated FM message)
+// wraps the way the phase itself does instead of overflowing.
+[[nodiscard]] SIG_ALWAYS_INLINE constexpr auto turns32_from_float(float lsbs) noexcept -> uint32_t
+{
+  return static_cast<uint32_t>(static_cast<int64_t>(lsbs >= 0.0f ? lsbs + 0.5f : lsbs - 0.5f));
+}
+
 template <real_sample_c T>
 [[nodiscard]] SIG_ALWAYS_INLINE constexpr auto fast_sin(T rad) noexcept -> T
 {

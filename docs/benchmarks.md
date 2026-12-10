@@ -92,6 +92,12 @@ The two AGC loops regulate different things. sigcpp's per-sample loop works in t
 | 16-QAM modulate / hard / soft | 99 / 592 / 2273 | 150 / 3038 / 7766 | 1.5× / 5.1× / 3.4× |
 | 64-QAM modulate / hard / soft | 141 / 312 / 4340 | 150 / 3838 / 10000 | 1.07× / 12× / 2.3× |
 | GMSK (h = 0.5, BT 0.3, 4 sps) modulate / demodulate | 1556 / 438 | 1468 / 1237 | **0.94×** / 2.8× |
+| Analog FM (k<sub>f</sub> 0.3) modulate / demodulate, per sample | 199 / 69 | 266 / 985 | 1.3× / 14× |
+
+The two FM implementations make different accuracy trade-offs:
+- **liquid's `freqmod`** looks up a 1024-entry table. Demodulated exactly, its output is off by 3.2e-3 of full scale.
+- **sigcpp's modulator** computes sin and cos from its integer phase, and its output is off by 1.0e-7.
+- **The demodulators** agree to 1.0e-6 on the same signal. liquid calls `cargf` per sample; sigcpp runs a vectorized polynomial atan2.
 
 sigcpp works on unpacked bits and liquid on symbol indices; each is timed on its native format. Both round-trip their own data with zero errors. The 16-QAM hard demapper measures 290 µs when compiled on its own; the 590 µs here comes from how it inlines into this benchmark.
 
@@ -109,7 +115,7 @@ sigcpp works on unpacked bits and liquid on symbol indices; each is timed on its
 
 ## 2. Chains: `sig::pipe` vs block by block vs liquid
 
-The same two chains, run four ways on one megasample:
+The same three chains, run four ways on one megasample:
 
 - **sig pipe:** the blocks composed with `operator|`, using the chain's 512-sample L1 tile.
 - **sig blocks:** the same block objects, called one after another over each chunk, with chunk-sized buffers in between.
@@ -138,6 +144,18 @@ With the AGC updating its gain every sample, the same rate as liquid's, sigcpp t
 | 4096 | 7.58 | 6.41 | 29.7 | 29.4 |
 | 65536 | 7.55 | 6.33 | 30.5 | 29.6 |
 
+**FM broadcast receiver.** ci16 at 1 MS/s → mix down 200 kHz → FIR decimate ×4 (65 taps) → FM demodulate (75 kHz deviation) → 75 µs de-emphasis → arbitrary resample to 48 kHz. The last two stages run on real float audio. Times are in ms per 1M samples in:
+
+| chunk | sig pipe | sig blocks | liquid blocks | liquid fused |
+|---|---:|---:|---:|---:|
+| 256 | 10.6 | 10.8 | 32.5 | 35.9 |
+| 1024 | 9.20 | 9.19 | 32.5 | 35.7 |
+| 4096 | 9.10 | 8.79 | 32.4 | 35.7 |
+| 65536 | 9.07 | 8.80 | 32.9 | 35.6 |
+| all at once | 9.07 | 9.87 | 33.2 | 35.7 |
+
+Here the pipe is within 3% of block by block, because after the decimator the stages are cheap per sample. The pipe and block-by-block outputs agree to 2.4e-7.
+
 What this shows:
 - **sigcpp is 3–5× faster than liquid for a whole chain,** in either of liquid's styles. The gain comes from the blocks themselves.
 - **Fusing a chain into a pipe does not currently beat calling the blocks yourself.** At any chunk of 1024 samples or more, block by block is 10–23% faster.
@@ -154,10 +172,14 @@ The pipe's other advantages are unaffected by this:
 - `step()` evaluation in registers;
 - a fixed memory footprint for freestanding builds.
 
-## 3. A bug this found
+## 3. Bugs this found
 
 The first chain run disagreed with itself: pipe and block-by-block output diverged at every chunk boundary. The cause was `fir_decimator_t` (both forms) and `cic_decimator_t`. Handed an output buffer with room for exactly the outputs an input yields, they stopped reading at the last kept sample. The M − 1 inputs after it, which produce no output, were silently dropped from the stream.
 
 `process()` returns only the produced count, so nothing told the caller. The pipe never triggered the bug because it caps a decimator's input to what fits with room to spare. Any code sizing its buffers as `in.size() / M` did trigger it.
 
 A decimator now stops only at an input that needs an output slot it does not have. The chunking test in `tests/filter_test.cpp` now runs every chunk size a second time with exactly sized output buffers. It fails without the fix.
+
+The FM chain found a second bug. `arbitrary_resampler_t` and `polyphase_resampler_t` run a per-sample prologue until their filter window lies inside the current call's input, then hand over to a SIMD block kernel. That kernel exists only for complex float. For real or double samples, the prologue still stopped at the hand-over point. Each call produced a few outputs, and `consumed` reported the rest of the input as unread.
+
+A caller that loops on `consumed` got the right output slowly. A pipe, or a caller that assumes all input is consumed, lost most of the signal. Types without a block kernel now run per sample to the end of the call. A test in `tests/multirate_test.cpp` resamples whole buffers as float, double and complex double, and holds each to the complex-float result.

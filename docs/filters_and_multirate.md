@@ -124,6 +124,8 @@ sig::dc_blocker_t<std::complex<float>> dc_cancel(/*pole=*/0.995f);
 dc_cancel.process(iq_in, iq_out);
 ```
 
+`design_fm_deemphasis<T>(tau_s, fs_hz)` gives the first-order de-emphasis lowpass that follows an FM demodulator (75 µs or 50 µs) as a `biquad_t` section. It is unity at DC and exactly −3 dB at $1/(2\pi\tau)$.
+
 ---
 
 ## CIC multirate filters & PFB channelizers (`<sig/filter/channelizer.hpp>`)

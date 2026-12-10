@@ -16,6 +16,7 @@
 #include "sig/simd/dispatch.hpp"
 #include "sig/simd/kernels.hpp"
 #include "simd/fir_kernels.hpp"
+#include "simd/fm_kernels.hpp"
 #include "simd/resamp_kernels.hpp"
 
 namespace sig::simd::detail
@@ -100,6 +101,8 @@ struct target_table_t
   void (*fir_block_f32)(const float* in, const float* taps, std::size_t n_taps, std::size_t count, std::size_t in_stride, std::size_t out_stride, float* out) noexcept;
 
   void (*resamp_arb_block_cf32)(const std::complex<float>* in, const float* bank_rev, const float* diff_rev, const uint32_t* pos, const uint32_t* arm, const float* frac, std::size_t count, std::size_t taps, bool interpolated, std::complex<float>* out) noexcept;
+  void (*fm_discriminate_cf32)(const std::complex<float>* in, std::complex<float> prev, float gain, float* out, std::size_t n) noexcept;
+  void (*fm_modulate_cf32)(const float* in, float scale, uint32_t& phase_inout, std::complex<float>* out, std::size_t n) noexcept;
 
 };
 

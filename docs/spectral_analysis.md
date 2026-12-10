@@ -89,6 +89,8 @@ sig::instantaneous_envelope<float>(analytic.span(), envelope.span());
 sig::instantaneous_frequency<float>(analytic.span(), sample_rate_hz, inst_freq_hz.span());
 ```
 
+`instantaneous_frequency()` writes one value fewer than its input, because each value is the phase step between two neighboring samples. It runs on the same SIMD discriminator kernel as `fm_demodulator_t`. It is one-shot: nothing carries into the next call. To demodulate a stream, use `fm_demodulator_t` from `<sig/modem/fm.hpp>` (see [modems](modems_and_sync.md#2a-analog-fm-sigmodemfmhpp)).
+
 ---
 
 ## Goertzel single-tone resonator (`sig::goertzel_t<T>`)

@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "alloc_guard.hpp"
 
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <complex>
+#include <numbers>
 #include <random>
+#include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
@@ -223,4 +228,150 @@ TEST_CASE("Every supported SIMD architecture matches scalar oracle with zero hea
   }
 
   (void)simd::reset_arch();
+}
+
+// The discriminator is judged against std::atan2 in double, not against the
+// scalar target: every target compiles the same source, so agreeing with each
+// other would say nothing about whether the angle is right. Edge cases are the
+// ones an atan2 gets wrong: both axes in both directions, the octant diagonals
+// where the folding switches, zero products (a silent input or a zero
+// previous sample), signed zeros, and magnitudes near both ends of float.
+TEST_CASE("FM discriminator matches std::atan2 on every architecture", "[simd][kernels][fm]")
+{
+  constexpr std::size_t MAX_N = 600;
+  aligned_buffer_t<std::complex<float>> in(MAX_N);
+  aligned_buffer_t<float> out(MAX_N);
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<float> ang(-3.14159f, 3.14159f);
+  std::uniform_real_distribution<float> mag(0.01f, 10.0f);
+
+  const std::array<std::complex<float>, 16> edges = {{{1.0f, 0.0f},
+                                                     {0.0f, 1.0f},
+                                                     {-1.0f, 0.0f},
+                                                     {0.0f, -1.0f},
+                                                     {1.0f, 1.0f},
+                                                     {-1.0f, 1.0f},
+                                                     {-1.0f, -1.0f},
+                                                     {1.0f, -1.0f},
+                                                     {0.0f, 0.0f},
+                                                     {-1.0f, -0.0f},
+                                                     {1e-30f, 1e-30f},
+                                                     {1e30f, -1e30f},
+                                                     {2.0f, 0.0f},
+                                                     {0.0f, 0.0f},
+                                                     {-3.0f, 1e-7f},
+                                                     {-3.0f, -1e-7f}}};
+  for (std::size_t i = 0; i < MAX_N; ++i)
+  {
+    in[i] = i < edges.size() ? edges[i] : std::polar(mag(rng), ang(rng));
+  }
+  constexpr float GAIN = 0.37f;
+  const std::complex<float> prev{0.6f, -0.8f};
+
+  for (const auto arch : simd::supported_archs())
+  {
+    REQUIRE(simd::select_arch(arch));
+    for (const std::size_t n : {std::size_t{0}, std::size_t{1}, std::size_t{7}, std::size_t{16}, std::size_t{17},
+                                std::size_t{63}, MAX_N})
+    {
+      INFO("arch=" << simd::to_string(arch) << " n=" << n);
+      {
+        test::alloc_guard_t guard;
+        simd::fm_discriminate(in.span().first(n), prev, GAIN, out.span().first(n));
+        REQUIRE(guard.allocations() == 0u);
+      }
+      for (std::size_t k = 0; k < n; ++k)
+      {
+        const std::complex<double> c(in[k].real(), in[k].imag());
+        const std::complex<double> p = k == 0 ? std::complex<double>(prev.real(), prev.imag())
+                                              : std::complex<double>(in[k - 1].real(), in[k - 1].imag());
+        // The product formed as the kernel forms it, in float, so the
+        // reference differs only by the angle and not by the multiply.
+        const float re = static_cast<float>(c.real() * p.real() + c.imag() * p.imag());
+        const float im = static_cast<float>(c.imag() * p.real() - c.real() * p.imag());
+        // A zero product carries no phase: the kernel reads it as 0 where
+        // std::atan2 would give pi for (+0, -0).
+        const double want =
+            (re == 0.0f && im == 0.0f) ? 0.0 : GAIN * std::atan2(static_cast<double>(im), static_cast<double>(re));
+        INFO("k=" << k << " re=" << re << " im=" << im);
+        REQUIRE_THAT(static_cast<double>(out[k]), Catch::Matchers::WithinAbs(want, 2.5e-6 * GAIN));
+      }
+    }
+  }
+  (void)simd::reset_arch();
+}
+
+TEST_CASE("FM modulator kernel is bit-identical to its scalar steps on every architecture", "[simd][kernels][fm]")
+{
+  // Includes over-deviated steps (|m * scale| beyond half a turn) and values
+  // that round exactly on .5, so the wrap and the rounding are both covered.
+  constexpr std::size_t N = 777;
+  std::vector<float> m(N);
+  std::mt19937 rng(77);
+  std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+  for (std::size_t i = 0; i < N; ++i)
+  {
+    m[i] = dist(rng);
+  }
+  m[5] = 0.0f;
+  m[6] = 1.0f;
+  m[7] = -1.0f;
+  const float scale = static_cast<float>(0.4 * 4294967296.0);
+
+  std::vector<std::complex<float>> want(N);
+  uint32_t p_want = 0x12345678U;
+  const uint32_t p0 = p_want;
+  for (std::size_t i = 0; i < N; ++i)
+  {
+    p_want += turns32_from_float(m[i] * scale);
+    const auto sc = sincos_turns32(p_want);
+    want[i] = {sc.cos, sc.sin};
+  }
+
+  for (const auto arch : simd::supported_archs())
+  {
+    simd::select_arch(arch);
+    INFO("arch=" << simd::to_string(arch));
+    std::vector<std::complex<float>> got(N);
+    uint32_t p = p0;
+    {
+      test::alloc_guard_t guard;
+      simd::fm_modulate(m, scale, p, got);
+      REQUIRE(guard.allocations() == 0u);
+    }
+    REQUIRE(p == p_want);
+    for (std::size_t i = 0; i < N; ++i)
+    {
+      REQUIRE(std::bit_cast<uint64_t>(got[i]) == std::bit_cast<uint64_t>(want[i]));
+    }
+  }
+  simd::reset_arch();
+}
+
+TEST_CASE("sincos_turns32 is accurate across every quadrant boundary", "[simd][fm][math]")
+{
+  double worst = 0.0;
+  const auto check = [&](uint32_t ph)
+  {
+    const auto sc = sincos_turns32(ph);
+    const double rad = static_cast<double>(ph) * (2.0 * std::numbers::pi / 4294967296.0);
+    worst = std::max({worst, std::abs(sc.sin - std::sin(rad)), std::abs(sc.cos - std::cos(rad))});
+  };
+  for (uint32_t q = 0; q < 8; ++q)
+  {
+    const uint32_t edge = q << 29;
+    for (uint32_t d = 0; d < 300; ++d)
+    {
+      check(edge + d);
+      check(edge - d);
+    }
+  }
+  for (uint64_t ph = 0; ph < (1ULL << 32); ph += 9973)
+  {
+    check(static_cast<uint32_t>(ph));
+  }
+  INFO("worst " << worst);
+  REQUIRE(worst < 3e-7);
+  static_assert(sincos_turns32(0).cos == 1.0f && sincos_turns32(0).sin == 0.0f);
+  static_assert(sincos_turns32(1U << 30).sin == 1.0f);
 }

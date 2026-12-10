@@ -518,6 +518,229 @@ auto bench_tx() -> void
               worst == 0.0 ? " (bit-identical)" : "");
 }
 
+// ------------------------------------------------------------ FM broadcast
+
+// Broadcast FM: wire samples at 1 MS/s with the station 200 kHz up -> mix to
+// baseband -> FIR decimate by 4 to 250 kS/s -> FM demodulate (75 kHz
+// deviation, kf 0.3) -> 75 us de-emphasis -> resample to 48 kHz audio. The
+// demodulator turns the stream real halfway through, so the last two stages
+// run on float.
+constexpr float FM_LO = 0.2F;
+constexpr double FM_KF = 0.3;
+constexpr double FM_AUDIO_RATE = 48'000.0 / 250'000.0;
+
+auto fm_wire_input() -> std::vector<iq16_t>
+{
+  std::vector<iq16_t> v(TOTAL);
+  sig::prng_t rng(41);
+  double phi = 0.0;
+  for (std::size_t i = 0; i < TOTAL; ++i)
+  {
+    const auto t = static_cast<double>(i);
+    const double m = 0.6 * std::sin(sig::TWO_PI<double> * 0.001 * t) + 0.3 * std::sin(sig::TWO_PI<double> * 0.007 * t);
+    phi += sig::TWO_PI<double> * (FM_KF / RX_DECIM * m + FM_LO);
+    const cf x = 0.5F * cf(static_cast<float>(std::cos(phi)), static_cast<float>(std::sin(phi))) +
+                 0.02F * rng.complex_normal_unit<float>();
+    v[i] = iq16_t::from_cf32(x);
+  }
+  return v;
+}
+
+struct sig_fm_t
+{
+  sig::nco_t<float> lo = sig::nco_t<float>::from_normalized(FM_LO);
+  sig::fir_decimator_t<cf, float> dec;
+  sig::fm_demodulator_t<float> dem{FM_KF};
+  sig::biquad_t<float> deemph;
+  sig::arbitrary_resampler_t<float> rs;
+
+  sig_fm_t()
+  {
+    const auto h = rx_taps();
+    (void)dec.configure(h, RX_DECIM);
+    deemph = sig::biquad_t<float>(*sig::design_fm_deemphasis<float>(75e-6, 250'000.0));
+    (void)rs.configure(FM_AUDIO_RATE, 16, 64, 60.0);
+  }
+
+  auto reset() -> void
+  {
+    lo.reset();
+    dec.reset();
+    dem.reset();
+    deemph.reset();
+    rs.reset();
+  }
+};
+
+auto bench_fm() -> void
+{
+  const auto in_vec = fm_wire_input();
+  const std::span<const iq16_t> in(in_vec);
+  const std::size_t cap = static_cast<std::size_t>(static_cast<double>(TOTAL / RX_DECIM) * FM_AUDIO_RATE) + 1024;
+  aligned_buffer_t<float> out_pipe(cap);
+  aligned_buffer_t<float> out_blk(cap);
+  aligned_buffer_t<float> out_lq(cap);
+  sig_fm_t r;
+
+  print_header("FM broadcast receiver: ci16 1 MS/s -> mix -> decimate x4 (65 taps) -> FM demod -> 75 us de-emphasis "
+               "-> resample to 48 kHz",
+               "1M input samples; the last two stages run on real float audio");
+  double worst = 0.0;
+  for (const std::size_t chunk : CHUNKS)
+  {
+    cell_t p;
+    {
+      auto chain = sig::ci16_to_cf32_stage() | sig::mix_down_stage(r.lo) | r.dec | r.dem | r.deemph | r.rs;
+      p.us = best_us(
+          [&]
+          {
+            chain.reset();
+            std::size_t produced = 0;
+            for (std::size_t k = 0; k < in.size(); k += chunk)
+            {
+              produced += chain.process(in.subspan(k, std::min(chunk, in.size() - k)), out_pipe.span().subspan(produced))
+                              .produced;
+            }
+            p.produced = produced;
+          },
+          TOTAL);
+    }
+
+    cell_t b;
+    {
+      aligned_buffer_t<cf> b0(chunk);
+      aligned_buffer_t<cf> b1(chunk);
+      aligned_buffer_t<cf> b2(chunk / RX_DECIM);
+      aligned_buffer_t<float> b3(chunk / RX_DECIM);
+      aligned_buffer_t<float> b4(chunk / RX_DECIM);
+      const auto conv = sig::ci16_to_cf32_stage();
+      b.us = best_us(
+          [&]
+          {
+            r.reset();
+            std::size_t produced = 0;
+            for (std::size_t k = 0; k < in.size(); k += chunk)
+            {
+              const std::size_t n = std::min(chunk, in.size() - k);
+              (void)conv.process(in.subspan(k, n), b0.span().first(n));
+              (void)r.lo.mix_down(b0.span().first(n), b1.span().first(n));
+              const std::size_t nd = r.dec.process(b1.span().first(n), b2.span());
+              (void)r.dem.process(b2.span().first(nd), b3.span().first(nd));
+              (void)r.deemph.process(b3.span().first(nd), b4.span().first(nd));
+              produced += r.rs.process(b4.span().first(nd), out_blk.span().subspan(produced)).produced;
+            }
+            b.produced = produced;
+          },
+          TOTAL);
+    }
+    worst = std::max(worst, p.produced == b.produced
+                                ? [&]
+                                  {
+                                    double w = 0.0;
+                                    for (std::size_t i = 0; i < p.produced; ++i)
+                                    {
+                                      w = std::max(w, static_cast<double>(std::abs(out_pipe[i] - out_blk[i])));
+                                    }
+                                    return w;
+                                  }()
+                                : 1.0);
+
+    cell_t lb;
+    cell_t lf;
+#if SIGCPP_HAVE_LIQUID
+    {
+      auto h = rx_taps();
+      std::reverse(h.begin(), h.end());
+      const auto de = *sig::design_fm_deemphasis<float>(75e-6, 250'000.0);
+      float bcoef[2] = {de.b0, de.b1};
+      float acoef[2] = {1.0F, de.a1};
+      nco_crcf lo = nco_crcf_create(LIQUID_NCO);
+      firdecim_crcf dec = firdecim_crcf_create(RX_DECIM, h.data(), RX_TAPS);
+      freqdem dem = freqdem_create(static_cast<float>(FM_KF));
+      iirfilt_rrrf deemph = iirfilt_rrrf_create(bcoef, 2, acoef, 2);
+      resamp_rrrf rs = resamp_rrrf_create(static_cast<float>(FM_AUDIO_RATE), 8,
+                                          0.45F * static_cast<float>(FM_AUDIO_RATE), 60.0F, 64);
+      const auto reset_lq = [&]
+      {
+        nco_crcf_reset(lo);
+        nco_crcf_set_frequency(lo, 2.0F * static_cast<float>(sig::PI<double>) * FM_LO);
+        firdecim_crcf_reset(dec);
+        freqdem_reset(dem);
+        iirfilt_rrrf_reset(deemph);
+        resamp_rrrf_reset(rs);
+      };
+      aligned_buffer_t<cf> b0(chunk);
+      aligned_buffer_t<cf> b1(chunk);
+      aligned_buffer_t<cf> b2(chunk / RX_DECIM);
+      aligned_buffer_t<float> b3(chunk / RX_DECIM);
+      aligned_buffer_t<float> b4(chunk / RX_DECIM);
+      lb.us = best_us(
+          [&]
+          {
+            reset_lq();
+            std::size_t produced = 0;
+            for (std::size_t k = 0; k < in.size(); k += chunk)
+            {
+              const std::size_t n = std::min(chunk, in.size() - k);
+              for (std::size_t i = 0; i < n; ++i)
+              {
+                b0[i] = to_cf(in[k + i]);
+              }
+              nco_crcf_mix_block_down(lo, b0.data(), b1.data(), static_cast<unsigned>(n));
+              const auto nd = static_cast<unsigned>(n / RX_DECIM);
+              firdecim_crcf_execute_block(dec, b1.data(), nd, b2.data());
+              freqdem_demodulate_block(dem, b2.data(), nd, b3.data());
+              iirfilt_rrrf_execute_block(deemph, b3.data(), nd, b4.data());
+              unsigned nw = 0;
+              resamp_rrrf_execute_block(rs, b4.data(), nd, out_lq.data() + produced, &nw);
+              produced += nw;
+            }
+            lb.produced = produced;
+          },
+          TOTAL);
+      lf.us = best_us(
+          [&]
+          {
+            reset_lq();
+            std::size_t produced = 0;
+            for (std::size_t k = 0; k < in.size(); k += chunk)
+            {
+              const std::size_t n = std::min(chunk, in.size() - k);
+              for (std::size_t i = 0; i + RX_DECIM <= n; i += RX_DECIM)
+              {
+                cf grp[RX_DECIM];
+                for (std::size_t j = 0; j < RX_DECIM; ++j)
+                {
+                  nco_crcf_mix_down(lo, to_cf(in[k + i + j]), &grp[j]);
+                  nco_crcf_step(lo);
+                }
+                cf d;
+                float m;
+                float a;
+                firdecim_crcf_execute(dec, grp, &d);
+                freqdem_demodulate(dem, d, &m);
+                iirfilt_rrrf_execute(deemph, m, &a);
+                unsigned nw = 0;
+                resamp_rrrf_execute(rs, a, out_lq.data() + produced, &nw);
+                produced += nw;
+              }
+            }
+            lf.produced = produced;
+          },
+          TOTAL);
+      nco_crcf_destroy(lo);
+      firdecim_crcf_destroy(dec);
+      freqdem_destroy(dem);
+      iirfilt_rrrf_destroy(deemph);
+      resamp_rrrf_destroy(rs);
+    }
+#endif
+    print_row(chunk, p, b, lb, lf);
+  }
+  std::printf("sig pipe vs sig blocks, same objects: max difference %.1e of audio full scale (%s)\n", worst,
+              worst < 1e-4 ? "rounding only" : "MISMATCH");
+}
+
 // The tile is the pipe's one tuning knob; this shows what it does to the
 // receiver with the whole megasample handed over at once.
 auto bench_tile_sweep() -> void
@@ -559,6 +782,7 @@ auto bench_chains() -> void
   bench_rx(1, "Receiver, same chain",
            "(b) sigcpp AGC per sample, the same update rate as liquid's");
   bench_tx();
+  bench_fm();
   bench_tile_sweep();
 }
 

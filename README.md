@@ -21,7 +21,7 @@ Full user guides and API walkthroughs live under [`docs/`](docs/index.md):
 - [FFT, RFFT & Overlap-Save Fast Convolution](docs/fft_and_transforms.md)
 - [Spectral Analysis (Welch PSD, STFT/ISTFT, Hilbert, Goertzel)](docs/spectral_analysis.md)
 - [Filters & Multirate Processing (FIR/Remez/RRC, Polyphase Resamplers, IIR SOS, CIC, PFB Channelizer)](docs/filters_and_multirate.md)
-- [Digital Modems & Synchronization (PSK/QAM Soft LLR, GFSK/MSK, CP-OFDM, AGC, PLL/Costas, Timing Sync, NLMS/CMA Equalizers, Frame Sync)](docs/modems_and_sync.md)
+- [Digital Modems & Synchronization (PSK/QAM Soft LLR, GFSK/MSK, Analog FM, CP-OFDM, AGC, PLL/Costas, Timing Sync, NLMS/CMA Equalizers, Frame Sync)](docs/modems_and_sync.md)
 - [Forward Error Correction & Framing (CLMUL CRC, Scramblers, Interleavers, SIMD Viterbi, Reed-Solomon/BCH, BCJR Turbo, QC-LDPC, CA-SCL Polar)](docs/fec_and_framing.md)
 - [Pipelines, Lock-Free Runtime & I/O (`operator|` L1-Tiled Fusion, Double-Mapped VM Ring Buffers, Stream Tags, Flowgraphs, Raw IQ, WAV, SigMF)](docs/pipelines_and_io.md)
 - [Benchmarks Against FFTW, pocketfft, liquid-dsp & turbofec (Blocks and Whole Chains)](docs/benchmarks.md)

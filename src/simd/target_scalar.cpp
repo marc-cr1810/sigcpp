@@ -516,6 +516,21 @@ auto scalar_resamp_arb_block_cf32(
   resamp_arb_block_generic(in, bank_rev, diff_rev, pos, arm, frac, count, taps, interpolated, out);
 }
 
+auto scalar_fm_discriminate_cf32(
+    const std::complex<float>* in,
+    std::complex<float> prev,
+    float gain,
+    float* out,
+    std::size_t n) noexcept -> void
+{
+  fm_discriminate_generic(in, prev, gain, out, n);
+}
+
+auto scalar_fm_modulate_cf32(const float* in, float scale, uint32_t& phase_inout, std::complex<float>* out, std::size_t n) noexcept -> void
+{
+  fm_modulate_generic(in, scale, phase_inout, out, n);
+}
+
 auto scalar_turbo_lte_siso_batch_i16(
     const int16_t* sys,
     const int16_t* apriori,
@@ -596,6 +611,8 @@ const target_table_t SCALAR_TABLE = {
     scalar_fir_block_gather_cf32,
     scalar_fir_block_f32,
     scalar_resamp_arb_block_cf32,
+    scalar_fm_discriminate_cf32,
+    scalar_fm_modulate_cf32,
 };
 
 } // namespace

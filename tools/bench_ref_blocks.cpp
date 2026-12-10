@@ -525,6 +525,61 @@ auto bench_modems() -> void
   run(q64, "64-QAM", LIQUID_MODEM_QAM64, 6);
 
   {
+    // Analog FM at broadcast's ratio: 75 kHz deviation at 250 kHz, kf = 0.3,
+    // carrying a two-tone message. Timed per sample, so the MS/s column is
+    // samples. Each modulator's own accuracy is checked by demodulating its
+    // output with an exact double-precision discriminator; the demodulators
+    // are checked against each other on the same signal.
+    constexpr float KF = 0.3F;
+    std::vector<float> msg(N);
+    for (std::size_t i = 0; i < N; ++i)
+    {
+      const auto t = static_cast<double>(i);
+      msg[i] = static_cast<float>(0.7 * std::sin(0.0628 * t) + 0.2 * std::cos(0.2325 * t));
+    }
+    aligned_buffer_t<cf> s_sig(N);
+    aligned_buffer_t<cf> s_lq(N);
+    sig::fm_modulator_t<float> mod(KF);
+    const double tm_sig = best_us([&] { mod.reset(); (void)mod.process(msg, s_sig.span()); }, N);
+    freqmod fmq = freqmod_create(KF);
+    const double tm_lq = best_us(
+        [&] { freqmod_reset(fmq); freqmod_modulate_block(fmq, msg.data(), static_cast<unsigned>(N), s_lq.data()); }, N);
+    freqmod_destroy(fmq);
+    const auto round_trip = [&](const aligned_buffer_t<cf>& s)
+    {
+      double worst = 0.0;
+      for (std::size_t i = 1; i < N; ++i)
+      {
+        const std::complex<double> a(s[i].real(), s[i].imag());
+        const std::complex<double> b(s[i - 1].real(), s[i - 1].imag());
+        const double got = std::arg(a * std::conj(b)) / (2.0 * sig::PI<double> * KF);
+        worst = std::max(worst, std::abs(got - static_cast<double>(msg[i])));
+      }
+      return worst;
+    };
+    char c[96];
+    std::snprintf(c, sizeof c, "round-trip err: sig %.1e, liquid %.1e", round_trip(s_sig), round_trip(s_lq));
+    row("FM modulator", "kf 0.3", tm_sig, tm_lq, N, c);
+
+    std::vector<float> y_sig(N);
+    std::vector<float> y_lq(N);
+    sig::fm_demodulator_t<float> dem(KF);
+    const double td_sig = best_us([&] { dem.reset(); (void)dem.process(s_sig.span(), y_sig); }, N);
+    freqdem fdq = freqdem_create(KF);
+    const double td_lq = best_us(
+        [&] { freqdem_reset(fdq); freqdem_demodulate_block(fdq, s_sig.data(), static_cast<unsigned>(N), y_lq.data()); },
+        N);
+    freqdem_destroy(fdq);
+    double agree = 0.0;
+    for (std::size_t i = 1; i < N; ++i)
+    {
+      agree = std::max(agree, static_cast<double>(std::abs(y_sig[i] - y_lq[i])));
+    }
+    std::snprintf(c, sizeof c, "outputs agree to %.1e", agree);
+    row("FM demodulator", "kf 0.3", td_sig, td_lq, N, c);
+  }
+
+  {
     constexpr std::size_t SPS = 4;
     constexpr std::size_t SYMS = N / SPS;
     const auto bits = random_bits(SYMS, 13);

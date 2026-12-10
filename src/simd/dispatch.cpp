@@ -690,6 +690,29 @@ auto resamp_arb_block(
   }
 }
 
+auto fm_discriminate(
+    std::span<const std::complex<float>> in,
+    std::complex<float> prev,
+    float gain,
+    std::span<float> out) noexcept -> void
+{
+  const std::size_t n = std::min(in.size(), out.size());
+  if (n > 0)
+  {
+    active_table().fm_discriminate_cf32(in.data(), prev, gain, out.data(), n);
+  }
+}
+
+auto fm_modulate(std::span<const float> in, float scale, uint32_t& phase_inout,
+                 std::span<std::complex<float>> out) noexcept -> void
+{
+  const std::size_t n = std::min(in.size(), out.size());
+  if (n > 0)
+  {
+    active_table().fm_modulate_cf32(in.data(), scale, phase_inout, out.data(), n);
+  }
+}
+
 auto turbo_lte_tail_beta_i16(const int16_t* tail6, std::size_t batch, int16_t* beta_out) noexcept -> void
 {
   // Three trellis steps over eight states: no ISA variant would pay for itself,

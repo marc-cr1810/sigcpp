@@ -98,6 +98,54 @@ sig::aligned_buffer_t<float> soft_bits(256);
 
 ---
 
+## 2a. Analog FM (`<sig/modem/fm.hpp>`)
+
+`fm_demodulator_t<T>` and `fm_modulator_t<T>` are streaming analog FM blocks for broadcast audio, NBFM voice, and any other continuous message. Deviation is set either as a fraction of the sample rate or in hertz:
+
+* $k_f$ is the peak deviation in cycles per sample, so a message $m = \pm 1$ swings the carrier by $\pm k_f f_s$. It must lie in $(0, 0.5]$.
+* `from_hz(75'000.0, 250'000.0)` gives $k_f = 0.3$, which is broadcast FM at a 250 kHz baseband.
+
+**Demodulator.** It is a quadrature discriminator: $m[n] = \arg(x[n]\,x^*[n-1]) / (2\pi k_f)$.
+
+* The output does not depend on the input level, so it needs no AGC in front of it.
+* Silence demodulates to 0.
+* The previous sample is carried between calls, so any chunking gives the same output. The SIMD body and its scalar tail may differ in the last bit.
+* After `reset()` there is no previous sample, so the first output is 0.
+* The float path runs a dispatched kernel (SSE4.1, AVX2, AVX-512 and NEON). Its polynomial atan2 is accurate to 2e-6 rad, or 1e-6 of full-scale message at $k_f = 0.3$.
+
+**Modulator.** It keeps its phase in a 32-bit integer accumulator.
+
+* Over any length of run, the phase is the exact wrapped sum of the quantized steps, so it does not drift.
+* The float path computes sin and cos from the integer phase in a vectorized pass, accurate to 3e-7. `step()` and `process()` give the same bits.
+
+**De-emphasis.** `design_fm_deemphasis<T>(tau_s, fs_hz)` designs the matching first-order lowpass as a `biquad_t`:
+
+* Use 75 µs for the Americas and 50 µs for Europe.
+* It is a bilinear transform prewarped at $1/(2\pi\tau)$, so it is exactly −3 dB at the corner and unity at DC.
+
+All three are 1:1 pipe stages. The demodulator turns the stream from complex to real partway through a chain:
+
+```cpp
+#include <sig/filter.hpp>
+#include <sig/modem.hpp>
+#include <sig/pipe.hpp>
+
+// 1 MS/s wire samples with the station at +200 kHz, demodulated to 48 kHz audio.
+sig::nco_t<float> lo = sig::nco_t<float>::from_normalized(0.2);
+constexpr auto taps = sig::design_fir_lowpass<float, 65>(0.1, sig::window_e::blackman_harris_4);
+sig::fir_decimator_t<std::complex<float>, float, 65> dec(taps, 4);
+auto dem = sig::fm_demodulator_t<float>::from_hz(75'000.0, 250'000.0);
+sig::biquad_t<float> deemph(*sig::design_fm_deemphasis<float>(75e-6, 250'000.0));
+sig::arbitrary_resampler_t<float> to_audio(48'000.0 / 250'000.0);
+
+auto rx = sig::ci16_to_cf32_stage() | sig::mix_down_stage(lo) | dec | dem | deemph | to_audio;
+const auto io = rx.process(wire_samples, audio);   // audio: std::span<float>
+```
+
+For a one-shot measurement on a finished frame (a Hilbert transform's output, say), `instantaneous_frequency()` in `<sig/spectral/hilbert.hpp>` runs the same kernel without state.
+
+---
+
 ## 3. Cyclic-prefix OFDM transceiver (`<sig/modem/ofdm.hpp>`)
 
 `ofdm_transceiver_t<T>` packages a complete multicarrier physical layer backed by `fft_plan_t<T>` with pre-allocated scratch buffers so `modulate()` and `demodulate()` run with zero heap allocations:

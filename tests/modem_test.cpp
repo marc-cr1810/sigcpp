@@ -4,10 +4,15 @@
 #include <bit>
 #include <cmath>
 #include <complex>
+#include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include "sig/filter/fir.hpp"
+#include "sig/filter/fir_design.hpp"
+#include "sig/filter/iir.hpp"
 #include "sig/modem.hpp"
+#include "sig/pipe.hpp"
 #include "sig/sync/channel.hpp"
 
 using namespace sig;
@@ -329,4 +334,299 @@ TEST_CASE("ofdm_transceiver_t equalizes 16-QAM payload across dispersive multipa
   {
     REQUIRE(rx_bits[i] == tx_bits[i]);
   }
+}
+
+namespace
+{
+
+// A two-tone message, and its FM signal generated in double with a
+// floating-point phase -- independent of fm_modulator_t's fixed-point one.
+constexpr double FM_KF = 0.3;
+
+auto fm_message(std::size_t n) -> std::vector<double>
+{
+  std::vector<double> m(n);
+  for (std::size_t i = 0; i < n; ++i)
+  {
+    const auto t = static_cast<double>(i);
+    m[i] = 0.7 * std::sin(TWO_PI<double> * 0.01 * t) + 0.2 * std::cos(TWO_PI<double> * 0.037 * t);
+  }
+  return m;
+}
+
+auto fm_signal(const std::vector<double>& m, double amplitude, double kf = FM_KF) -> std::vector<std::complex<float>>
+{
+  std::vector<std::complex<float>> s(m.size());
+  double phi = 0.0;
+  for (std::size_t i = 0; i < m.size(); ++i)
+  {
+    phi += TWO_PI<double> * kf * m[i];
+    s[i] = {static_cast<float>(amplitude * std::cos(phi)), static_cast<float>(amplitude * std::sin(phi))};
+  }
+  return s;
+}
+
+} // namespace
+
+TEST_CASE("FM demodulator recovers the message, at any amplitude and any chunking", "[modem][fm]")
+{
+  constexpr std::size_t N = 4096;
+  const auto m = fm_message(N);
+  const auto s = fm_signal(m, 0.5);
+
+  fm_demodulator_t<float> dem(FM_KF);
+  REQUIRE(dem.valid());
+  std::vector<float> y(N);
+  {
+    test::alloc_guard_t guard;
+    REQUIRE(dem.process(s, y) == N);
+    REQUIRE(guard.allocations() == 0u);
+  }
+
+  SECTION("the message, to the atan2's accuracy")
+  {
+    // No previous sample after a reset, so the first output is zero.
+    REQUIRE(y[0] == 0.0f);
+    for (std::size_t i = 1; i < N; ++i)
+    {
+      INFO("i=" << i);
+      // 2e-6 rad of angle is 1e-6 of message at kf = 0.3; the rest is the
+      // float rounding of the samples themselves.
+      REQUIRE_THAT(y[i], WithinAbs(m[i], 1e-5));
+    }
+  }
+
+  // To rounding rather than bit for bit, as for the FIR chunking test. The
+  // carried sample is exact, but where a cut falls decides whether a sample is
+  // computed by the kernel's vector body, its scalar tail or its first-sample
+  // case, and a compiler that contracts a * b + c * d into an FMA (GCC on
+  // aarch64 does) may contract those differently: an ulp, never a phase step.
+  SECTION("the same output for every chunking")
+  {
+    for (const std::size_t chunk : {std::size_t{1}, std::size_t{2}, std::size_t{7}, std::size_t{64}, std::size_t{1000}})
+    {
+      dem.reset();
+      std::vector<float> got(N);
+      for (std::size_t k = 0; k < N; k += chunk)
+      {
+        const std::size_t len = std::min(chunk, N - k);
+        REQUIRE(dem.process(std::span(s).subspan(k, len), std::span(got).subspan(k, len)) == len);
+      }
+      INFO("chunk=" << chunk);
+      for (std::size_t i = 0; i < N; ++i)
+      {
+        REQUIRE_THAT(got[i], WithinAbs(y[i], 1e-6));
+      }
+    }
+  }
+
+  SECTION("step() agrees with process()")
+  {
+    dem.reset();
+    for (std::size_t i = 0; i < N; ++i)
+    {
+      REQUIRE_THAT(dem.step(s[i]), WithinAbs(y[i], 1e-6));
+    }
+  }
+
+  SECTION("the input level does not matter")
+  {
+    for (const double amp : {1e-4, 1.0, 3e4})
+    {
+      const auto scaled = fm_signal(m, amp);
+      dem.reset();
+      std::vector<float> got(N);
+      (void)dem.process(scaled, got);
+      for (std::size_t i = 0; i < N; ++i)
+      {
+        REQUIRE_THAT(got[i], WithinAbs(y[i], 1e-5));
+      }
+    }
+  }
+
+  SECTION("silence demodulates to silence")
+  {
+    const std::vector<std::complex<float>> zeros(64);
+    dem.reset();
+    std::vector<float> got(64, 1.0f);
+    (void)dem.process(zeros, got);
+    for (const float v : got)
+    {
+      REQUIRE(v == 0.0f);
+    }
+  }
+
+  SECTION("double precision")
+  {
+    fm_demodulator_t<double> dd(FM_KF);
+    std::vector<std::complex<double>> sd(N);
+    double phi = 0.0;
+    for (std::size_t i = 0; i < N; ++i)
+    {
+      phi += TWO_PI<double> * FM_KF * m[i];
+      sd[i] = std::polar(1.0, phi);
+    }
+    std::vector<double> yd(N);
+    REQUIRE(dd.process(sd, yd) == N);
+    for (std::size_t i = 1; i < N; ++i)
+    {
+      REQUIRE_THAT(yd[i], WithinAbs(m[i], 1e-9));
+    }
+  }
+}
+
+TEST_CASE("FM modulator round-trips through the demodulator and does not drift", "[modem][fm]")
+{
+  constexpr std::size_t N = 4096;
+  const auto md = fm_message(N);
+  std::vector<float> m(md.begin(), md.end());
+
+  auto mod = fm_modulator_t<float>::from_hz(75'000.0, 250'000.0);
+  REQUIRE(mod.valid());
+  REQUIRE_THAT(mod.deviation(), WithinAbs(FM_KF, 1e-12));
+  std::vector<std::complex<float>> s(N);
+  {
+    test::alloc_guard_t guard;
+    REQUIRE(mod.process(m, s) == N);
+    REQUIRE(guard.allocations() == 0u);
+  }
+  for (const auto& v : s)
+  {
+    REQUIRE_THAT(std::abs(v), WithinAbs(1.0, 1e-6));
+  }
+
+  fm_demodulator_t<float> dem(FM_KF);
+  std::vector<float> y(N);
+  (void)dem.process(s, y);
+  for (std::size_t i = 1; i < N; ++i)
+  {
+    INFO("i=" << i);
+    REQUIRE_THAT(y[i], WithinAbs(m[i], 1e-5));
+  }
+
+  SECTION("chunking does not change the output")
+  {
+    mod.reset();
+    std::vector<std::complex<float>> got(N);
+    for (std::size_t k = 0; k < N; k += 13)
+    {
+      const std::size_t len = std::min<std::size_t>(13, N - k);
+      (void)mod.process(std::span(m).subspan(k, len), std::span(got).subspan(k, len));
+    }
+    float worst = 0.0f;
+    for (std::size_t i = 0; i < N; ++i)
+    {
+      worst = std::max(worst, std::abs(got[i] - s[i]));
+    }
+    INFO("worst " << worst);
+    REQUIRE(worst == 0.0f);
+  }
+
+  SECTION("a million samples of a constant message land on the exact phase")
+  {
+    // The accumulator is integer, so after any run its phase is the exact
+    // wrapped sum of the quantized increments.
+    fm_modulator_t<float> m2(0.1);
+    const float msg = 0.123f;
+    std::complex<float> last{};
+    for (std::size_t i = 0; i < 1'000'000; ++i)
+    {
+      last = m2.step(msg);
+    }
+    const auto inc = static_cast<uint64_t>(std::llround(static_cast<double>(msg * static_cast<float>(0.1 * 4294967296.0))));
+    const uint32_t phase = static_cast<uint32_t>(inc * 1'000'000ULL);
+    const double rad = static_cast<double>(static_cast<int32_t>(phase)) * TWO_PI<double> / 4294967296.0;
+    REQUIRE_THAT(last.real(), WithinAbs(std::cos(rad), 2e-6));
+    REQUIRE_THAT(last.imag(), WithinAbs(std::sin(rad), 2e-6));
+  }
+}
+
+TEST_CASE("FM blocks reject deviations they cannot represent", "[modem][fm]")
+{
+  fm_demodulator_t<float> d;
+  REQUIRE_FALSE(d.valid());
+  REQUIRE_FALSE(d.configure(0.0).has_value());
+  REQUIRE_FALSE(d.configure(-0.1).has_value());
+  REQUIRE_FALSE(d.configure(0.51).has_value());
+  REQUIRE(d.configure(0.5).has_value());
+  fm_modulator_t<float> m;
+  REQUIRE_FALSE(m.configure(0.6).has_value());
+  REQUIRE_FALSE(fm_demodulator_t<float>::from_hz(5'000.0, 0.0).valid());
+}
+
+TEST_CASE("FM de-emphasis is unity at DC and -3 dB at its corner", "[modem][fm][iir]")
+{
+  struct case_t
+  {
+    double tau;
+    double fs;
+  };
+  for (const auto [tau, fs] : {case_t{75e-6, 48'000.0}, case_t{50e-6, 48'000.0}, case_t{75e-6, 250'000.0}})
+  {
+    const auto c = design_fm_deemphasis<float>(tau, fs);
+    REQUIRE(c.has_value());
+    const double fc_norm = 1.0 / (TWO_PI<double> * tau * fs);
+    INFO("tau=" << tau << " fs=" << fs);
+    REQUIRE_THAT(std::abs(c->response(0.0)), WithinAbs(1.0, 1e-6));
+    REQUIRE_THAT(std::abs(c->response(fc_norm)), WithinAbs(std::sqrt(0.5), 1e-6));
+    // A first-order rolloff: an octave above the corner it is down about 7 dB.
+    REQUIRE(std::abs(c->response(2.0 * fc_norm)) < 0.46);
+  }
+  REQUIRE_FALSE(design_fm_deemphasis<float>(0.0, 48'000.0).has_value());
+  REQUIRE_FALSE(design_fm_deemphasis<float>(75e-6, 0.0).has_value());
+  // Corner at or above Nyquist: 75 us puts it at 2122 Hz, so 4 kHz sampling fails.
+  REQUIRE_FALSE(design_fm_deemphasis<float>(75e-6, 4'000.0).has_value());
+  static_assert(design_fm_deemphasis<double>(75e-6, 48'000.0).has_value());
+}
+
+TEST_CASE("An FM receiver composes as a pipe and matches its blocks", "[modem][fm][pipe]")
+{
+  // Wire samples -> float -> decimate by 4 -> demodulate -> de-emphasis: the
+  // demodulator changes the sample type mid-chain, from complex to real.
+  constexpr std::size_t N = 8192;
+  constexpr auto TAPS = design_fir_lowpass<float, 33>(0.1, window_e::hann);
+  // Deviation is a fraction of the sample rate, so decimating by 4 multiplies
+  // it by 4: generated at kf / 4, the signal demodulates at kf after the
+  // decimator.
+  const auto s = fm_signal(fm_message(N), 0.5, FM_KF / 4.0);
+  std::vector<iq16_t> wire(N);
+  for (std::size_t i = 0; i < N; ++i)
+  {
+    wire[i] = iq16_t::from_cf32(s[i]);
+  }
+  const auto de = design_fm_deemphasis<float>(75e-6, 250'000.0);
+  REQUIRE(de.has_value());
+
+  fir_decimator_t<std::complex<float>, float, 33> dec_a(TAPS, 4);
+  fm_demodulator_t<float> dem_a(FM_KF);
+  biquad_t<float> bq_a(*de);
+  auto chain = ci16_to_cf32_stage() | dec_a | dem_a | bq_a;
+  // Room for one more output than the input yields: a pipe caps what it
+  // feeds a decimator so that `consumed` is exact without knowing its phase,
+  // and with exactly N / 4 slots it would hand back the last 3 inputs for the
+  // next call. That is the pipe's accounting, not the demodulator's.
+  std::vector<float> got(N / 4 + 1);
+  const auto io = chain.process(std::span<const iq16_t>(wire), std::span<float>(got));
+  REQUIRE(io.consumed == N);
+  REQUIRE(io.produced == N / 4);
+
+  fir_decimator_t<std::complex<float>, float, 33> dec_b(TAPS, 4);
+  fm_demodulator_t<float> dem_b(FM_KF);
+  biquad_t<float> bq_b(*de);
+  std::vector<std::complex<float>> f(N);
+  std::vector<std::complex<float>> d(N / 4);
+  std::vector<float> y(N / 4);
+  std::vector<float> want(N / 4);
+  (void)ci16_to_cf32_stage().process(wire, f);
+  REQUIRE(dec_b.process(f, d) == N / 4);
+  (void)dem_b.process(d, y);
+  (void)bq_b.process(y, want);
+  for (std::size_t i = 0; i < N / 4; ++i)
+  {
+    INFO("i=" << i);
+    REQUIRE_THAT(got[i], WithinAbs(want[i], 1e-5));
+  }
+  // The positions carry through: half a sample of discriminator delay on top
+  // of the decimator's 16, so output k stands for input 4k - 16 - 0.5 * 4.
+  REQUIRE_THAT(chain.group_delay(), WithinAbs(16.0 + 0.5 * 4.0, 1e-9));
 }

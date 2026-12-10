@@ -333,6 +333,23 @@ auto resamp_arb_block(
     bool interpolated,
     std::complex<float>* out) noexcept -> void;
 
+// FM discriminator: out[k] = gain * arg(in[k] * conj(in[k - 1])) for k in
+// [0, min(in.size(), out.size())), with in[-1] = `prev`. The angle is a
+// minimax atan2, within 2e-6 rad of std::atan2. Carrying `prev` across calls
+// is the caller's job; fm_demodulator_t does it.
+auto fm_discriminate(
+    std::span<const std::complex<float>> in,
+    std::complex<float> prev,
+    float gain,
+    std::span<float> out) noexcept -> void;
+
+// FM modulation through a 32-bit phase accumulator: for each k,
+// phase += round(in[k] * scale) (scale in 2^-32 turns per unit of message) and
+// out[k] = exp(j * phase). Bit-identical to sincos_turns32 / turns32_from_float
+// applied one sample at a time. Processes min(in.size(), out.size()) samples.
+auto fm_modulate(std::span<const float> in, float scale, uint32_t& phase_inout,
+                 std::span<std::complex<float>> out) noexcept -> void;
+
 // Transpose `rows` frames of `n` LLRs into the batch layout, element `j` of
 // frame `b` landing at `j * batch + b`. Lanes at or past `rows` are zeroed.
 auto polar_batch_interleave(

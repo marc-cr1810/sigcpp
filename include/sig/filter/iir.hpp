@@ -515,4 +515,34 @@ template <real_sample_c T = float>
           static_cast<T>((1.0 - alpha / a_lin) * inv_a0)};
 }
 
+// FM de-emphasis: the first-order lowpass 1 / (1 + s * tau) a broadcast receiver
+// applies after demodulation, undoing the transmitter's treble boost and taking
+// most of the discriminator's high-frequency noise with it. tau is 75 us in the
+// Americas and Korea, 50 us elsewhere; the corner is 1 / (2 pi tau), 2122 Hz
+// and 3183 Hz.
+//
+// Bilinear transform prewarped at that corner, so the digital filter is exactly
+// -3 dB there and exactly unity at DC whatever the sample rate. It is one pole,
+// held in a biquad_coeffs_t with b2 = a2 = 0 so it runs in biquad_t or as one
+// section of a biquad_sos_t.
+template <real_sample_c T = float>
+[[nodiscard]] constexpr auto design_fm_deemphasis(double tau_seconds, double sample_rate_hz) noexcept
+    -> result_t<biquad_coeffs_t<T>>
+{
+  if (!(tau_seconds > 0.0) || !(sample_rate_hz > 0.0))
+  {
+    return std::unexpected(error_e::invalid_argument);
+  }
+  const double fc_norm = 1.0 / (TWO_PI<double> * tau_seconds * sample_rate_hz);
+  if (fc_norm >= 0.5)
+  {
+    return std::unexpected(error_e::invalid_argument);
+  }
+  const auto sc = cx::sincos_double(PI<double> * fc_norm);
+  const double k = sc.sin / sc.cos;
+  const double b0 = k / (1.0 + k);
+  const double a1 = (k - 1.0) / (k + 1.0);
+  return biquad_coeffs_t<T>{static_cast<T>(b0), static_cast<T>(b0), T{0}, static_cast<T>(a1), T{0}};
+}
+
 } // namespace sig
