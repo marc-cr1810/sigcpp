@@ -89,6 +89,45 @@ auto best_us(Fn&& fn, std::size_t work) noexcept -> double
   return best;
 }
 
+// Under a power-saving governor the core idles at a fraction of its clock and
+// takes tens of milliseconds of load to reach it. Whatever is timed first pays
+// for that ramp, and best-of-five does not help when all five rounds fall
+// inside it: the first FFT row read 0.50 us for a transform that takes 0.08.
+// Busy the core until the work rate stops climbing before timing anything.
+auto spin_up_clock() noexcept -> void
+{
+  volatile double sink = 0.0;
+  const auto chunk_us = [&sink]
+  {
+    const auto t0 = std::chrono::steady_clock::now();
+    double acc = sink;
+    for (int i = 0; i < 2'000'000; ++i)
+    {
+      acc = acc * 0.999999 + 1.0;
+    }
+    sink = acc;
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+  };
+  // Stop after three chunks in a row no faster than the best by 1%, or after
+  // two seconds if the machine never settles.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  double best = chunk_us();
+  int settled = 0;
+  while (settled < 3 && std::chrono::steady_clock::now() < deadline)
+  {
+    const double us = chunk_us();
+    if (us < best * 0.99)
+    {
+      best = us;
+      settled = 0;
+    }
+    else
+    {
+      ++settled;
+    }
+  }
+}
+
 // How a length will be routed, which is what the comparison is really about.
 auto size_kind(std::size_t n) -> const char*
 {
@@ -537,7 +576,7 @@ auto bench_turbo() -> void
   const auto report = [&](const char* name, double us, std::size_t bit_err, std::size_t blk_err)
   {
     const double mbps = static_cast<double>(K) / us;
-    std::printf("%-23s %6.1f %10.1f %10.2f %10.2e %10.2e\n", name, EBNO_DB, us, mbps,
+    std::printf("%-23s %7.2f %10.1f %10.2f %10.2e %10.2e\n", name, EBNO_DB, us, mbps,
                 static_cast<double>(bit_err) / static_cast<double>(K * FRAMES),
                 static_cast<double>(blk_err) / static_cast<double>(FRAMES));
   };
@@ -719,11 +758,15 @@ auto main() -> int
 #if SIGCPP_HAVE_LIQUID
   std::printf(" liquid");
 #endif
-#if !SIGCPP_HAVE_FFTW && !SIGCPP_HAVE_POCKETFFT && !SIGCPP_HAVE_LIQUID
+#if SIGCPP_HAVE_TURBOFEC
+  std::printf(" turbofec");
+#endif
+#if !SIGCPP_HAVE_FFTW && !SIGCPP_HAVE_POCKETFFT && !SIGCPP_HAVE_LIQUID && !SIGCPP_HAVE_TURBOFEC
   std::printf(" none");
 #endif
   std::printf("\nactive ISA: %s\n", simd::to_string(simd::active_arch()).data());
 
+  spin_up_clock();
   bench_fft();
   bench_resampler();
   bench_turbo();
