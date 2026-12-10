@@ -1340,3 +1340,143 @@ TEST_CASE("LTE rate matching follows 36.212 5.1.4.1 and dematching inverts it", 
     REQUIRE_FALSE(unset.match(coded.span(), e.span(), 0).has_value());
   }
 }
+
+TEST_CASE("Windowed single-frame turbo decoding trades a known BLER cost for lane width", "[fec][turbo][window]")
+{
+  // The point of this path is latency: one frame, sixteen lanes. What it gives
+  // up is exact window boundaries, so the test pins both halves -- that it
+  // decodes correctly and identically everywhere once above the threshold, and
+  // that the cost at the threshold is bounded rather than unexamined.
+  constexpr std::size_t K = 1024;
+  constexpr std::size_t N = 3 * K + 12;
+
+  SECTION("availability follows the stated block-size contract")
+  {
+    turbo_decoder_t d1024;
+    REQUIRE(d1024.configure_lte(K, true));
+    REQUIRE(d1024.windowing_available());
+
+    // 40 is a valid LTE size but gives windows of 2 symbols, far below the
+    // memory depth of the code, so it is declined rather than decoded badly.
+    turbo_decoder_t d40;
+    REQUIRE(d40.configure_lte(40, true));
+    REQUIRE_FALSE(d40.windowing_available());
+
+    // Without the batch buffers there are no lanes to window into.
+    turbo_decoder_t plain;
+    REQUIRE(plain.configure_lte(K));
+    REQUIRE_FALSE(plain.windowing_available());
+    aligned_buffer_t<float> llr(N);
+    aligned_buffer_t<uint8_t> out(K);
+    REQUIRE_FALSE(plain.decode_windowed(llr.span(), out.span()));
+  }
+
+  turbo_encoder_t enc;
+  REQUIRE(enc.configure_lte(K));
+  turbo_decoder_t dec;
+  REQUIRE(dec.configure_lte(K, true));
+
+  // prng_t's complex rails each carry variance 1/2, so a unit-variance real
+  // sample is one rail times sqrt(2).
+  constexpr float SQRT2 = 1.41421356237f;
+  prng_t rng(0x5A17u);
+  aligned_buffer_t<uint8_t> info(K);
+  for (std::size_t i = 0; i < K; ++i)
+  {
+    info[i] = static_cast<uint8_t>(static_cast<uint32_t>(rng.next_u64()) & 1U);
+  }
+  aligned_buffer_t<uint8_t> coded(N);
+  REQUIRE(enc.encode(info.span(), coded.span()));
+
+  SECTION("well above the threshold it is exact, allocation-free and identical across ISAs")
+  {
+    // 3 dB: every decoder in this library is error-free here, so any difference
+    // between window layouts would be a bug rather than a boundary effect.
+    const float amp = 3.0f;
+    aligned_buffer_t<float> llr(N);
+    for (std::size_t i = 0; i < N; ++i)
+    {
+      llr[i] = (coded[i] != 0 ? -amp : amp) + 0.25f * SQRT2 * rng.complex_normal_unit<float>().real();
+    }
+
+    std::vector<std::vector<uint8_t>> per_arch;
+    for (const auto arch : simd::supported_archs())
+    {
+      (void)simd::select_arch(arch);
+      aligned_buffer_t<uint8_t> out(K);
+      {
+        test::alloc_guard_t guard;
+        const auto st = dec.decode_windowed(llr.span(), out.span(), 6);
+        REQUIRE(st);
+        REQUIRE(guard.allocations() == 0U);
+      }
+      for (std::size_t i = 0; i < K; ++i)
+      {
+        INFO("arch=" << simd::to_string(arch) << " i=" << i);
+        REQUIRE(out[i] == info[i]);
+      }
+      per_arch.emplace_back(out.data(), out.data() + K);
+    }
+    (void)simd::reset_arch();
+    for (std::size_t a = 1; a < per_arch.size(); ++a)
+    {
+      REQUIRE(per_arch[a] == per_arch[0]);
+    }
+  }
+
+  SECTION("argument checking")
+  {
+    aligned_buffer_t<float> llr(N);
+    aligned_buffer_t<uint8_t> out(K);
+    REQUIRE_FALSE(dec.decode_windowed(llr.span().first(N - 1), out.span()));
+    REQUIRE_FALSE(dec.decode_windowed(llr.span(), out.span().first(K - 1)));
+    REQUIRE_FALSE(dec.decode_windowed(llr.span(), out.span(), 0));
+  }
+
+  SECTION("near the threshold the boundary approximation costs little")
+  {
+    // Next-iteration boundary initialization is wrong on the first iteration by
+    // construction, so the honest check is not that quality is unchanged but
+    // that the loss stays small where it is largest. A boundary bug -- a wrong
+    // carry direction, a lane shifted the wrong way -- breaks the recursion
+    // outright and shows up here as a BER far above the sequential path, not as
+    // a few percent.
+    constexpr std::size_t FRAMES = 48;
+    const float sigma = 0.95f;
+    std::size_t seq_bits = 0;
+    std::size_t win_bits = 0;
+    for (std::size_t f = 0; f < FRAMES; ++f)
+    {
+      aligned_buffer_t<uint8_t> fi(K);
+      for (std::size_t i = 0; i < K; ++i)
+      {
+        fi[i] = static_cast<uint8_t>(static_cast<uint32_t>(rng.next_u64()) & 1U);
+      }
+      aligned_buffer_t<uint8_t> fc(N);
+      REQUIRE(enc.encode(fi.span(), fc.span()));
+      aligned_buffer_t<float> llr(N);
+      for (std::size_t i = 0; i < N; ++i)
+      {
+        const float y = (fc[i] != 0 ? -1.0f : 1.0f) + sigma * SQRT2 * rng.complex_normal_unit<float>().real();
+        llr[i] = 2.0f * y / (sigma * sigma);
+      }
+
+      aligned_buffer_t<uint8_t> seq(K);
+      aligned_buffer_t<uint8_t> win(K);
+      REQUIRE(dec.decode(llr.span(), seq.span(), 8));
+      REQUIRE(dec.decode_windowed(llr.span(), win.span(), 8));
+      for (std::size_t i = 0; i < K; ++i)
+      {
+        seq_bits += (seq[i] != fi[i]) ? 1U : 0U;
+        win_bits += (win[i] != fi[i]) ? 1U : 0U;
+      }
+    }
+
+    // Measured at K=6144 the windowed path costs BLER 0.242 -> 0.336 at the
+    // threshold and nothing at all 0.25 dB above it. A factor of three on bit
+    // errors is well clear of that and nowhere near what a broken recursion
+    // would produce.
+    INFO("sequential bit errors " << seq_bits << ", windowed " << win_bits);
+    REQUIRE(win_bits <= 3 * seq_bits + K / 8);
+  }
+}

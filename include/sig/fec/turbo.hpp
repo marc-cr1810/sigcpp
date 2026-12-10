@@ -228,6 +228,14 @@ public:
   // and halves the alpha trace. It is normalized max-log-MAP only.
   static constexpr std::size_t BATCH_FRAMES_I16 = 16;
 
+  // Frame index -> window-layout slot. Window b covers frame symbols
+  // [b * kw, (b + 1) * kw), and the kernel reads lane b of symbol i at
+  // i * 16 + b, so slot = (i % kw) * 16 + (i / kw).
+  static constexpr auto w_index(std::size_t i, std::size_t kw) noexcept -> std::size_t
+  {
+    return (i % kw) * BATCH_FRAMES_I16 + (i / kw);
+  }
+
   turbo_decoder_t() noexcept
   {
     init_trellis_tables();
@@ -325,9 +333,22 @@ public:
           !m_qhard_b.resize(block_size * qb) ||
           !m_qtail1.resize(6 * qb) ||
           !m_qtail2.resize(6 * qb) ||
-          !m_qalpha.resize((block_size + 1) * NUM_STATES * qb))
+          !m_qalpha.resize((block_size + 1) * NUM_STATES * qb) ||
+          !m_wperm.resize(block_size))
       {
         return std::unexpected(error_e::out_of_memory);
+      }
+      // The QPP permutation and the window transform compose, so the
+      // interleave stays a single gather in window layout instead of a
+      // transpose back to frame order and out again on every half-iteration.
+      if (block_size % BATCH_FRAMES_I16 == 0)
+      {
+        const std::size_t kw = block_size / BATCH_FRAMES_I16;
+        const auto pm = m_qpp.permutation();
+        for (std::size_t i = 0; i < block_size; ++i)
+        {
+          m_wperm[w_index(i, kw)] = static_cast<uint32_t>(w_index(static_cast<std::size_t>(pm[i]), kw));
+        }
       }
       m_batch_ready = true;
     }
@@ -757,6 +778,210 @@ public:
     return converged_frames;
   }
 
+  // Decode one frame with sixteen windows in the sixteen SIMD lanes.
+  //
+  // Single-frame decoding is the latency case, and it is where this library was
+  // slowest: the BCJR recursions are sequential along the trellis, so one frame
+  // offers nothing to vectorize across and the single-frame path runs one lane
+  // wide while the batch path runs sixteen. Splitting the trellis into sixteen
+  // windows supplies the lanes from within one frame.
+  //
+  // The cost is that interior windows do not know their boundary state metrics.
+  // This uses next-iteration initialization: each window's edge metrics are
+  // taken from what its neighbour computed in the previous iteration, starting
+  // from uniform (no information) on the first. Only window 0's left edge and
+  // window 15's right edge are exact, being the known start state and the
+  // terminated end.
+  //
+  // Requires a block size divisible by sixteen with windows of at least 32
+  // symbols; below that the boundary approximation covers too large a fraction
+  // of each window to be worth it, and `decode` should be used instead.
+  [[nodiscard]] auto decode_windowed(
+      std::span<const float> coded_llrs,
+      std::span<uint8_t> info_out,
+      std::size_t max_iterations = 6,
+      turbo_decode_stats_t* stats_out = nullptr) noexcept -> result_t<turbo_decode_stats_t>
+  {
+    const std::size_t k = m_qpp.size();
+    if (!m_valid || !m_batch_ready || max_iterations == 0 || !windowing_available())
+    {
+      return std::unexpected(error_e::invalid_argument);
+    }
+    const std::size_t n_in = 3 * k + TAIL_BITS;
+    if (coded_llrs.size() < n_in || info_out.size() < k)
+    {
+      return std::unexpected(error_e::buffer_too_small);
+    }
+
+    constexpr std::size_t B = BATCH_FRAMES_I16;
+    constexpr std::size_t SB = NUM_STATES * B;
+    constexpr int SCALE = simd::TURBO_I16_SCALE;
+    constexpr int CLIP = simd::TURBO_I16_LLR_CLIP * SCALE;
+    const std::size_t kw = k / B;
+    const auto perm = m_qpp.permutation();
+
+    const auto quantize = [SCALE, CLIP](float v) noexcept -> int16_t
+    {
+      const float scaled = v * static_cast<float>(SCALE);
+      const int rounded = static_cast<int>(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
+      return static_cast<int16_t>(std::clamp(rounded, -CLIP, CLIP));
+    };
+    // Frame index of a window-layout slot, the inverse of the `w_index` used to
+    // build the composed permutation.
+    const auto frame_of = [kw, B](std::size_t j) noexcept -> std::size_t
+    { return (j % B) * kw + (j / B); };
+
+    const float* src = coded_llrs.data();
+    for (std::size_t i = 0; i < k; ++i)
+    {
+      const std::size_t j = w_index(i, kw);
+      m_qsys[j] = quantize(src[3 * i + 0]);
+      m_qpar1[j] = quantize(src[3 * i + 1]);
+      m_qpar2[j] = quantize(src[3 * i + 2]);
+    }
+    // The tail LLRs are broadcast to every lane: the kernel reads them per lane,
+    // and only the terminated-boundary helper consumes them here.
+    for (std::size_t t = 0; t < 6; ++t)
+    {
+      const int16_t q1 = quantize(src[3 * k + t]);
+      const int16_t q2 = quantize(src[3 * k + 6 + t]);
+      for (std::size_t b = 0; b < B; ++b)
+      {
+        m_qtail1[t * B + b] = q1;
+        m_qtail2[t * B + b] = q2;
+      }
+    }
+    for (std::size_t j = 0; j < k; ++j)
+    {
+      m_qsys_int[j] = m_qsys[m_wperm[j]];
+    }
+    std::fill_n(m_qext_2to1.data(), k, int16_t{0});
+
+    // Exact edges: the start state for window 0's alpha, the terminated trellis
+    // for window 15's beta. Neither changes between iterations.
+    alignas(64) std::array<int16_t, SB> a0_exact{};
+    alignas(64) std::array<int16_t, SB> b1_tail{};
+    alignas(64) std::array<int16_t, SB> b2_tail{};
+    for (std::size_t s = 0; s < NUM_STATES; ++s)
+    {
+      for (std::size_t b = 0; b < B; ++b)
+      {
+        a0_exact[s * B + b] = (s == 0) ? int16_t{0} : int16_t{-8192};
+      }
+    }
+    simd::turbo_lte_tail_beta_i16(m_qtail1.data(), B, b1_tail.data());
+    simd::turbo_lte_tail_beta_i16(m_qtail2.data(), B, b2_tail.data());
+
+    // Interior boundaries start uniform: on iteration 1 a window genuinely knows
+    // nothing about where its neighbour left off.
+    alignas(64) std::array<int16_t, SB> a1{};
+    alignas(64) std::array<int16_t, SB> b1{};
+    alignas(64) std::array<int16_t, SB> a2{};
+    alignas(64) std::array<int16_t, SB> b2{};
+    alignas(64) std::array<int16_t, SB> edge{};
+    for (std::size_t s = 0; s < NUM_STATES; ++s)
+    {
+      a1[s * B] = a0_exact[s * B];
+      a2[s * B] = a0_exact[s * B];
+      b1[s * B + (B - 1)] = b1_tail[s * B + (B - 1)];
+      b2[s * B + (B - 1)] = b2_tail[s * B + (B - 1)];
+    }
+
+    // Shift a window's right-edge alpha into its neighbour's left edge, and its
+    // left-edge beta into the neighbour on the other side. Lane 0's alpha and
+    // lane 15's beta are exact and never shifted into.
+    const auto carry_alpha = [&](std::array<int16_t, SB>& dst, const int16_t* a_end)
+    {
+      for (std::size_t s = 0; s < NUM_STATES; ++s)
+      {
+        for (std::size_t b = B - 1; b > 0; --b)
+        {
+          dst[s * B + b] = a_end[s * B + (b - 1)];
+        }
+      }
+    };
+    const auto carry_beta = [&](std::array<int16_t, SB>& dst, const int16_t* b_start)
+    {
+      for (std::size_t s = 0; s < NUM_STATES; ++s)
+      {
+        for (std::size_t b = 0; b + 1 < B; ++b)
+        {
+          dst[s * B + b] = b_start[s * B + (b + 1)];
+        }
+      }
+    };
+
+    std::size_t streak = 0;
+    std::size_t iter_used = 0;
+    bool converged = false;
+    for (std::size_t iter = 0; iter < max_iterations; ++iter)
+    {
+      iter_used = iter + 1;
+
+      simd::turbo_window_bounds_t wb1{a1.data(), b1.data(), edge.data()};
+      simd::turbo_lte_siso_batch_i16(m_qsys.data(), m_qext_2to1.data(), m_qpar1.data(), nullptr, kw, B,
+                                     m_qalpha.data(), m_qext_1to2.data(), m_qapp.data(), &wb1);
+      carry_alpha(a1, m_qalpha.data() + kw * SB);
+      carry_beta(b1, edge.data());
+      for (std::size_t j = 0; j < k; ++j)
+      {
+        m_qhard_a[frame_of(j)] = m_qapp[j] < 0 ? uint8_t{1} : uint8_t{0};
+      }
+
+      for (std::size_t j = 0; j < k; ++j)
+      {
+        m_qext_1to2_int[j] = m_qext_1to2[m_wperm[j]];
+      }
+
+      simd::turbo_window_bounds_t wb2{a2.data(), b2.data(), edge.data()};
+      simd::turbo_lte_siso_batch_i16(m_qsys_int.data(), m_qext_1to2_int.data(), m_qpar2.data(), nullptr, kw, B,
+                                     m_qalpha.data(), m_qext_2to1_int.data(), m_qapp.data(), &wb2);
+      carry_alpha(a2, m_qalpha.data() + kw * SB);
+      carry_beta(b2, edge.data());
+      for (std::size_t j = 0; j < k; ++j)
+      {
+        m_qext_2to1[m_wperm[j]] = m_qext_2to1_int[j];
+      }
+
+      bool mismatch = false;
+      for (std::size_t j = 0; j < k; ++j)
+      {
+        // Decoder 2 works the interleaved sequence, so its window slot carries
+        // frame bit perm[frame_of(j)].
+        const std::size_t nat = static_cast<std::size_t>(perm[frame_of(j)]);
+        const uint8_t bit_b = m_qapp[j] < 0 ? uint8_t{1} : uint8_t{0};
+        mismatch = mismatch || (bit_b != m_qhard_a[nat]);
+      }
+      streak = mismatch ? 0U : streak + 1U;
+      if (streak >= 2U)
+      {
+        converged = true;
+        break;
+      }
+    }
+
+    for (std::size_t j = 0; j < k; ++j)
+    {
+      const int total = static_cast<int>(m_qsys[j]) + static_cast<int>(m_qext_1to2[j]) +
+                        static_cast<int>(m_qext_2to1[j]);
+      info_out[frame_of(j)] = total < 0 ? uint8_t{1} : uint8_t{0};
+    }
+
+    const turbo_decode_stats_t st{iter_used, converged, false};
+    if (stats_out != nullptr)
+    {
+      *stats_out = st;
+    }
+    return st;
+  }
+
+  // Whether `decode_windowed` can run for this block size.
+  [[nodiscard]] auto windowing_available() const noexcept -> bool
+  {
+    const std::size_t k = m_qpp.size();
+    return m_batch_ready && k % BATCH_FRAMES_I16 == 0 && k / BATCH_FRAMES_I16 >= 32;
+  }
+
   // Decode quantized `llr8_t` soft inputs directly (zero heap allocations).
   [[nodiscard]] auto decode(
       std::span<const llr8_t> coded_llrs,
@@ -952,6 +1177,7 @@ private:
   aligned_buffer_t<int16_t> m_qtail1;
   aligned_buffer_t<int16_t> m_qtail2;
   aligned_buffer_t<int16_t> m_qalpha;
+  aligned_buffer_t<uint32_t> m_wperm;
   aligned_buffer_t<uint8_t> m_qhard_a;
   aligned_buffer_t<uint8_t> m_qhard_b;
   bool m_batch_ready = false;

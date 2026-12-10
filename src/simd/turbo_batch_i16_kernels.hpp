@@ -47,6 +47,7 @@ namespace sig::simd::detail
 // The LLR format and batch width are public (sig/simd/kernels.hpp) because
 // callers have to quantize into them; the sentinel below is not.
 using sig::simd::TURBO_BATCH_I16;
+using sig::simd::turbo_window_bounds_t;
 using sig::simd::TURBO_I16_LLR_CLIP;
 using sig::simd::TURBO_I16_SCALE;
 
@@ -82,7 +83,8 @@ inline auto turbo_lte_siso_batch_i16_impl(
     std::size_t k,
     int16_t* __restrict alpha_scratch,
     int16_t* __restrict ext_out,
-    int16_t* __restrict app_out) noexcept -> void
+    int16_t* __restrict app_out,
+    const turbo_window_bounds_t* bounds) noexcept -> void
 {
   constexpr std::size_t SB = TURBO_STATES * Batch;
 
@@ -103,13 +105,20 @@ inline auto turbo_lte_siso_batch_i16_impl(
   int16_t* acur = a_store;
   int16_t* anext = a_store + SB;
 
-  for (std::size_t s = 0; s < TURBO_STATES; ++s)
+  if (bounds != nullptr && bounds->alpha_init != nullptr)
   {
-    const int16_t init = (s == 0) ? int16_t{0} : TURBO_I16_NEG_INF;
-    #pragma omp simd
-    for (std::size_t b = 0; b < Batch; ++b)
+    std::copy_n(bounds->alpha_init, SB, acur);
+  }
+  else
+  {
+    for (std::size_t s = 0; s < TURBO_STATES; ++s)
     {
-      acur[s * Batch + b] = init;
+      const int16_t init = (s == 0) ? int16_t{0} : TURBO_I16_NEG_INF;
+      #pragma omp simd
+      for (std::size_t b = 0; b < Batch; ++b)
+      {
+        acur[s * Batch + b] = init;
+      }
     }
   }
   std::copy_n(acur, SB, alpha_scratch);
@@ -149,18 +158,28 @@ inline auto turbo_lte_siso_batch_i16_impl(
   int16_t* beta = b_store;
   int16_t* beta_next = b_store + SB;
 
-  for (std::size_t s = 0; s < TURBO_STATES; ++s)
+  const bool windowed = bounds != nullptr && bounds->beta_init != nullptr;
+  if (windowed)
   {
-    const int16_t init = (s == 0) ? int16_t{0} : TURBO_I16_NEG_INF;
-    #pragma omp simd
-    for (std::size_t b = 0; b < Batch; ++b)
+    std::copy_n(bounds->beta_init, SB, beta);
+  }
+  else
+  {
+    for (std::size_t s = 0; s < TURBO_STATES; ++s)
     {
-      beta[s * Batch + b] = init;
+      const int16_t init = (s == 0) ? int16_t{0} : TURBO_I16_NEG_INF;
+      #pragma omp simd
+      for (std::size_t b = 0; b < Batch; ++b)
+      {
+        beta[s * Batch + b] = init;
+      }
     }
   }
 
-  // Three tail steps terminate the trellis before the data sweep.
-  for (std::size_t t = 3; t-- > 0;)
+  // Three tail steps terminate the trellis before the data sweep. Skipped when
+  // the lanes are windows: they do not share a termination, so the caller has
+  // already folded the tail into lane 15 of `beta_init`.
+  for (std::size_t t = windowed ? 0 : 3; t-- > 0;)
   {
     const int16_t* ts = tail6 + (2 * t) * Batch;
     const int16_t* tp = tail6 + (2 * t + 1) * Batch;
@@ -272,6 +291,67 @@ inline auto turbo_lte_siso_batch_i16_impl(
     turbo_batch_i16_normalize<Batch>(beta_next);
     std::swap(beta, beta_next);
   }
+
+  // `beta` now holds each window's left-edge metrics, which is the right-edge
+  // boundary of the window to its left.
+  if (bounds != nullptr && bounds->beta_out != nullptr)
+  {
+    std::copy_n(beta, SB, bounds->beta_out);
+  }
+}
+
+// Beta at the data/tail boundary of a terminated trellis: the known end state
+// run backwards through the three tail steps.
+//
+// The windowed decoder needs this separately because only the last window ends
+// in the terminated state, and the lanes of one kernel call cannot each have
+// their own termination. The caller computes it once -- the tail LLRs do not
+// change between iterations -- and places it in lane 15 of `beta_init`.
+template <std::size_t Batch>
+inline auto turbo_tail_beta_i16(const int16_t* tail6, int16_t* beta_out) noexcept -> void
+{
+  constexpr std::size_t SB = TURBO_STATES * Batch;
+  alignas(64) int16_t cur[SB];
+  alignas(64) int16_t nxt[SB];
+  alignas(64) int16_t hs[Batch];
+  alignas(64) int16_t hp[Batch];
+
+  for (std::size_t s = 0; s < TURBO_STATES; ++s)
+  {
+    const int16_t init = (s == 0) ? int16_t{0} : TURBO_I16_NEG_INF;
+    for (std::size_t b = 0; b < Batch; ++b)
+    {
+      cur[s * Batch + b] = init;
+    }
+  }
+
+  for (std::size_t t = 3; t-- > 0;)
+  {
+    const int16_t* ts = tail6 + (2 * t) * Batch;
+    const int16_t* tp = tail6 + (2 * t + 1) * Batch;
+    for (std::size_t b = 0; b < Batch; ++b)
+    {
+      hs[b] = static_cast<int16_t>(ts[b] >> 1);
+      hp[b] = static_cast<int16_t>(tp[b] >> 1);
+    }
+    for (std::size_t s = 0; s < TURBO_STATES; ++s)
+    {
+      const int16_t* n0 = cur + static_cast<std::size_t>(TURBO_NXT0[s]) * Batch;
+      const int16_t* n1 = cur + static_cast<std::size_t>(TURBO_NXT1[s]) * Batch;
+      const bool neg = TURBO_BWD_PAR[s] < 0.0f;
+      int16_t* out = nxt + s * Batch;
+      for (std::size_t b = 0; b < Batch; ++b)
+      {
+        const int16_t bg = neg ? static_cast<int16_t>(hs[b] - hp[b]) : static_cast<int16_t>(hs[b] + hp[b]);
+        const int16_t v0 = static_cast<int16_t>(n0[b] + bg);
+        const int16_t v1 = static_cast<int16_t>(n1[b] - bg);
+        out[b] = v0 > v1 ? v0 : v1;
+      }
+    }
+    turbo_batch_i16_normalize<Batch>(nxt);
+    std::copy_n(nxt, SB, cur);
+  }
+  std::copy_n(cur, SB, beta_out);
 }
 
 inline auto turbo_lte_siso_batch_i16_generic(
@@ -283,14 +363,16 @@ inline auto turbo_lte_siso_batch_i16_generic(
     std::size_t batch,
     int16_t* alpha_scratch,
     int16_t* ext_out,
-    int16_t* app_out) noexcept -> void
+    int16_t* app_out,
+    const turbo_window_bounds_t* bounds) noexcept -> void
 {
   // Compile-time width, for the same reason as the float kernel: a runtime
   // `batch` puts the lane loops behind profitability guards that cost more than
   // they save.
   if (batch == TURBO_BATCH_I16)
   {
-    turbo_lte_siso_batch_i16_impl<TURBO_BATCH_I16>(sys, apriori, par, tail6, k, alpha_scratch, ext_out, app_out);
+    turbo_lte_siso_batch_i16_impl<TURBO_BATCH_I16>(sys, apriori, par, tail6, k, alpha_scratch, ext_out, app_out,
+                                                   bounds);
   }
 }
 

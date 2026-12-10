@@ -428,7 +428,7 @@ auto bench_turbo() -> void
   // rate it was achieved at, so both are reported; the representations differ
   // by design (turbofec int8, sigcpp float and int16) and that is the point.
   std::printf("\nLTE turbo decoder, K=6144, 6 iterations, %d frames per point\n", 128);
-  std::printf("%-22s %7s %10s %10s %10s %10s\n", "decoder", "Eb/N0", "us/frame", "Mbps", "BER", "BLER");
+  std::printf("%-23s %7s %10s %10s %10s %10s\n", "decoder", "Eb/N0", "us/frame", "Mbps", "BER", "BLER");
   std::printf("%s\n", std::string(74, '-').c_str());
 
   constexpr std::size_t K = 6144;
@@ -478,7 +478,7 @@ auto bench_turbo() -> void
   const auto report = [&](const char* name, double us, std::size_t bit_err, std::size_t blk_err)
   {
     const double mbps = static_cast<double>(K) / us;
-    std::printf("%-22s %6.1f %10.1f %10.2f %10.2e %10.2e\n", name, EBNO_DB, us, mbps,
+    std::printf("%-23s %6.1f %10.1f %10.2f %10.2e %10.2e\n", name, EBNO_DB, us, mbps,
                 static_cast<double>(bit_err) / static_cast<double>(K * FRAMES),
                 static_cast<double>(blk_err) / static_cast<double>(FRAMES));
   };
@@ -546,6 +546,38 @@ auto bench_turbo() -> void
       }
       const auto t1 = std::chrono::steady_clock::now();
       report("sigcpp i16 (16 frames)",
+             std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(FRAMES), be, fe);
+    }
+  }
+
+  // sigcpp, single frame decoded as 16 windows in the 16 lanes. This is the
+  // like-for-like comparison against turbofec: one frame in, one frame out, no
+  // batching assumed.
+  {
+    turbo_decoder_t dec;
+    if (!dec.configure_lte(K, true) || !dec.windowing_available())
+    {
+      std::printf("  windowed decoder unavailable\n");
+    }
+    else
+    {
+      aligned_buffer_t<uint8_t> out(K);
+      std::size_t be = 0;
+      std::size_t fe = 0;
+      const auto t0 = std::chrono::steady_clock::now();
+      for (std::size_t f = 0; f < FRAMES; ++f)
+      {
+        (void)dec.decode_windowed(std::span<const float>(llr[f]), out.span(), ITERS);
+        std::size_t e = 0;
+        for (std::size_t i = 0; i < K; ++i)
+        {
+          e += (out[i] != info[f][i]) ? 1U : 0U;
+        }
+        be += e;
+        fe += (e != 0) ? 1U : 0U;
+      }
+      const auto t1 = std::chrono::steady_clock::now();
+      report("sigcpp i16 (16 windows)",
              std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(FRAMES), be, fe);
     }
   }

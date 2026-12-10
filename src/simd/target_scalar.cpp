@@ -505,9 +505,10 @@ auto scalar_turbo_lte_siso_batch_i16(
     std::size_t batch,
     int16_t* alpha_scratch,
     int16_t* ext_out,
-    int16_t* app_out) noexcept -> void
+    int16_t* app_out,
+    const sig::simd::turbo_window_bounds_t* bounds) noexcept -> void
 {
-  turbo_lte_siso_batch_i16_generic(sys, apriori, par, tail6, k, batch, alpha_scratch, ext_out, app_out);
+  turbo_lte_siso_batch_i16_generic(sys, apriori, par, tail6, k, batch, alpha_scratch, ext_out, app_out, bounds);
 }
 
 auto scalar_turbo_lte_siso_batch_f32(

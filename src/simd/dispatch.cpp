@@ -17,6 +17,8 @@
 #endif
 #endif
 
+#include "turbo_batch_i16_kernels.hpp"
+
 namespace sig::simd
 {
 
@@ -646,6 +648,17 @@ auto turbo_lte_siso_batch_f32(
   }
 }
 
+auto turbo_lte_tail_beta_i16(const int16_t* tail6, std::size_t batch, int16_t* beta_out) noexcept -> void
+{
+  // Three trellis steps over eight states: no ISA variant would pay for itself,
+  // and the windowed decoder calls this once per half-iteration pair, not per
+  // symbol.
+  if (batch == TURBO_BATCH_I16)
+  {
+    detail::turbo_tail_beta_i16<TURBO_BATCH_I16>(tail6, beta_out);
+  }
+}
+
 auto turbo_lte_siso_batch_i16(
     const int16_t* sys,
     const int16_t* apriori,
@@ -655,14 +668,15 @@ auto turbo_lte_siso_batch_i16(
     std::size_t batch,
     int16_t* alpha_scratch,
     int16_t* ext_out,
-    int16_t* app_out) noexcept -> void
+    int16_t* app_out,
+    const turbo_window_bounds_t* bounds) noexcept -> void
 {
   // Only the one width is instantiated; anything else would silently do nothing,
   // so reject it here rather than in the kernel.
   if (k > 0 && batch == 16)
   {
     active_table().turbo_lte_siso_batch_i16(
-        sys, apriori, par, tail6, k, batch, alpha_scratch, ext_out, app_out);
+        sys, apriori, par, tail6, k, batch, alpha_scratch, ext_out, app_out, bounds);
   }
 }
 

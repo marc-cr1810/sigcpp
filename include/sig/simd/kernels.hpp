@@ -252,6 +252,30 @@ inline constexpr int TURBO_I16_LLR_CLIP = 24;
 // The one batch width the fixed-point kernel is instantiated for.
 inline constexpr std::size_t TURBO_BATCH_I16 = 16;
 
+// Boundary state metrics for decoding one frame as sixteen windows in the
+// sixteen lanes, rather than sixteen frames.
+//
+// The BCJR recursions are sequential along the trellis, so a single frame has
+// no lanes to fill -- which is why single-frame decoding stays scalar-width
+// while batch decoding is sixteen wide. Splitting the frame into sixteen
+// windows gives sixteen independent recursions, at the cost of not knowing
+// each window's boundary metrics: only window 0 begins in the known start
+// state and only window 15 ends in the terminated state.
+//
+// `alpha_init` and `beta_init` supply those metrics per lane (8 states by 16
+// lanes, state-major), and `beta_out` returns each window's left-edge beta so
+// the caller can hand it to the window on its left next iteration. A null
+// pointer selects the frames-in-lanes behaviour: start state 0, terminated
+// end, tail steps from `tail6`. When `beta_init` is given the tail steps are
+// skipped, because the lanes do not share a termination -- the caller runs the
+// three tail steps once and puts the result in lane 15.
+struct turbo_window_bounds_t
+{
+  const int16_t* alpha_init = nullptr;
+  const int16_t* beta_init = nullptr;
+  int16_t* beta_out = nullptr;
+};
+
 // Fixed-point batch SISO: sixteen frames per 256-bit register instead of eight,
 // and half the alpha trace. Normalized max-log-MAP only -- there is no exact
 // Log-MAP variant, since the Jacobian correction is what fixed point cannot
@@ -266,7 +290,13 @@ auto turbo_lte_siso_batch_i16(
     std::size_t batch,
     int16_t* alpha_scratch,
     int16_t* ext_out,
-    int16_t* app_out) noexcept -> void;
+    int16_t* app_out,
+    const turbo_window_bounds_t* bounds = nullptr) noexcept -> void;
+
+// Beta at the data/tail boundary of a terminated trellis, broadcast to all
+// `batch` lanes: what lane 15 of a windowed decode's `beta_init` must hold.
+// `batch` must be exactly 16.
+auto turbo_lte_tail_beta_i16(const int16_t* tail6, std::size_t batch, int16_t* beta_out) noexcept -> void;
 
 // Transpose `rows` frames of `n` LLRs into the batch layout, element `j` of
 // frame `b` landing at `j * batch + b`. Lanes at or past `rows` are zeroed.

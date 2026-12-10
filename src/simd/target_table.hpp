@@ -12,6 +12,7 @@
 #include "sig/core/math.hpp"
 #include "sig/core/types.hpp"
 #include "sig/simd/dispatch.hpp"
+#include "sig/simd/kernels.hpp"
 
 namespace sig::simd::detail
 {
@@ -91,7 +92,7 @@ struct target_table_t
   void (*polar_batch_transform_u8)(uint8_t* bits, std::size_t n, std::size_t batch) noexcept;
   void (*polar_batch_interleave_f32)(const float* src, std::size_t src_stride, float* dst, std::size_t n, std::size_t batch, std::size_t rows) noexcept;
   void (*turbo_lte_siso_batch_f32)(const float* sys, const float* apriori, const float* par, const float* tail6, std::size_t k, std::size_t batch, float ext_scale, bool exact_log_map, float* alpha_scratch, float* ext_out, float* app_out) noexcept;
-  void (*turbo_lte_siso_batch_i16)(const int16_t* sys, const int16_t* apriori, const int16_t* par, const int16_t* tail6, std::size_t k, std::size_t batch, int16_t* alpha_scratch, int16_t* ext_out, int16_t* app_out) noexcept;
+  void (*turbo_lte_siso_batch_i16)(const int16_t* sys, const int16_t* apriori, const int16_t* par, const int16_t* tail6, std::size_t k, std::size_t batch, int16_t* alpha_scratch, int16_t* ext_out, int16_t* app_out, const sig::simd::turbo_window_bounds_t* bounds) noexcept;
 
   // Whether this target's radix-8 stage beats the radix-4 plus radix-2 pair it
   // would replace. Measured, not assumed, and it does not go the same way
