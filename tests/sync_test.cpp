@@ -108,7 +108,7 @@ TEST_CASE("Gardner and Mueller-Muller timing synchronizers recover RRC pulse-sha
   }
 
   // TX RRC upsample by 4x -> apply +500 ppm sample-clock offset + fractional delay -> RX matched RRC filter!
-  fir_interpolator_t<std::complex<float>, float> tx_interp(rrc, SPS, /*scale_by_factor=*/false);
+  fir_interpolator_t<std::complex<float>, float> tx_interp(rrc, SPS, sig::tap_gain_e::as_given);
   // Scale TX by sqrt(SPS) so matched RX RRC yields unit symbol peak amplitude!
   aligned_buffer_t<std::complex<float>> tx_iq(NUM_SYMS * SPS);
   (void)tx_interp.process(symbols.span(), tx_iq.span());

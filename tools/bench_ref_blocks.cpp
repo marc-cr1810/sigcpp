@@ -80,7 +80,7 @@ auto random_bits(std::size_t n, std::uint32_t seed) -> std::vector<std::uint8_t>
 auto lowpass(std::size_t n, double cutoff) -> std::vector<float>
 {
   std::vector<float> h(n);
-  (void)sig::fill_fir_lowpass<float>(h, cutoff, sig::window_e::blackman_harris_4, 8.6, true);
+  (void)sig::fill_fir_lowpass<float>(h, cutoff, sig::window_e::blackman_harris_4, 8.6, sig::tap_gain_e::unity);
   return h;
 }
 
@@ -214,7 +214,7 @@ auto bench_filters() -> void
     constexpr std::size_t L = 4;
     const auto h = lowpass(TAPS, 0.1);
     auto hr = reversed(h);
-    sig::fir_interpolator_t<cf, float> itp(h, L, false);
+    sig::fir_interpolator_t<cf, float> itp(h, L, sig::tap_gain_e::as_given);
     const double t_sig = best_us([&] { (void)itp.process(in.span(), out.span().first(N * L)); }, N * L);
     firinterp_crcf lq = firinterp_crcf_create(L, hr.data(), TAPS);
     const double t_ref = best_us(

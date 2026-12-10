@@ -4,8 +4,10 @@
 
 * A **C++23** compiler:
   * **GCC 13+** (tested with GCC 15.2)
-  * **Clang 17+**
-  * **MSVC 19.38+** (Visual Studio 2022 17.8+)
+  * **Clang 17+** (Clang 21 checked)
+  * **MSVC 19.38+** (Visual Studio 2022 17.8+), not yet built
+
+  Only GCC 15.2 is built and tested in full; see [Stability](stability.md#what-is-tested-and-on-what) for what has been run where.
 * **CMake 3.28** or newer.
 * **Ninja** (recommended by the convenience `Makefile`, though any CMake generator works).
 * Optional: **Catch2 v3.4+** for unit tests (automatically fetched via CMake `FetchContent` or picked up from `submodules/Catch2` if `SIGCPP_BUILD_TESTS=ON`).

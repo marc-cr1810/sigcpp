@@ -2,6 +2,7 @@
 #include "alloc_guard.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <complex>
 #include <numbers>
@@ -924,4 +925,66 @@ TEST_CASE("fast_convolver_t is a drop-in for fir_t, in and out of a pipe", "[fft
   fast_convolver_t<std::complex<float>> unconfigured;
   std::vector<std::complex<float>> o(4);
   REQUIRE(unconfigured.process(std::span(x).first(4), std::span(o)) == 0u);
+}
+
+TEST_CASE("A misaligned output gives the aligned output's bits, staged or not", "[fft][plan][align]")
+{
+  using cf = std::complex<float>;
+  // Lengths below and above the staging threshold, power of two and mixed
+  // radix; offsets of one and two complex values from a 64-byte boundary.
+  for (const std::size_t n : {std::size_t{256}, std::size_t{512}, std::size_t{4096}, std::size_t{9600}, std::size_t{32768}})
+  {
+    sig::fft_plan_t<float> plan(n);
+    REQUIRE(plan.valid());
+    REQUIRE(plan.staged_scratch_size() >= plan.scratch_size());
+
+    sig::aligned_buffer_t<cf> in(n + 16);
+    std::vector<cf> ref(n);
+    sig::aligned_buffer_t<cf> out(n + 16);
+    for (std::size_t i = 0; i < n + 16; ++i)
+    {
+      in[i] = cf(std::sin(0.37f * static_cast<float>(i)), std::cos(0.11f * static_cast<float>(i * i % 97)));
+    }
+
+    for (const std::size_t off : {std::size_t{0}, std::size_t{1}, std::size_t{2}})
+    {
+      const std::span<const cf> src(in.data() + off, n);
+      REQUIRE(plan.forward(src, std::span<cf>(ref)).has_value());
+      const auto same_bits = [&](std::span<const cf> got) {
+        return std::memcmp(got.data(), ref.data(), n * sizeof(cf)) == 0;
+      };
+
+      // Through the plan's own scratch, which stages a misaligned `out`.
+      for (const std::size_t out_off : {std::size_t{1}, std::size_t{2}})
+      {
+        const std::span<cf> dst(out.data() + out_off, n);
+        REQUIRE(plan.forward(src, dst).has_value());
+        CHECK(same_bits(dst));
+
+        // Through caller scratch: the minimum runs in place on `out`, the
+        // staged size stages. Both must agree with the aligned run.
+        const sig::fft_plan_t<float>& shared = plan;
+        sig::aligned_buffer_t<cf> scr(2 * n + 64);
+        REQUIRE(plan.staged_scratch_size() <= scr.size());
+        REQUIRE(shared.forward(src, dst, scr.span().first(plan.scratch_size())).has_value());
+        CHECK(same_bits(dst));
+        REQUIRE(shared.forward(src, dst, scr.span().first(plan.staged_scratch_size())).has_value());
+        CHECK(same_bits(dst));
+      }
+
+      // In place on a misaligned buffer.
+      const std::span<cf> inplace(out.data() + 1, n);
+      std::copy_n(src.data(), n, inplace.data());
+      REQUIRE(plan.forward(inplace, inplace).has_value());
+      // In place takes a different first pass, so compare to rounding.
+      float worst = 0.0f;
+      float peak = 0.0f;
+      for (std::size_t i = 0; i < n; ++i)
+      {
+        worst = std::max(worst, std::abs(inplace[i] - ref[i]));
+        peak = std::max(peak, std::abs(ref[i]));
+      }
+      CHECK(worst <= 1e-5f * peak);
+    }
+  }
 }

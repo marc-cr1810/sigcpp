@@ -10,6 +10,7 @@
 #include <type_traits>
 
 #include "sig/core/buffer.hpp"
+#include "sig/core/types.hpp"
 #include "sig/core/config.hpp"
 #include "sig/core/error.hpp"
 
@@ -201,13 +202,14 @@ class convolutional_interleaver_t
 public:
   convolutional_interleaver_t() noexcept = default;
 
-  convolutional_interleaver_t(std::size_t branches, std::size_t slope, bool is_deinterleaver = false) noexcept
+  convolutional_interleaver_t(std::size_t branches, std::size_t slope, interleave_dir_e dir = interleave_dir_e::interleave) noexcept
   {
-    (void)configure(branches, slope, is_deinterleaver);
+    (void)configure(branches, slope, dir);
   }
 
-  [[nodiscard]] auto configure(std::size_t branches, std::size_t slope, bool is_deinterleaver = false) noexcept -> result_t<void>
+  [[nodiscard]] auto configure(std::size_t branches, std::size_t slope, interleave_dir_e dir = interleave_dir_e::interleave) noexcept -> result_t<void>
   {
+    const bool is_deinterleaver = dir == interleave_dir_e::deinterleave;
     m_valid = false;
     if (branches == 0 || slope == 0)
     {

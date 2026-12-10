@@ -9,10 +9,12 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -307,12 +309,18 @@ public:
     return m_nodes.size();
   }
 
-  auto add_node(std::string_view name, work_fn_t fn) -> std::size_t
+  // A node whose work can become ready without any other node making
+  // progress -- it reads hardware, a socket, a queue fed from outside the
+  // graph -- polls while idle (`polls_outside`, the default for nodes added
+  // here and for sources). Stages and sinks only wait on other nodes, so their
+  // workers sleep until one of them makes progress.
+  auto add_node(std::string_view name, work_fn_t fn, bool polls_outside = true) -> std::size_t
   {
     const std::size_t idx = m_nodes.size();
     auto node = std::make_unique<node_t>();
     node->name = std::string{name};
     node->work = std::move(fn);
+    node->polls_outside = polls_outside;
     m_nodes.push_back(std::move(node));
     return idx;
   }
@@ -471,7 +479,8 @@ public:
             return work_status_e::done;
           }
           return (after > before) ? work_status_e::progressed : work_status_e::idle;
-        });
+        },
+        /*polls_outside=*/false);
   }
 
   // Deterministic single-threaded round-robin execution until all nodes finish.
@@ -527,45 +536,84 @@ public:
     }
   }
 
-  // Spawn one worker `std::jthread` per node.
-  auto start() -> void
+  // Start the graph on worker threads: with no argument, one per node; with
+  // `workers`, that many threads, each running a fixed share of the nodes in
+  // turn, which scales past the core count.
+  //
+  // A worker that finds all its nodes idle spins briefly, then sleeps until
+  // any node in the graph makes progress. Workers whose nodes include one that
+  // polls outside the graph (sources, add_node) wake every 50 us to poll
+  // anyway; the rest wake at the latest every 2 ms, a safety net for channels
+  // read or written from outside the graph.
+  auto start(std::size_t workers = 0) -> void
   {
     stop_and_join();
     m_stop_requested.store(false, std::memory_order_relaxed);
-    m_threads.reserve(m_nodes.size());
-
-    for (auto& node_ptr : m_nodes)
+    const std::size_t n_workers = (workers == 0) ? m_nodes.size() : std::min(workers, m_nodes.size());
+    m_threads.reserve(n_workers);
+    for (auto& node : m_nodes)
     {
-      node_t* raw = node_ptr.get();
-      raw->done.store(false, std::memory_order_relaxed);
+      node->done.store(false, std::memory_order_relaxed);
+    }
 
+    for (std::size_t w = 0; w < n_workers; ++w)
+    {
+      std::vector<node_t*> group;
+      bool polls = false;
+      for (std::size_t i = w; i < m_nodes.size(); i += n_workers)
+      {
+        group.push_back(m_nodes[i].get());
+        polls = polls || m_nodes[i]->polls_outside;
+      }
+      const auto timeout = polls ? std::chrono::microseconds{50} : std::chrono::microseconds{2000};
       m_threads.emplace_back(
-          [this, raw](std::stop_token stoken) noexcept
+          [this, group = std::move(group), timeout](std::stop_token stoken) noexcept
           {
-            std::size_t idle_spins = 0;
+            std::size_t idle_rounds = 0;
             while (!stoken.stop_requested() && !m_stop_requested.load(std::memory_order_acquire))
             {
-              const work_status_e status = raw->work();
-              if (status == work_status_e::done)
+              const uint64_t seen = m_epoch.load(std::memory_order_seq_cst);
+              bool all_done = true;
+              bool progressed = false;
+              for (node_t* node : group)
               {
-                raw->done.store(true, std::memory_order_release);
+                if (node->done.load(std::memory_order_relaxed))
+                {
+                  continue;
+                }
+                all_done = false;
+                const work_status_e status = node->work();
+                if (status == work_status_e::done)
+                {
+                  node->done.store(true, std::memory_order_release);
+                  progressed = true;
+                }
+                else if (status == work_status_e::progressed)
+                {
+                  progressed = true;
+                }
+              }
+              if (progressed)
+              {
+                signal_progress();
+                idle_rounds = 0;
+              }
+              if (all_done)
+              {
                 break;
               }
-              if (status == work_status_e::progressed)
+              if (progressed)
               {
-                idle_spins = 0;
                 continue;
               }
-
-              ++idle_spins;
-              if (idle_spins < 64)
+              // A short spin keeps a busy pipeline's latency low; past it,
+              // sleep until something moves.
+              if (++idle_rounds < IDLE_SPIN_ROUNDS)
               {
                 std::this_thread::yield();
+                continue;
               }
-              else
-              {
-                std::this_thread::sleep_for(std::chrono::microseconds{25});
-              }
+              sleep_until_progress(seen, timeout, stoken);
             }
           });
     }
@@ -574,6 +622,10 @@ public:
   auto request_stop() noexcept -> void
   {
     m_stop_requested.store(true, std::memory_order_release);
+    {
+      const std::lock_guard<std::mutex> lock(m_wake_mutex);
+      m_wake_cv.notify_all();
+    }
     for (auto& th : m_threads)
     {
       (void)th.request_stop();
@@ -598,9 +650,9 @@ public:
     wait();
   }
 
-  auto run_threaded() -> void
+  auto run_threaded(std::size_t workers = 0) -> void
   {
-    start();
+    start(workers);
     wait();
   }
 
@@ -725,7 +777,8 @@ private:
             return work_status_e::done;
           }
           return work_status_e::progressed;
-        });
+        },
+        /*polls_outside=*/false);
   }
 
   struct node_t
@@ -733,11 +786,46 @@ private:
     std::string name;
     work_fn_t work;
     std::atomic<bool> done{false};
+    bool polls_outside = true;
   };
+
+  static constexpr std::size_t IDLE_SPIN_ROUNDS = 64;
+
+  // Any node's progress may make another's work ready, so a worker that made
+  // progress bumps the epoch and wakes the sleepers. The sleeper count keeps
+  // the lock off the hot path when nobody sleeps; both sides use seq_cst so a
+  // sleeper that registered is always seen, or saw the new epoch itself.
+  auto signal_progress() noexcept -> void
+  {
+    m_epoch.fetch_add(1, std::memory_order_seq_cst);
+    if (m_sleepers.load(std::memory_order_seq_cst) > 0)
+    {
+      const std::lock_guard<std::mutex> lock(m_wake_mutex);
+      m_wake_cv.notify_all();
+    }
+  }
+
+  auto sleep_until_progress(uint64_t seen, std::chrono::microseconds timeout, const std::stop_token& stoken) noexcept
+      -> void
+  {
+    m_sleepers.fetch_add(1, std::memory_order_seq_cst);
+    {
+      std::unique_lock<std::mutex> lock(m_wake_mutex);
+      (void)m_wake_cv.wait_for(lock, timeout, [&] {
+        return m_epoch.load(std::memory_order_seq_cst) != seen || stoken.stop_requested() ||
+               m_stop_requested.load(std::memory_order_acquire);
+      });
+    }
+    m_sleepers.fetch_sub(1, std::memory_order_seq_cst);
+  }
 
   std::vector<std::unique_ptr<node_t>> m_nodes;
   std::vector<std::jthread> m_threads;
   std::atomic<bool> m_stop_requested{false};
+  std::atomic<uint64_t> m_epoch{0};
+  std::atomic<uint32_t> m_sleepers{0};
+  std::mutex m_wake_mutex;
+  std::condition_variable m_wake_cv;
 };
 
 } // namespace sig

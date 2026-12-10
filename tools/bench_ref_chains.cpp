@@ -68,7 +68,7 @@ constexpr float TX_GAIN = 0.25F;
 auto rx_taps() -> std::vector<float>
 {
   std::vector<float> h(RX_TAPS);
-  (void)sig::fill_fir_lowpass<float>(h, 0.1, sig::window_e::blackman_harris_4, 8.6, true);
+  (void)sig::fill_fir_lowpass<float>(h, 0.1, sig::window_e::blackman_harris_4, 8.6, sig::tap_gain_e::unity);
   return h;
 }
 

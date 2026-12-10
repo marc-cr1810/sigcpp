@@ -2,6 +2,7 @@
 #pragma once
 
 #include "sig/core/config.hpp"
+#include "sig/core/version.hpp"
 #include "sig/core/error.hpp"
 #include "sig/core/types.hpp"
 #include "sig/core/buffer.hpp"

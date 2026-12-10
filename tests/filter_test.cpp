@@ -304,7 +304,7 @@ TEST_CASE("Halfband interpolation equals the general polyphase it specialises", 
   {
     aligned_buffer_t<float> proto(2 * half_taps - 1);
     const double beta = kaiser_beta(60.0);
-    REQUIRE(fill_fir_lowpass<float>(proto.span(), 0.25, window_e::kaiser, beta, true));
+    REQUIRE(fill_fir_lowpass<float>(proto.span(), 0.25, window_e::kaiser, beta, tap_gain_e::unity));
 
     // The property the whole optimisation rests on: at a cutoff of exactly
     // 0.25, every even non-zero offset from the centre is a null.
@@ -322,7 +322,7 @@ TEST_CASE("Halfband interpolation equals the general polyphase it specialises", 
     REQUIRE(hb.taps_per_arm() == half_taps);
 
     polyphase_resampler_t<std::complex<float>> pr;
-    REQUIRE(pr.configure(2, 1, std::span<const float>(proto.span()), true));
+    REQUIRE(pr.configure(2, 1, std::span<const float>(proto.span()), tap_gain_e::unity));
 
     aligned_buffer_t<std::complex<float>> in(IN_LEN);
     std::mt19937 rng(0x4B17u + static_cast<unsigned>(half_taps));
@@ -361,7 +361,7 @@ TEST_CASE("Halfband interpolation equals the general polyphase it specialises", 
   SECTION("streaming in uneven chunks matches one pass, and a split pair resumes")
   {
     aligned_buffer_t<float> proto(31);
-    REQUIRE(fill_fir_lowpass<float>(proto.span(), 0.25, window_e::kaiser, kaiser_beta(60.0), true));
+    REQUIRE(fill_fir_lowpass<float>(proto.span(), 0.25, window_e::kaiser, kaiser_beta(60.0), tap_gain_e::unity));
     halfband_interpolator_t<std::complex<float>> one;
     halfband_interpolator_t<std::complex<float>> many;
     REQUIRE(one.configure(std::span<const float>(proto.span())));

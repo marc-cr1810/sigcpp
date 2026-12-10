@@ -50,7 +50,7 @@ bool ok = sig::crc24a_lte_t::check_bits(tb_with_crc);
 All interleavers are templated over element type `T` so they work identically on unpacked bits (`uint8_t`), soft LLRs (`llr8_t`, `float`), or complex IQ symbols:
 
 * **`static_block_interleaver_t<Rows, Cols>`** & **`block_interleaver_t`**: `constexpr`-capable matrix write-by-row, read-by-column interleaving.
-* **`convolutional_interleaver_t<T>`**: DVB-style Forney triangular FIFO delay-line streaming interleaver (`is_deinterleaver = false`) and complementary deinterleaver (`is_deinterleaver = true`) with constant end-to-end latency `pair_delay() == B * (B - 1) * M`.
+* **`convolutional_interleaver_t<T>`**: DVB-style Forney triangular FIFO delay-line streaming interleaver (`interleave_dir_e::interleave`) and complementary deinterleaver (`interleave_dir_e::deinterleave`) with constant end-to-end latency `pair_delay() == B * (B - 1) * M`.
 * **`qpp_interleaver_t`**: 3GPP TS 36.212 contention-free Quadratic Permutation Polynomial $\pi(i) = (f_1 i + f_2 i^2) \bmod K$ with built-in LTE block-size lookup (`lookup_lte_qpp(K)` for $K \in [40, 6144]$) plus automatic bijection validation for custom `(K, f1, f2)`.
 
 ---
@@ -105,7 +105,7 @@ if (auto fixed = sig::rs_255_239_t::decode(cw.span()); fixed)
 
 `turbo_encoder_t` and `turbo_decoder_t` implement the 3GPP TS 36.212 rate-1/3 Parallel Concatenated Convolutional Code ($G(D) = [1, (1 + D + D^3)/(1 + D^2 + D^3)]$) with QPP interleaving and dual 3-step trellis termination (`3 * K + 12` coded bits):
 
-* Supports both fast **Normalized Max-Log-MAP** (`exact_log_map = false`, 0.75 extrinsic scaling) and **Log-MAP** (`exact_log_map = true`), dispatched through single-register 8-state `sig::simd::turbo_lte_siso_f32` kernels on AVX2.
+* Supports both fast **Normalized Max-Log-MAP** (`log_map_e::max_log`, the default, 0.75 extrinsic scaling) and **Log-MAP** (`log_map_e::exact`), dispatched through single-register 8-state `sig::simd::turbo_lte_siso_f32` kernels on AVX2.
 * Early-stopping cross-constituent hard-decision agreement check exits automatically once converged.
 
 ```cpp
@@ -115,6 +115,39 @@ sig::turbo_decoder_t t_dec(/*lte_block_size=*/1024);
 (void)t_enc.encode(info_bits.span(), coded_bits.span());
 auto stats = t_dec.decode(rx_llrs.span(), decoded_bits.span(), /*max_iterations=*/6);
 ```
+
+### Choosing a turbo decoder
+
+One decoder object offers four ways to decode. They differ in speed, latency and coding gain, and the fastest is not always the right one:
+
+| method | what it is | use it for |
+|---|---|---|
+| `decode` (float) | Max-Log-MAP, one frame at a time | the reference: full coding gain, one frame in and out |
+| `decode(..., log_map_e::exact)` | exact Log-MAP | sensitivity-limited links where 0.1–0.2 dB is worth 10–15× the time |
+| `decode_batch_i16` | int16, 16 frames in the 16 lanes | throughput: same coding gain as float, twice the speed, when you have 16 frames to hand |
+| `decode_windowed` | int16, one frame cut into 16 windows | latency: batch speed on a single frame, at some coding gain |
+
+All need `configure_lte(k, sig::batch_e::enabled)` except `decode`. Measured on one P-core (AVX2), 6 iterations, 1024 frames per point, BLER (frame error rate) and µs per frame:
+
+| K = 1408 | 0.5 dB | 0.75 dB | 1.0 dB | µs/frame |
+|---|---:|---:|---:|---:|
+| `decode` | 0.28 | 0.041 | 0.0010 | 217–267 |
+| `decode`, exact | 0.13 | 0.0098 | 0 | ~3600 |
+| `decode_batch_i16` | 0.28 | 0.044 | 0.0010 | 134–136 |
+| `decode_windowed` | 0.39 | 0.076 | 0.0029 | 122–134 |
+| turbofec | 0.77 | 0.34 | 0.061 | 169 |
+
+| K = 6144 | 0.25 dB | 0.5 dB | 0.75 dB | µs/frame |
+|---|---:|---:|---:|---:|
+| `decode` | 0.96 | 0.25 | 0.0020 | 1020–1208 |
+| `decode`, exact | 0.65 | 0.017 | 0 | ~17000 |
+| `decode_batch_i16` | 0.97 | 0.25 | 0.0020 | 586–597 |
+| `decode_windowed` | 0.98 | 0.32 | 0.0029 | 532–583 |
+| turbofec | 1.00 | 0.98 | 0.36 | 761 |
+
+**The windowed decoder's loss grows with fewer iterations.** Each window starts from its neighbours' edge metrics of the previous iteration, so every iteration also refines the window boundaries. At K = 1408 and 1 dB, with 4 iterations instead of 6, `decode` gives a BLER of 0.034 and `decode_windowed` 0.13: a quarter of a dB, where at 6 iterations it is a few hundredths. Give the windowed decoder at least 6 iterations, or use the batch decoder if frames can wait for each other.
+
+The decoders stop early once the two constituent decoders agree on every bit, so the time per frame falls as the SNR rises; a CRC stop hook (`lte_crc24b_stop_hook()`) makes that check exact.
 
 ---
 

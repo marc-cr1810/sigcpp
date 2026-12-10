@@ -1,0 +1,104 @@
+# Changelog
+
+Versioning follows [semver](https://semver.org) from 1.0. Before 1.0, a minor
+release (0.x.0) may break source compatibility, and every break is listed here
+with what to change; a patch release (0.x.y) never breaks it. The version is set
+in one place, `include/sig/core/version.hpp`, and is available to code as
+`sig::VERSION`.
+
+Areas marked *evolving* in [docs/stability.md](docs/stability.md) may change in
+any minor release; the rest change only when something here says so.
+
+## 0.2.0 — unreleased
+
+The release that makes the library consistent with itself. Every break below
+is a compile error at the old call site, not a silent change of meaning.
+
+### Breaking
+
+- **One stream contract.** Blocks that change the rate or work in whole groups
+  return `sig::io_count_t {consumed, produced}`: FIR and CIC decimators and
+  interpolators, resamplers, timing loops, the PFB channelizer and synthesizer,
+  and pipes. It replaces `resample_count_t`, `timing_count_t` and `pipe_io_t`,
+  and decimators and interpolators, which returned only a count. Use
+  `.produced` where a count was used.
+- **One validation policy.** `configure()` on `pll_t`, `costas_loop_t`,
+  `agc_t`, both timing loops, the scramblers and `mirrored_delay_t` returns
+  `result_t<void>` and rejects settings it cannot honour instead of clamping
+  them.
+- **Cycles/sample everywhere.** PLL and Costas frequency limits are set with
+  `set_frequency_limit()` in cycles/sample and seeded with
+  `set_normalized_frequency()`; `reset()` takes only a phase.
+- **Named settings instead of bare booleans.** `log_map_e` (turbo decoding,
+  soft demapping), `batch_e` (turbo and LDPC decoders), `combine_e` (rate
+  dematching), `interleave_dir_e` (convolutional interleaver), `tap_gain_e`
+  (FIR design, FIR and polyphase interpolators) and `freq_order_e`
+  (`fft_freqs`). `decode(llrs, out, 8, true)` becomes
+  `decode(llrs, out, 8, sig::log_map_e::exact)`.
+- `viterbi_decoder_t::decode_soft` and `decode_soft_f32` are both `decode`,
+  overloaded on the LLR type.
+- `nco_t::generate` returns the number of samples written.
+- `agc_t`'s settings constructor requires the target level.
+- `additive_scrambler_t::ccsds()` takes no seed: CCSDS fixes the starting
+  state.
+- Pipes size their tiles themselves. `DEFAULT_PIPE_TILE_SAMPLES` is now
+  `PIPE_TILE_AUTO` (0) rather than 512, so a chain's `TILE_SAMPLES` is 0
+  unless built with `make_pipeline<N>()`; `tile_samples<InT>()` gives the size
+  in use. Output is unchanged; only speed and stack use differ.
+
+### Added
+
+- `sig::create<T>(args...)` and `sig::create<&T::configure_x>(args...)`:
+  checked construction that returns the block only if it configured.
+- `fft_plan_t::staged_scratch_size()`. A transform into an output that is not
+  64-byte aligned runs in aligned scratch and copies out once, recovering part
+  of the 15-40% such outputs cost.
+- `fast_convolver_t` follows `fir_t`'s contract and composes in pipes.
+- `pfb_synthesizer_t::process`.
+- Real-float SIMD resampler kernel; dispatch tables filled by name.
+- Golden vectors in `tests/vectors/`, checked by `make test` with no reference
+  library installed: turbofec's turbo encoder on all 188 LTE block sizes, its
+  rate matcher from heavy puncturing to repetition at every redundancy
+  version, and noisy frames its decoder recovers. Regenerate them with
+  `sigcpp-gen-vectors`.
+- `sig::VERSION` and `SIG_VERSION_MAJOR/MINOR/PATCH` in
+  `<sig/core/version.hpp>`; the shared library's SONAME carries the minor
+  version while the major is 0.
+- Pipe tiles sized from a stack budget, `SIG_PIPE_TILE_STACK_BYTES` (64 KB
+  hosted, 16 KB freestanding), and no longer cleared on every call: the
+  benchmark receiver goes from 512- to 2048-sample tiles, and the pipe from
+  8-20% behind calling the blocks yourself to level with it.
+- Pipe bursts: `chain.flush<InT>(out)` feeds zeros until the response to the
+  last real input is out (`flush_length()` of them, resumable), and
+  `chain.preroll(history)` settles a chain on samples it then discards.
+- Pipe fan-out: `tee_stage(branch, sink)` passes its input through and also
+  feeds it to another stage or chain, whose output goes to `sink`.
+- Pipe profiling: `chain.process(in, out, profile)` counts each stage's calls,
+  samples and time; without a profile the call compiles as before.
+- Pipe diagnostics: composing a non-stage with `|` fails at the `|` with a
+  message saying what a stage needs, and a call whose stages do not fit names
+  the first stage that cannot take its input
+  (`sig::stage_cannot_take_input<Stage, In>`). The pipelines guide has a
+  "Writing a stage" section.
+- Flowgraph: idle workers sleep until a node makes progress instead of
+  polling every 25 us (sources still poll, every 50 us). An idle-heavy
+  ten-node graph used 61% less CPU. `run_threaded(n)` and `start(n)` run the
+  graph on a pool of `n` workers.
+- [docs/stability.md](docs/stability.md): what is tested where, what is
+  stable, and what each part guarantees.
+
+### Fixed
+
+- `agc_t` in block-gain mode depended on how its input was split into calls.
+- `agc_t` could not be default-constructed.
+- `additive_scrambler_t::ccsds()` had its taps reversed and did not produce the
+  CCSDS 131.0-B sequence. Found by the new golden-vector test, which checks it
+  and the 802.11 scrambler against the sequences printed in the standards.
+
+## 0.1.0
+
+The first public state of the library (commit a46bbda): FFT, filters and
+multirate, spectral analysis, modems, synchronization, FEC (convolutional,
+Reed-Solomon, BCH, turbo, LDPC, polar), compile-time pipes and a threaded
+flowgraph runtime, with runtime SIMD dispatch for SSE4.1, AVX2, AVX-512 and
+NEON.

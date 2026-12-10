@@ -54,7 +54,7 @@ chan.set_noise_variance(n0);
 `qam_modem_t` implements unit-average-energy ($\mathbb{E}[|s|^2] = 1$) square Gray-mapped $M$-QAM constellations using **separable 1D $\sqrt{M}$-PAM rails**:
 
 * **$\mathcal{O}(1)$ hard slicing (`slice_symbol`, `demodulate_hard`)**: direct clamped integer rail quantization + `gray_encode` without scanning all $M$ points.
-* **$\mathcal{O}(\sqrt{M})$ soft demapping (`demodulate_llr`, `demodulate_llr8`)**: evaluates independent I and Q 1D PAM distances ($64$ real distances for 4096-QAM instead of $4096$ 2D Euclidean distances). Pass `exact_log_map = false` (default) for fast Max-Log-MAP or `exact_log_map = true` for exact Jacobian-logarithm Log-MAP.
+* **$\mathcal{O}(\sqrt{M})$ soft demapping (`demodulate_llr`, `demodulate_llr8`)**: evaluates independent I and Q 1D PAM distances ($64$ real distances for 4096-QAM instead of $4096$ 2D Euclidean distances). Pass `log_map_e::max_log` (default) for fast Max-Log-MAP or `log_map_e::exact` for exact Jacobian-logarithm Log-MAP.
 
 ```cpp
 sig::qam_modem_t<float, 64> qam64; // 6 bits/symbol (3 bits I rail, 3 bits Q rail)
@@ -64,7 +64,7 @@ sig::aligned_buffer_t<std::complex<float>> iq(1000);
 sig::aligned_buffer_t<float> soft_llr(6000);
 
 (void)qam64.modulate_bits(bits.span(), iq.span());
-(void)qam64.demodulate_llr(iq.span(), /*noise_variance=*/0.02f, soft_llr.span(), /*exact_log_map=*/true);
+(void)qam64.demodulate_llr(iq.span(), /*noise_variance=*/0.02f, soft_llr.span(), sig::log_map_e::exact);
 ```
 
 ### Differential PSK (`dpsk_modem_t<T, Order>`)
@@ -189,6 +189,16 @@ bool ok = agc.locked();
 ```
 
 With `set_gain_interval(n)` the AGC holds one gain per block of `n` samples, which makes it a scale and a reduction instead of a per-sample loop. A block that straddles two calls is finished in the second, so the output does not depend on how the stream is split.
+
+**What block gain costs.** It is about 30× cheaper than the per-sample loop, and it holds a level as well as long as the signal changes slowly against the block. It cannot follow fades that change within a block: keep `n` well below the loop's time constant, about `1 / bandwidth` samples. Output level error on a tone with a ±10 dB sinusoidal fade, bandwidth 0.01:
+
+| fade rate (cycles/sample) | per-sample | `n` = 64 | `n` = 256 |
+|---|---:|---:|---:|
+| 1e-5 | 0.04 dB | 0.06 dB | 0.23 dB |
+| 1e-4 | 0.44 dB | 0.57 dB | 2.24 dB |
+| 1e-3 | 3.77 dB | 4.95 dB | 8.68 dB |
+
+Use per-sample gain where the envelope moves within a few hundred samples (bursts, fast fading); use block gain for a steady channel.
 
 ---
 

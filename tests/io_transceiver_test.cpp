@@ -284,7 +284,7 @@ TEST_CASE("End-to-end packet transceiver recovers CRC-32 + scrambled + QC-LDPC +
   std::copy_n(data_syms.data(), NUM_DATA_SYMS, tx_syms.data() + GUARD_SYMS + PREAMBLE_LEN);
 
   constexpr auto RRC_TAPS = design_rrc<float, 49>(static_cast<double>(SPS), 0.35);
-  fir_interpolator_t<std::complex<float>, float> tx_interp(RRC_TAPS, SPS, /*scale=*/false);
+  fir_interpolator_t<std::complex<float>, float> tx_interp(RRC_TAPS, SPS, sig::tap_gain_e::as_given);
   aligned_buffer_t<std::complex<float>> tx_iq(TOTAL_SYMS * SPS);
   REQUIRE(tx_interp.process(tx_syms.span(), tx_iq.span()).produced == tx_iq.size());
 

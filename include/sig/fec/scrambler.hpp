@@ -162,10 +162,18 @@ public:
     return additive_scrambler_t{15, (1U << 13) | (1U << 14), seed};
   }
 
-  // CCSDS 131.0-B pseudo-randomizer: h(x) = x^8 + x^7 + x^5 + x^3 + 1.
-  [[nodiscard]] static constexpr auto ccsds(uint32_t seed = 0xFFU) noexcept -> additive_scrambler_t
+  // CCSDS 131.0-B pseudo-randomizer: h(x) = x^8 + x^7 + x^5 + x^3 + 1 from the
+  // all-ones state, so a frame's sequence starts FF 48 0E C0 9A 0D ...
+  //
+  // This class's register holds the last eight output bits and outputs its
+  // feedback, so the standard's taps land at 1, 3, 5 and 8, and its all-ones
+  // starting register is the state 0x58 here: the eight bits that precede the
+  // sequence. The standard fixes the starting state, so there is no seed; call
+  // reset() at each frame. (Before 0.2 this preset had the taps reversed and
+  // did not produce the CCSDS sequence.)
+  [[nodiscard]] static constexpr auto ccsds() noexcept -> additive_scrambler_t
   {
-    return additive_scrambler_t{8, (1U << 2) | (1U << 4) | (1U << 6) | (1U << 7), seed};
+    return additive_scrambler_t{8, (1U << 0) | (1U << 2) | (1U << 4) | (1U << 7), 0x58U};
   }
 
   // ITU-T O.150 PRBS-15: 1 + x^-14 + x^-15.

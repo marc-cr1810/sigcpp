@@ -69,6 +69,12 @@ sig::aligned_buffer_t<std::complex<float>> thread_scratch(shared_plan.scratch_si
 shared_plan.forward(in_span, out_span, thread_scratch.span());
 ```
 
+### Buffers that are not 64-byte aligned
+
+Any alignment works, but `out` matters: the decimation-in-time path uses it as its working buffer for every pass, so an output that is not 64-byte aligned slowed transforms by 15–40%. An input that is not aligned costs a few percent; it is read once.
+
+A plan of 512 points or more now runs such a transform in aligned scratch and copies the result out once. That costs one copy instead of a misaligned load and store on every pass. Plans' own scratch includes the room, so `plan.forward(in, out)` stages on its own. With caller scratch (the shared `const` plan above), pass `plan.staged_scratch_size()` elements to get staging; `plan.scratch_size()` still works, without it. Results are bit for bit the same either way. Aligned buffers, `aligned_buffer_t` or `static_buffer_t`, remain the fast path.
+
 ---
 
 ## Real half-spectrum FFT (`sig::rfft_plan_t<T>`)
@@ -91,7 +97,7 @@ rfft.inverse(half_spec.span(), audio.span());
 
 * `sig::next_fast_fft_size(n)` — smallest 5-smooth length $2^a 3^b 5^c \ge n$ (e.g., `next_fast_fft_size(1025) == 1080` rather than jumping all the way to `2048`).
 * `sig::fft_shift(span)` / `sig::ifft_shift(span)` — zero-allocation DC-centering for both even and odd lengths (in-place or out-of-place).
-* `sig::fft_freqs(out_span, sample_rate_hz, shifted)` & `sig::rfft_freqs(out_span, n_fft, sample_rate_hz)` — populate bin center frequencies in Hz.
+* `sig::fft_freqs(out_span, sample_rate_hz, freq_order_e::centered)` & `sig::rfft_freqs(out_span, n_fft, sample_rate_hz)` — populate bin center frequencies in Hz.
 
 ---
 

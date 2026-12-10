@@ -253,10 +253,10 @@ public:
     (void)configure(block_size, qpp_f1, qpp_f2);
   }
 
-  // `enable_batch` additionally allocates the interleaved working set
+  // `batch_e::enabled` additionally allocates the interleaved working set
   // `decode_batch` needs -- roughly `BATCH_FRAMES` times the single-frame one,
   // so it is opt-in and callers that only use `decode()` never pay for it.
-  [[nodiscard]] auto configure_lte(std::size_t lte_block_size, bool enable_batch = false) noexcept -> result_t<void>
+  [[nodiscard]] auto configure_lte(std::size_t lte_block_size, batch_e batch = batch_e::disabled) noexcept -> result_t<void>
   {
     const auto p = lookup_lte_qpp(lte_block_size);
     if (!p)
@@ -264,14 +264,14 @@ public:
       m_valid = false;
       return std::unexpected(p.error());
     }
-    return configure(p->block_size, p->f1, p->f2, enable_batch);
+    return configure(p->block_size, p->f1, p->f2, batch);
   }
 
   [[nodiscard]] auto configure(
       std::size_t block_size,
       uint32_t qpp_f1,
       uint32_t qpp_f2,
-      bool enable_batch = false) noexcept -> result_t<void>
+      batch_e batch = batch_e::disabled) noexcept -> result_t<void>
   {
     m_valid = false;
     if (const auto r = m_qpp.configure(block_size, qpp_f1, qpp_f2); !r)
@@ -296,7 +296,7 @@ public:
     }
 
     m_batch_ready = false;
-    if (enable_batch)
+    if (batch == batch_e::enabled)
     {
       constexpr std::size_t b = BATCH_FRAMES;
       if (!m_bsys.resize(block_size * b) ||
@@ -373,13 +373,13 @@ public:
   }
 
   // Decode floating-point LLRs (`L > 0` => bit 0, `L < 0` => bit 1).
-  // Set `exact_log_map = true` for exact Jacobian-logarithm Log-MAP, or `false`
-  // (default) for fast Normalized Max-Log-MAP (0.75 extrinsic scaling).
+  // `log_map_e::exact` runs exact Jacobian-logarithm Log-MAP; the default,
+  // `log_map_e::max_log`, runs Normalized Max-Log-MAP (0.75 extrinsic scaling).
   [[nodiscard]] auto decode(
       std::span<const float> coded_llrs,
       std::span<uint8_t> info_out,
       std::size_t max_iterations = 6,
-      bool exact_log_map = false,
+      log_map_e metric = log_map_e::max_log,
       turbo_stop_hook_t stop_hook = {}) noexcept -> result_t<turbo_decode_stats_t>
   {
     if (!m_valid || max_iterations == 0)
@@ -410,6 +410,7 @@ public:
     }
 
     m_ext_2to1.fill(0.0f);
+    const bool exact_log_map = metric == log_map_e::exact;
     const float ext_scale = exact_log_map ? 1.0f : 0.75f;
     std::size_t agree_streak = 0;
     std::size_t iters_done = 0;
@@ -496,7 +497,7 @@ public:
   // horizontal reductions disappear, and a step's eight state updates are
   // independent of one another, so they pipeline.
   //
-  // Requires `configure(..., enable_batch = true)`. `coded_llrs` holds
+  // Requires `configure(..., batch_e::enabled)`. `coded_llrs` holds
   // `frames * coded_size()` values frame-major, `info_out` takes `frames * K`
   // bits frame-major, and `stats_out`, if given, one record per frame. A group
   // shares its iteration loop, so it runs until every frame in the group has
@@ -507,7 +508,7 @@ public:
       std::span<uint8_t> info_out,
       std::size_t frames,
       std::size_t max_iterations = 6,
-      bool exact_log_map = false,
+      log_map_e metric = log_map_e::max_log,
       std::span<turbo_decode_stats_t> stats_out = {}) noexcept -> result_t<std::size_t>
   {
     if (!m_valid || !m_batch_ready || max_iterations == 0)
@@ -523,6 +524,7 @@ public:
 
     constexpr std::size_t B = BATCH_FRAMES;
     const auto perm = m_qpp.permutation();
+    const bool exact_log_map = metric == log_map_e::exact;
     const float ext_scale = exact_log_map ? 1.0f : 0.75f;
     std::size_t converged_frames = 0;
 
@@ -669,7 +671,7 @@ public:
     const auto perm = m_qpp.permutation();
     std::size_t converged_frames = 0;
 
-    const auto quantize = [SCALE, CLIP](float v) noexcept -> int16_t
+    const auto quantize = [CLIP](float v) noexcept -> int16_t
     {
       const float scaled = v * static_cast<float>(SCALE);
       const int rounded = static_cast<int>(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
@@ -820,7 +822,7 @@ public:
     const std::size_t kw = k / B;
     const auto perm = m_qpp.permutation();
 
-    const auto quantize = [SCALE, CLIP](float v) noexcept -> int16_t
+    const auto quantize = [CLIP](float v) noexcept -> int16_t
     {
       const float scaled = v * static_cast<float>(SCALE);
       const int rounded = static_cast<int>(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
@@ -828,7 +830,7 @@ public:
     };
     // Frame index of a window-layout slot, the inverse of the `w_index` used to
     // build the composed permutation.
-    const auto frame_of = [kw, B](std::size_t j) noexcept -> std::size_t
+    const auto frame_of = [kw](std::size_t j) noexcept -> std::size_t
     { return (j % B) * kw + (j / B); };
 
     const float* src = coded_llrs.data();
@@ -987,7 +989,7 @@ public:
       std::span<const llr8_t> coded_llrs,
       std::span<uint8_t> info_out,
       std::size_t max_iterations = 6,
-      bool exact_log_map = false,
+      log_map_e metric = log_map_e::max_log,
       float inv_scale = 0.125f,
       turbo_stop_hook_t stop_hook = {}) noexcept -> result_t<turbo_decode_stats_t>
   {
@@ -1000,7 +1002,7 @@ public:
     {
       m_f32_scratch[i] = static_cast<float>(coded_llrs[i].raw) * inv_scale;
     }
-    return decode(m_f32_scratch.span().first(n_in), info_out, max_iterations, exact_log_map, stop_hook);
+    return decode(m_f32_scratch.span().first(n_in), info_out, max_iterations, metric, stop_hook);
   }
 
 private:

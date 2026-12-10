@@ -42,12 +42,32 @@ concept block_process_pair_c = requires(
   { stage.process(in, out).produced } -> std::convertible_to<std::size_t>;
 };
 
+// What a chain reports as a stage's output when the stage cannot take the
+// samples it is given: no `process(span<const InT>, span<Out>)` returning a
+// count or `io_count_t`, and no `step(InT)`. It is never instantiated; its
+// name is the diagnostic. A chain stops at the first one, so a call that does
+// not compile names, in this type, the stage that broke it and the input it
+// was handed:
+//
+//   no matching function for call to `process(span<iq16_t>, span<complex<float>>)`
+//   ... span<sig::stage_cannot_take_input<sig::fir_t<...>, sig::iq16_t>> ...
+template <typename Stage, typename InT>
+struct stage_cannot_take_input;
+
 namespace detail
 {
 
+template <typename T>
+inline constexpr bool IS_STAGE_FAILURE_V = false;
+
+template <typename Stage, typename InT>
+inline constexpr bool IS_STAGE_FAILURE_V<stage_cannot_take_input<Stage, InT>> = true;
+
+// Fallback: none of the ways below gives an output type.
 template <typename Stage, typename InT, typename = void>
 struct stage_output_impl_t
 {
+  using type = stage_cannot_take_input<std::remove_cvref_t<Stage>, InT>;
 };
 
 // Priority 1: Stage declares `pipe_output_t` or `template pipe_output_for_t<InT>`.
@@ -58,9 +78,15 @@ struct stage_output_impl_t<Stage, InT, void>
   using type = typename std::remove_cvref_t<Stage>::template pipe_output_for_t<InT>;
 };
 
+// A declared output type counts only if the stage can take InT to make it.
+template <typename Stage, typename InT, typename OutT>
+concept takes_input_c = block_process_count_c<Stage, InT, OutT> || block_process_pair_c<Stage, InT, OutT> ||
+                        sample_step_c<Stage, InT>;
+
 template <typename Stage, typename InT>
   requires (!requires { typename std::remove_cvref_t<Stage>::template pipe_output_for_t<InT>; }) &&
-           requires { typename std::remove_cvref_t<Stage>::pipe_output_t; }
+           requires { typename std::remove_cvref_t<Stage>::pipe_output_t; } &&
+           takes_input_c<Stage, InT, typename std::remove_cvref_t<Stage>::pipe_output_t>
 struct stage_output_impl_t<Stage, InT, void>
 {
   using type = typename std::remove_cvref_t<Stage>::pipe_output_t;
@@ -81,7 +107,8 @@ template <typename Stage, typename InT>
   requires (!requires { typename std::remove_cvref_t<Stage>::template pipe_output_for_t<InT>; }) &&
            (!requires { typename std::remove_cvref_t<Stage>::pipe_output_t; }) &&
            (!sample_step_c<Stage, InT>) &&
-           requires { typename std::remove_cvref_t<Stage>::output_t; }
+           requires { typename std::remove_cvref_t<Stage>::output_t; } &&
+           takes_input_c<Stage, InT, typename std::remove_cvref_t<Stage>::output_t>
 struct stage_output_impl_t<Stage, InT, void>
 {
   using type = typename std::remove_cvref_t<Stage>::output_t;
@@ -314,7 +341,10 @@ template <typename InT, typename OutT, typename Stage>
   }
   else
   {
-    static_assert(sample_step_c<raw_t, InT>, "Stage does not satisfy block or sample DSP interface");
+    static_assert(sample_step_c<raw_t, InT>,
+                  "sig pipe: a stage cannot take the samples it is given. It needs "
+                  "process(std::span<const In>, std::span<Out>) returning a count or sig::io_count_t, or "
+                  "step(In); the template arguments of this invoke_stage name the input and the stage.");
     const std::size_t n = std::min(in.size(), out.size());
     for (std::size_t k = 0; k < n; ++k)
     {

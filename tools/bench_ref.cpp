@@ -128,15 +128,17 @@ auto bench_fft() -> void
   };
 
   std::printf("\nFFT, forward, complex float, microseconds (lower is better)\n");
-  std::printf("%-8s %-13s %10s", "N", "size class", "sigcpp");
+  std::printf("+8B: input and output 8 bytes off a 64-byte boundary, as a sub-span of a\n"
+              "larger capture or a std::vector gives (FFTW planned with FFTW_UNALIGNED)\n");
+  std::printf("%-8s %-13s %10s %10s", "N", "size class", "sigcpp", "sig +8B");
 #if SIGCPP_HAVE_FFTW
-  std::printf(" %10s %10s", "fftw-est", "fftw-meas");
+  std::printf(" %10s %10s %10s", "fftw-est", "fftw-meas", "meas +8B");
 #endif
 #if SIGCPP_HAVE_POCKETFFT
   std::printf(" %10s", "pocketfft");
 #endif
   std::printf("   %s\n", "ratios vs sigcpp");
-  std::printf("%s\n", std::string(100, '-').c_str());
+  std::printf("%s\n", std::string(130, '-').c_str());
 
   for (const std::size_t n : sizes)
   {
@@ -146,16 +148,21 @@ auto bench_fft() -> void
       std::printf("%-8zu configure failed\n", n);
       continue;
     }
-    aligned_buffer_t<std::complex<float>> in(n);
-    aligned_buffer_t<std::complex<float>> out(n);
+    aligned_buffer_t<std::complex<float>> in(n + 1);
+    aligned_buffer_t<std::complex<float>> out(n + 1);
     prng_t rng(17);
-    for (std::size_t i = 0; i < n; ++i)
+    for (std::size_t i = 0; i < n + 1; ++i)
     {
       in[i] = rng.complex_normal_unit<float>();
     }
+    const std::span<const std::complex<float>> in_a(in.data(), n);
+    const std::span<std::complex<float>> out_a(out.data(), n);
+    const std::span<const std::complex<float>> in_m(in.data() + 1, n);
+    const std::span<std::complex<float>> out_m(out.data() + 1, n);
 
-    const double t_sig = best_us([&] { (void)plan.forward(in.span(), out.span()); }, n);
-    std::printf("%-8zu %-13s %10.3f", n, size_kind(n), t_sig);
+    const double t_sig_m = best_us([&] { (void)plan.forward(in_m, out_m); }, n);
+    const double t_sig = best_us([&] { (void)plan.forward(in_a, out_a); }, n);
+    std::printf("%-8zu %-13s %10.3f %10.3f", n, size_kind(n), t_sig, t_sig_m);
 
     double worst_err = 0.0;
 
@@ -183,7 +190,7 @@ auto bench_fft() -> void
       {
         ref[i] = {fout[i][0], fout[i][1]};
       }
-      worst_err = std::max(worst_err, max_rel_error(out.span(), ref));
+      worst_err = std::max(worst_err, max_rel_error(out_a, ref));
     }
     fftwf_destroy_plan(pe);
 
@@ -193,9 +200,25 @@ auto bench_fft() -> void
     load_fftw_input();
     const double t_meas = best_us([&] { fftwf_execute(pm); }, n);
     fftwf_destroy_plan(pm);
+
+    // The same transform 8 bytes off alignment, which FFTW only accepts from
+    // a plan made for it.
+    auto* fin_big = static_cast<fftwf_complex*>(fftwf_malloc(sizeof(fftwf_complex) * (n + 1)));
+    auto* fout_big = static_cast<fftwf_complex*>(fftwf_malloc(sizeof(fftwf_complex) * (n + 1)));
+    fftwf_plan pu = fftwf_plan_dft_1d(
+        static_cast<int>(n), fin_big + 1, fout_big + 1, FFTW_FORWARD, FFTW_MEASURE | FFTW_UNALIGNED);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      fin_big[i + 1][0] = in[i].real();
+      fin_big[i + 1][1] = in[i].imag();
+    }
+    const double t_meas_m = best_us([&] { fftwf_execute(pu); }, n);
+    fftwf_destroy_plan(pu);
+    fftwf_free(fin_big);
+    fftwf_free(fout_big);
     fftwf_free(fin);
     fftwf_free(fout);
-    std::printf(" %10.3f %10.3f", t_est, t_meas);
+    std::printf(" %10.3f %10.3f %10.3f", t_est, t_meas, t_meas_m);
 #endif
 
 #if SIGCPP_HAVE_POCKETFFT
@@ -214,13 +237,13 @@ auto bench_fft() -> void
                          pout.data(), 1.0F);
         },
         n);
-    worst_err = std::max(worst_err, max_rel_error(out.span(), pout));
+    worst_err = std::max(worst_err, max_rel_error(out_a, pout));
     std::printf(" %10.3f", t_pf);
 #endif
 
     std::printf("   ");
 #if SIGCPP_HAVE_FFTW
-    std::printf("est %.2fx meas %.2fx ", t_est / t_sig, t_meas / t_sig);
+    std::printf("est %.2fx meas %.2fx +8B %.2fx ", t_est / t_sig, t_meas / t_sig, t_meas_m / t_sig_m);
 #endif
 #if SIGCPP_HAVE_POCKETFFT
     std::printf("pfft %.2fx ", t_pf / t_sig);
@@ -453,19 +476,19 @@ auto bench_turbo() -> void
   // Equal-quality decode comparison. Speed is only meaningful beside the error
   // rate it was achieved at, so both are reported; the representations differ
   // by design (turbofec int8, sigcpp float and int16) and that is the point.
-  std::printf("\nLTE turbo decoder, K=6144, 6 iterations, %d frames per point\n", 128);
+  constexpr std::size_t FRAMES = 1024;
+  constexpr std::size_t ITERS = 6;
+  for (const std::size_t K : {std::size_t{1408}, std::size_t{6144}})
+  {
+  std::printf("\nLTE turbo decoder, K=%zu, %zu iterations, %zu frames per point\n", K, ITERS, FRAMES);
   std::printf("%-23s %7s %10s %10s %10s %10s\n", "decoder", "Eb/N0", "us/frame", "Mbps", "BER", "BLER");
   std::printf("%s\n", std::string(74, '-').c_str());
-
-  constexpr std::size_t K = 6144;
-  constexpr std::size_t FRAMES = 128;
-  constexpr std::size_t ITERS = 6;
 
   // Swept rather than taken at one point. At 1.0 dB all three decoders are
   // error-free and at -0.5 dB all three fail, so a speed table at either says
   // nothing about quality. These points bracket the waterfall, where the two
   // implementations' thresholds actually separate.
-  for (const double EBNO_DB : {0.25, 0.5, 0.75, 1.0})
+  for (const double EBNO_DB : {0.25, 0.5, 0.75, 1.0, 1.25})
   {
 
   turbo_encoder_t enc;
@@ -537,10 +560,38 @@ auto bench_turbo() -> void
            std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(FRAMES), be, fe);
   }
 
+  // sigcpp, single frame, float, exact Log-MAP: the best this decoder does.
+  {
+    turbo_decoder_t dec;
+    if (!dec.configure_lte(K))
+    {
+      std::printf("  decoder configure failed\n");
+      break;
+    }
+    aligned_buffer_t<uint8_t> out(K);
+    std::size_t be = 0;
+    std::size_t fe = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (std::size_t f = 0; f < FRAMES; ++f)
+    {
+      (void)dec.decode(std::span<const float>(llr[f]), out.span(), ITERS, sig::log_map_e::exact);
+      std::size_t e = 0;
+      for (std::size_t i = 0; i < K; ++i)
+      {
+        e += (out[i] != info[f][i]) ? 1U : 0U;
+      }
+      be += e;
+      fe += (e != 0) ? 1U : 0U;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    report("sigcpp f32 exact",
+           std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(FRAMES), be, fe);
+  }
+
   // sigcpp, 16 frames per batch, int16.
   {
     turbo_decoder_t dec;
-    if (!dec.configure_lte(K, true))
+    if (!dec.configure_lte(K, sig::batch_e::enabled))
     {
       std::printf("  batch decoder configure failed\n");
     }
@@ -581,7 +632,7 @@ auto bench_turbo() -> void
   // batching assumed.
   {
     turbo_decoder_t dec;
-    if (!dec.configure_lte(K, true) || !dec.windowing_available())
+    if (!dec.configure_lte(K, sig::batch_e::enabled) || !dec.windowing_available())
     {
       std::printf("  windowed decoder unavailable\n");
     }
@@ -664,6 +715,7 @@ auto bench_turbo() -> void
            std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(FRAMES), be, fe);
   }
   std::printf("\n");
+  }
   }
 #else
   std::printf("\n  (turbofec not found: point -DTURBOFEC_INCLUDE_DIR and -DTURBOFEC_LIBRARY at a checkout\n");

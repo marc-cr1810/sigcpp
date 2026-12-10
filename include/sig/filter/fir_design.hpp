@@ -93,7 +93,7 @@ constexpr auto fill_fir_lowpass(
     double cutoff_norm,
     window_e window = window_e::hamming,
     double window_param = 8.6,
-    bool scale_unity_dc = true) noexcept -> result_t<void>
+    tap_gain_e gain = tap_gain_e::unity) noexcept -> result_t<void>
 {
   const std::size_t n = taps_out.size();
   if (n == 0 || cutoff_norm <= 0.0 || cutoff_norm >= 0.5)
@@ -113,7 +113,7 @@ constexpr auto fill_fir_lowpass(
     sum += val;
   }
 
-  if (scale_unity_dc && cx::abs(sum) > 1e-15)
+  if (gain == tap_gain_e::unity && cx::abs(sum) > 1e-15)
   {
     const T inv_sum = static_cast<T>(1.0 / sum);
     for (auto& h : taps_out)
@@ -131,7 +131,7 @@ template <real_sample_c T, std::size_t NumTaps>
     double window_param = 8.6) noexcept -> std::array<T, NumTaps>
 {
   std::array<T, NumTaps> h{};
-  (void)fill_fir_lowpass<T>(h, cutoff_norm, window, window_param, true);
+  (void)fill_fir_lowpass<T>(h, cutoff_norm, window, window_param, tap_gain_e::unity);
   return h;
 }
 
@@ -149,7 +149,7 @@ constexpr auto fill_fir_highpass(
     return std::unexpected(error_e::invalid_argument);
   }
 
-  if (const auto r = fill_fir_lowpass<T>(taps_out, cutoff_norm, window, window_param, true); !r)
+  if (const auto r = fill_fir_lowpass<T>(taps_out, cutoff_norm, window, window_param, tap_gain_e::unity); !r)
   {
     return r;
   }

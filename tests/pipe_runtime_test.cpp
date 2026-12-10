@@ -4,10 +4,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <numbers>
 #include <thread>
 #include <vector>
@@ -104,7 +106,7 @@ TEST_CASE("Layer 2 operator| pipelines fuse homogeneous and multirate chains wit
     constexpr std::size_t INTERP = 4;
     constexpr auto TAPS = design_rrc<float, 33>(4.0, 0.35);
 
-    fir_interpolator_t<std::complex<float>, float> interp(TAPS, INTERP, /*scale=*/true);
+    fir_interpolator_t<std::complex<float>, float> interp(TAPS, INTERP, sig::tap_gain_e::unity);
     fir_t<std::complex<float>, float, 17> post_fir(design_fir_lowpass<float, 17>(0.25, window_e::hann));
 
     auto tx_pipe = interp |
@@ -818,4 +820,252 @@ TEST_CASE("sample_rate_hz tags state the rate of the stream they are on", "[runt
     REQUIRE(seen[0].value.f64 == 500000.0);
     REQUIRE(seen[1].value.u64 == 500000U);
   }
+}
+
+TEST_CASE("Pipes size tiles to the stack budget, flush and preroll bursts, fan out and profile", "[pipe][burst]")
+{
+  using cf = std::complex<float>;
+  constexpr auto LP = design_fir_lowpass<float, 33>(0.10, window_e::blackman_harris_4);
+  constexpr std::size_t N = 6000;
+  std::vector<cf> in(N);
+  for (std::size_t i = 0; i < N; ++i)
+  {
+    in[i] = cf(std::sin(0.013f * static_cast<float>(i)), std::cos(0.007f * static_cast<float>(i * i % 1013)));
+  }
+  const auto max_rel = [](std::span<const cf> a, std::span<const cf> b) {
+    float worst = 0.0f;
+    float peak = 1e-30f;
+    for (std::size_t i = 0; i < a.size(); ++i)
+    {
+      worst = std::max(worst, std::abs(a[i] - b[i]));
+      peak = std::max(peak, std::abs(b[i]));
+    }
+    return worst / peak;
+  };
+
+  SECTION("The automatic tile fits the stack budget and changes nothing but speed")
+  {
+    fir_t<cf, float, 33> a1(LP);
+    fir_decimator_t<cf, float, 33> d1(LP, 4);
+    fir_t<cf, float, 33> b1(LP);
+    auto auto_chain = a1 | d1 | b1;
+    using auto_t = decltype(auto_chain);
+    // Two cf32 boundaries: 16 bytes per sample of tile.
+    STATIC_REQUIRE(auto_t::tile_samples<cf>() == std::min<std::size_t>(PIPE_TILE_MAX, PIPE_TILE_STACK_BYTES / 16));
+
+    fir_t<cf, float, 33> a2(LP);
+    fir_decimator_t<cf, float, 33> d2(LP, 4);
+    fir_t<cf, float, 33> b2(LP);
+    auto fixed = make_pipeline<512>(a2, d2, b2);
+    STATIC_REQUIRE(decltype(fixed)::tile_samples<cf>() == 512);
+
+    std::vector<cf> o1(N / 4 + 1);
+    std::vector<cf> o2(N / 4 + 1);
+    const auto io1 = auto_chain.process(std::span<const cf>(in), std::span<cf>(o1));
+    const auto io2 = fixed.process(std::span<const cf>(in), std::span<cf>(o2));
+    REQUIRE(io1 == io2);
+    CHECK(max_rel(std::span<const cf>(o1).first(io1.produced), std::span<const cf>(o2).first(io2.produced)) < 1e-6f);
+  }
+
+  SECTION("flush() brings out the response to the last real input, in as many calls as it takes")
+  {
+    fir_t<cf, float, 33> f(LP);
+    auto chain = f | scale_stage(2.0f);
+    REQUIRE(chain.flush_length() == 16);  // (33 - 1) / 2
+
+    std::vector<cf> burst(N + 16, cf{});
+    std::copy(in.begin(), in.end(), burst.begin());
+    fir_t<cf, float, 33> ref_f(LP);
+    auto ref = ref_f | scale_stage(2.0f);
+    std::vector<cf> want(N + 16);
+    REQUIRE(ref.process(std::span<const cf>(burst), std::span<cf>(want)).produced == N + 16);
+
+    std::vector<cf> got(N + 16);
+    REQUIRE(chain.process(std::span<const cf>(in), std::span<cf>(got).first(N)).produced == N);
+    // Too little room: the flush stops and resumes.
+    const auto f1 = chain.flush<cf>(std::span<cf>(got).subspan(N, 5));
+    const auto f2 = chain.flush<cf>(std::span<cf>(got).subspan(N + f1.produced));
+    CHECK(f1.produced == 5);
+    CHECK(f1.consumed + f2.consumed == 16);
+    CHECK(f1.produced + f2.produced == 16);
+    CHECK(max_rel(got, want) < 1e-6f);
+    // Nothing left: a further flush is a no-op until the next process().
+    CHECK(chain.flush<cf>(std::span<cf>(got)).produced == 0);
+  }
+
+  SECTION("preroll() settles the chain on history without producing it")
+  {
+    constexpr std::size_t H = 500;
+    fir_t<cf, float, 33> f(LP);
+    agc_t<cf> agc(1.0f, 0.02f);
+    auto chain = f | agc;
+    chain.preroll(std::span<const cf>(in).first(H));
+    std::vector<cf> got(N - H);
+    REQUIRE(chain.process(std::span<const cf>(in).subspan(H), std::span<cf>(got)).produced == N - H);
+
+    fir_t<cf, float, 33> rf(LP);
+    agc_t<cf> ragc(1.0f, 0.02f);
+    auto ref = rf | ragc;
+    std::vector<cf> all(N);
+    REQUIRE(ref.process(std::span<const cf>(in), std::span<cf>(all)).produced == N);
+    CHECK(max_rel(got, std::span<const cf>(all).subspan(H)) < 1e-5f);
+  }
+
+  SECTION("tee_stage feeds a branch from the shared front end; the main path is unchanged")
+  {
+    fir_t<cf, float, 33> front(LP);
+    fir_decimator_t<cf, float, 33> branch(LP, 4);
+    fir_t<cf, float, 33> back(LP);
+    std::vector<cf> side;
+    auto chain = front | tee_stage(branch, [&side](std::span<const cf> y) { side.insert(side.end(), y.begin(), y.end()); }) | back;
+    std::vector<cf> out(N);
+    REQUIRE(chain.process(std::span<const cf>(in), std::span<cf>(out)).produced == N);
+
+    fir_t<cf, float, 33> rfront(LP);
+    fir_decimator_t<cf, float, 33> rbranch(LP, 4);
+    fir_t<cf, float, 33> rback(LP);
+    std::vector<cf> mid(N);
+    std::vector<cf> want_main(N);
+    std::vector<cf> want_side(N / 4 + 1);
+    REQUIRE(rfront.process(std::span<const cf>(in), std::span<cf>(mid)) == N);
+    REQUIRE(rback.process(std::span<const cf>(mid), std::span<cf>(want_main)) == N);
+    const auto sio = rbranch.process(std::span<const cf>(mid), std::span<cf>(want_side));
+    CHECK(max_rel(out, want_main) < 1e-6f);
+    REQUIRE(side.size() == sio.produced);
+    CHECK(max_rel(side, std::span<const cf>(want_side).first(sio.produced)) < 1e-6f);
+  }
+
+  SECTION("A profile counts each stage's calls and samples without changing the output")
+  {
+    fir_t<cf, float, 33> a(LP);
+    fir_decimator_t<cf, float, 33> d(LP, 4);
+    auto chain = a | d;
+    decltype(chain)::profile_t profile;
+    std::vector<cf> out(N / 4 + 1);
+    const auto io = chain.process(std::span<const cf>(in), std::span<cf>(out), profile);
+    CHECK(profile.stages[0].consumed == io.consumed);
+    CHECK(profile.stages[1].consumed == io.consumed);
+    CHECK(profile.stages[1].produced == io.produced);
+    CHECK(profile.stages[0].calls >= 1);
+    CHECK(profile.stages[0].nanoseconds > 0);
+  }
+}
+
+TEST_CASE("flowgraph_t runs on a thread per node or on a smaller pool, and wakes sleeping workers on progress", "[runtime][flowgraph][pool]")
+{
+  constexpr std::size_t NUM_IN = 200000;
+  constexpr std::size_t NUM_STAGES = 8;
+
+  // workers: 0 = one per node (10 here), else a pool of that size. `slow`
+  // makes the source trickle, so downstream workers go to sleep and must be
+  // woken by its progress.
+  const auto run = [](std::size_t workers, bool slow) {
+    std::vector<std::unique_ptr<channel_t<float>>> chans;
+    for (std::size_t i = 0; i <= NUM_STAGES; ++i)
+    {
+      chans.push_back(std::make_unique<channel_t<float>>(4096));
+    }
+    std::vector<scale_stage_t<float>> scalers;
+    scalers.reserve(NUM_STAGES);
+    for (std::size_t i = 0; i < NUM_STAGES; ++i)
+    {
+      scalers.push_back(scale_stage(1.0f + 1.0f / static_cast<float>(i + 1)));
+    }
+
+    flowgraph_t fg;
+    std::size_t sent = 0;
+    std::size_t calls = 0;
+    fg.add_source<float, 512>(
+        "src",
+        chans[0]->writer(),
+        [&, slow](auto& w) noexcept -> bool
+        {
+          if (sent >= NUM_IN)
+          {
+            return false;
+          }
+          if (slow && ++calls % 20 == 0)
+          {
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+          }
+          auto span = w.write_span();
+          const std::size_t n = std::min<std::size_t>({span.size(), NUM_IN - sent, slow ? std::size_t{1000} : std::size_t{4096}});
+          for (std::size_t i = 0; i < n; ++i)
+          {
+            span[i] = static_cast<float>((sent + i) % 1000);
+          }
+          w.commit(n);
+          sent += n;
+          return true;
+        });
+    for (std::size_t i = 0; i < NUM_STAGES; ++i)
+    {
+      fg.add_stage<float, float, 512, 512>("scale", chans[i]->reader(), chans[i + 1]->writer(), scalers[i]);
+    }
+    std::vector<float> got;
+    got.reserve(NUM_IN);
+    fg.add_sink<float, 512>(
+        "sink",
+        chans[NUM_STAGES]->reader(),
+        [&](auto& r) noexcept
+        {
+          const auto span = r.read_span();
+          got.insert(got.end(), span.begin(), span.end());
+          r.commit(span.size());
+        });
+    fg.run_threaded(workers);
+    return got;
+  };
+
+  float gain = 1.0f;
+  for (std::size_t i = 0; i < NUM_STAGES; ++i)
+  {
+    gain *= 1.0f + 1.0f / static_cast<float>(i + 1);
+  }
+  const auto check = [&](const std::vector<float>& got) {
+    REQUIRE(got.size() == NUM_IN);
+    std::size_t bad = 0;
+    for (std::size_t i = 0; i < NUM_IN; ++i)
+    {
+      const float want = static_cast<float>(i % 1000) * gain;
+      bad += std::abs(got[i] - want) > 1e-4f * std::max(1.0f, want) ? 1U : 0U;
+    }
+    CHECK(bad == 0);
+  };
+
+  const auto workers = GENERATE(std::size_t{0}, std::size_t{1}, std::size_t{2}, std::size_t{3});
+  const bool slow = GENERATE(false, true);
+  CAPTURE(workers, slow);
+  check(run(workers, slow));
+}
+
+namespace
+{
+struct double_it_t
+{
+  constexpr auto step(int x) const noexcept -> int
+  {
+    return 2 * x;
+  }
+};
+
+consteval auto pipe_at_compile_time() -> int
+{
+  double_it_t a;
+  double_it_t b;
+  auto chain = a | b;
+  std::array<int, 100> in{};
+  std::array<int, 100> out{};
+  for (int i = 0; i < 100; ++i)
+  {
+    in[static_cast<std::size_t>(i)] = i;
+  }
+  const auto io = chain.process(std::span<const int>(in), std::span<int>(out));
+  return static_cast<int>(io.produced) + out[99];
+}
+} // namespace
+
+TEST_CASE("A pipe runs in constant evaluation", "[pipe]")
+{
+  STATIC_REQUIRE(pipe_at_compile_time() == 100 + 4 * 99);
 }

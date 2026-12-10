@@ -659,7 +659,7 @@ private:
 //
 // Partitions the N-tap prototype filter into L polyphase sub-filters of length
 // P = ceil(N / L), eliminating multiplications against zero-stuffed samples.
-// Prototype taps should have DC gain L (or pass `scale_by_factor = true` to scale
+// Prototype taps should have DC gain L (or pass `tap_gain_e::unity`, the default, to scale
 // a unity-gain prototype automatically).
 template <sample_c SampleT, sample_c TapT = real_of_t<SampleT>>
 class fir_interpolator_t
@@ -669,15 +669,15 @@ public:
 
   fir_interpolator_t() noexcept = default;
 
-  fir_interpolator_t(std::span<const TapT> taps, std::size_t factor, bool scale_by_factor = true) noexcept
+  fir_interpolator_t(std::span<const TapT> taps, std::size_t factor, tap_gain_e gain = tap_gain_e::unity) noexcept
   {
-    (void)configure(taps, factor, scale_by_factor);
+    (void)configure(taps, factor, gain);
   }
 
   [[nodiscard]] auto configure(
       std::span<const TapT> taps,
       std::size_t factor,
-      bool scale_by_factor = true) noexcept -> result_t<void>
+      tap_gain_e gain = tap_gain_e::unity) noexcept -> result_t<void>
   {
     m_valid = false;
     if (taps.empty() || factor == 0)
@@ -695,7 +695,7 @@ public:
       return std::unexpected(error_e::out_of_memory);
     }
 
-    const auto gain = scale_by_factor ? static_cast<real_of_t<TapT>>(factor) : real_of_t<TapT>{1};
+    const auto tap_scale = gain == tap_gain_e::unity ? static_cast<real_of_t<TapT>>(factor) : real_of_t<TapT>{1};
     // Arm `phase` (0..L-1) uses prototype taps h[phase + k * L] for k = 0..P-1,
     // stored reversed at [P - 1 - k] to align with `m_delay.window()` (oldest..newest).
     for (std::size_t phase = 0; phase < factor; ++phase)
@@ -704,7 +704,7 @@ public:
       for (std::size_t k = 0; k < m_taps_per_arm; ++k)
       {
         const std::size_t src_idx = phase + k * factor;
-        arm[m_taps_per_arm - 1 - k] = (src_idx < taps.size()) ? (taps[src_idx] * gain) : TapT{};
+        arm[m_taps_per_arm - 1 - k] = (src_idx < taps.size()) ? (taps[src_idx] * tap_scale) : TapT{};
       }
       detail::fill_fir_blocked_taps<SampleT, TapT>(arm, m_bank_blocked.span().subspan(phase * blocked, blocked));
     }

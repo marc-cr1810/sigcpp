@@ -202,7 +202,7 @@ constexpr auto ifft_shift(std::span<const T> in, std::span<T> out) noexcept -> v
 
 // Populate two-sided DFT bin frequencies in Hz (unshifted [0..fs/2, -fs/2..0) or DC-centered).
 template <real_sample_c T>
-constexpr auto fft_freqs(std::span<T> out, T sample_rate_hz = T{1}, bool shifted = false) noexcept -> void
+constexpr auto fft_freqs(std::span<T> out, T sample_rate_hz = T{1}, freq_order_e order = freq_order_e::natural) noexcept -> void
 {
   const std::size_t n = out.size();
   if (n == 0)
@@ -219,7 +219,7 @@ constexpr auto fft_freqs(std::span<T> out, T sample_rate_hz = T{1}, bool shifted
   {
     out[k] = -static_cast<T>(n - k) * df;
   }
-  if (shifted)
+  if (order == freq_order_e::centered)
   {
     fft_shift(out);
   }

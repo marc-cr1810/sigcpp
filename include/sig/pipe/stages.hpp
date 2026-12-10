@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <complex>
 #include <cstddef>
 #include <span>
@@ -184,7 +185,7 @@ template <typename GainT>
   return scale_stage_t<GainT>(gain);
 }
 
-// Non-mutating probe tap stage: invokes `fn(std::span<const T>)` on each L1 tile
+// Non-mutating probe tap stage: invokes `fn(std::span<const T>)` on each tile
 // as samples flow past, forwarding samples downstream unchanged. Ideal for live
 // power meters, constellation monitors, or Welch PSD accumulation mid-chain.
 template <typename Fn>
@@ -300,6 +301,86 @@ struct cu8_to_cf32_stage_t
 [[nodiscard]] constexpr auto cu8_to_cf32_stage() noexcept -> cu8_to_cf32_stage_t
 {
   return {};
+}
+
+// Fan-out: passes its input through unchanged and also runs it through
+// `branch`, handing the branch's output to `sink(std::span<const BranchOut>)`.
+// A shared front end then feeds several back ends without computing it twice:
+//
+//   auto rx = ci16_to_cf32_stage() | mix_down_stage(lo) | decim
+//           | tee_stage(audio_chain, [&](std::span<const float> pcm) { play(pcm); })
+//           | symbol_sync | slicer;
+//
+// The branch is any stage or chain, bound by reference when passed an lvalue,
+// like every stage. It runs on the same tile the main path does, before the
+// stages after the tee, and its output is handed over as it is made, in pieces
+// of up to 256 samples. The tee itself is 1:1 with no delay, so positions and
+// tags downstream are unaffected; the branch's positions are its own.
+template <typename BranchT, typename SinkFn>
+class tee_stage_t
+{
+public:
+  static constexpr bool IS_SIG_PIPE_NODE = true;
+
+  template <typename InT>
+  using pipe_output_for_t = InT;
+
+  constexpr tee_stage_t(BranchT branch, SinkFn sink) noexcept
+      : m_branch(std::forward<BranchT>(branch)), m_sink(std::move(sink))
+  {
+  }
+
+  constexpr auto reset() noexcept -> void
+  {
+    if constexpr (requires { m_branch.reset(); })
+    {
+      m_branch.reset();
+    }
+  }
+
+  [[nodiscard]] constexpr auto branch() noexcept -> std::remove_reference_t<BranchT>&
+  {
+    return m_branch;
+  }
+
+  template <typename InT>
+  constexpr auto process(std::span<const InT> in, std::span<InT> out) noexcept -> std::size_t
+  {
+    using branch_out_t = stage_output_t<std::remove_reference_t<BranchT>, InT>;
+    static_assert(!detail::IS_STAGE_FAILURE_V<branch_out_t>,
+                  "tee_stage: the branch cannot take the samples at this point in the chain");
+    const std::size_t n = std::min(in.size(), out.size());
+    std::copy_n(in.data(), n, out.data());
+
+    std::array<branch_out_t, 256> piece{};
+    std::size_t done = 0;
+    while (done < n)
+    {
+      const io_count_t io = detail::invoke_stage<InT, branch_out_t>(
+          m_branch, in.subspan(done, n - done), std::span<branch_out_t>(piece));
+      if (io.produced > 0)
+      {
+        m_sink(std::span<const branch_out_t>(piece.data(), io.produced));
+      }
+      if (io.consumed == 0 && io.produced == 0)
+      {
+        break;
+      }
+      done += io.consumed;
+    }
+    return n;
+  }
+
+private:
+  BranchT m_branch;
+  SinkFn m_sink;
+};
+
+template <typename BranchT, typename SinkFn>
+[[nodiscard]] constexpr auto tee_stage(BranchT&& branch, SinkFn&& sink) noexcept
+    -> tee_stage_t<BranchT, std::decay_t<SinkFn>>
+{
+  return tee_stage_t<BranchT, std::decay_t<SinkFn>>(std::forward<BranchT>(branch), std::forward<SinkFn>(sink));
 }
 
 } // namespace sig

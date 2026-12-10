@@ -190,7 +190,7 @@ TEST_CASE("QPSK and 16-QAM simulated AWGN BER and soft LLR signs match theoretic
     REQUIRE(qam16.modulate_bits(tx_bits.span(), syms.span()).value() == NUM_SYMS);
     (void)chan.apply(syms.span(), syms.span());
     REQUIRE(qam16.demodulate_hard(syms.span(), rx_bits.span()).value() == NUM_BITS);
-    REQUIRE(qam16.demodulate_llr(syms.span(), n0, llr_exact.span(), /*exact_log_map=*/true).value() == NUM_BITS);
+    REQUIRE(qam16.demodulate_llr(syms.span(), n0, llr_exact.span(), sig::log_map_e::exact).value() == NUM_BITS);
     REQUIRE(guard.allocations() == 0u);
 
     std::size_t errs = 0;

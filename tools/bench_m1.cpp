@@ -460,7 +460,7 @@ auto main() -> int
       qc_ldpc_code_t code;
       (void)code.configure_ieee80211_n648(wlan_ldpc_rate_e::r1_2);
       ldpc_decoder_t dec;
-      (void)dec.configure(code, /*enable_batch=*/true);
+      (void)dec.configure(code, sig::batch_e::enabled);
       const std::size_t n = code.codeword_size();
       const std::size_t k = code.info_size();
       aligned_buffer_t<uint8_t> info(k, 0U);
@@ -505,7 +505,7 @@ auto main() -> int
       turbo_encoder_t enc;
       (void)enc.configure_lte(512);
       turbo_decoder_t dec;
-      (void)dec.configure_lte(512, /*enable_batch=*/true);
+      (void)dec.configure_lte(512, sig::batch_e::enabled);
       const std::size_t k = dec.block_size();
       const std::size_t n = dec.coded_size();
       aligned_buffer_t<uint8_t> info(k, 0U);
@@ -670,7 +670,7 @@ auto main() -> int
 
     turbo_encoder_t enc(K);
     turbo_decoder_t dec;
-    (void)dec.configure_lte(K, /*enable_batch=*/true);
+    (void)dec.configure_lte(K, sig::batch_e::enabled);
     const std::size_t n = enc.coded_size();
     const double rate = static_cast<double>(K) / static_cast<double>(n);
 
@@ -754,7 +754,7 @@ auto main() -> int
              });
       report("batch-8 f32", [&]
              {
-               (void)dec.decode_batch(llrs.span(), out.span(), FRAMES * BLOCK_SETS, 8, false);
+               (void)dec.decode_batch(llrs.span(), out.span(), FRAMES * BLOCK_SETS, 8, sig::log_map_e::max_log);
              });
       report("batch-16 int16", [&]
              {
@@ -764,7 +764,7 @@ auto main() -> int
              {
                for (std::size_t f = 0; f < FRAMES * BLOCK_SETS; ++f)
                {
-                 (void)dec.decode(llrs.span().subspan(f * n, n), out.span().subspan(f * K, K), 8, false,
+                 (void)dec.decode(llrs.span().subspan(f * n, n), out.span().subspan(f * K, K), 8, sig::log_map_e::max_log,
                                   lte_crc24b_stop_hook());
                }
              });

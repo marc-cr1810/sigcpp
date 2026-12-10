@@ -60,6 +60,57 @@ struct io_count_t
   constexpr auto operator==(const io_count_t&) const noexcept -> bool = default;
 };
 
+// Named settings for what would otherwise be a bare `true`/`false` argument.
+// Each says which of two behaviours a block uses, so a call reads the same at
+// the call site as in the documentation.
+
+// Soft demapping and turbo decoding: max-log approximation (fast, the usual
+// choice) or exact Jacobian logarithm (about 0.1-0.2 dB better, slower).
+enum class log_map_e : uint8_t
+{
+  max_log,
+  exact,
+};
+
+// FEC decoders: also allocate the interleaved working set that batched and
+// windowed decoding need.
+enum class batch_e : uint8_t
+{
+  disabled,
+  enabled,
+};
+
+// Rate dematching: overwrite the output, or add into it (soft combining of
+// HARQ retransmissions).
+enum class combine_e : uint8_t
+{
+  overwrite,
+  accumulate,
+};
+
+// Interleavers that run either way round.
+enum class interleave_dir_e : uint8_t
+{
+  interleave,
+  deinterleave,
+};
+
+// FIR design and interpolators: scale taps for unity passband gain, or use
+// them as given.
+enum class tap_gain_e : uint8_t
+{
+  unity,
+  as_given,
+};
+
+// Frequency axes: FFT order (0, positive, then negative) or centred
+// (negative to positive, as after fft_shift).
+enum class freq_order_e : uint8_t
+{
+  natural,
+  centered,
+};
+
 template <typename T>
 concept complex_sample_c = detail::is_complex_t<std::remove_cv_t<T>>::value;
 

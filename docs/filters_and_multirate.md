@@ -107,6 +107,16 @@ auto counts = arb.process(in_iq, out_iq);
 arb.set_rate(0.7182850); // Smoothly track PPM sample-clock offset without resetting state
 ```
 
+**Interpolated or nearest arm.** By default each output blends the two arms either side of its phase (`arm_blend_e::interpolated`). `set_arm_blend(arm_blend_e::nearest)` uses one arm, so the phase is quantized to the arm spacing. That costs far more accuracy than it saves time. Error of a resampled tone against the ideal one, 16 taps per arm, rate 0.7183:
+
+| arms | interpolated | nearest | time saved by nearest |
+|---:|---:|---:|---:|
+| 32 | -91 dB | -51 dB | 19% |
+| 64 | -92 dB | -57 dB | 20% |
+| 128 | -92 dB | -63 dB | 20% |
+
+Nearest gains 6 dB per doubling of the arm count, while interpolated is already at the prototype filter's floor with 32. Use nearest only where -50 to -60 dB is enough, such as audio monitoring; keep interpolated for anything that is demodulated afterwards.
+
 For ultra-low-latency 4-tap cubic Lagrange interpolation inside symbol timing synchronizers, use freestanding `sig::farrow_cubic_t<SampleT>` (`push(x)` + `interpolate(mu)`).
 
 ---

@@ -210,14 +210,14 @@ public:
   //
   // Punctured positions are left at zero, the neutral LLR, and repeated
   // positions accumulate -- which is the correct soft combining for a
-  // repetition, and, with `accumulate` set and the same buffer reused, for HARQ
+  // repetition, and, with `combine_e::accumulate` and the same buffer reused, for HARQ
   // across redundancy versions.
   [[nodiscard]] auto dematch(
       std::span<const float> received,
       std::span<float> llrs_out,
       std::size_t rv_idx = 0,
       std::size_t soft_buffer = 0,
-      bool accumulate = false) noexcept -> result_t<void>
+      combine_e combine = combine_e::overwrite) noexcept -> result_t<void>
   {
     if (llrs_out.size() < coded_size())
     {
@@ -228,7 +228,7 @@ public:
     {
       return std::unexpected(walk.error());
     }
-    if (!accumulate)
+    if (combine == combine_e::overwrite)
     {
       std::fill_n(llrs_out.data(), coded_size(), 0.0f);
     }

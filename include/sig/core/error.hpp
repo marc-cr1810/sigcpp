@@ -54,3 +54,7 @@ template <typename T>
 using result_t = std::expected<T, error_e>;
 
 } // namespace sig
+
+// Checked construction, sig::create<T>(...), for every block that returns
+// result_t from configure().
+#include "sig/core/create.hpp"

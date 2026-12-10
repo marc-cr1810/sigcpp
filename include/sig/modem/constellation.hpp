@@ -196,8 +196,9 @@ public:
       std::span<const std::complex<T>> rx_symbols,
       T noise_variance,
       std::span<T> llr_out,
-      bool exact_log_map = false) const noexcept -> result_t<std::size_t>
+      log_map_e metric = log_map_e::max_log) const noexcept -> result_t<std::size_t>
   {
+    const bool exact_log_map = metric == log_map_e::exact;
     const std::size_t out_bits = rx_symbols.size() * BITS_PER_SYMBOL;
     if (llr_out.size() < out_bits)
     {
@@ -275,7 +276,7 @@ public:
     for (std::size_t s = 0; s < rx_symbols.size(); ++s)
     {
       std::array<T, BITS_PER_SYMBOL> local_llr{};
-      (void)demodulate_llr(rx_symbols.subspan(s, 1), noise_variance, local_llr, false);
+      (void)demodulate_llr(rx_symbols.subspan(s, 1), noise_variance, local_llr, log_map_e::max_log);
       for (std::size_t i = 0; i < BITS_PER_SYMBOL; ++i)
       {
         llr_out[s * BITS_PER_SYMBOL + i] = llr8_t::quantize(static_cast<float>(local_llr[i]), static_cast<float>(quant_scale));
@@ -386,8 +387,9 @@ public:
       std::span<const std::complex<T>> rx_symbols,
       T noise_variance,
       std::span<T> llr_out,
-      bool exact_log_map = false) const noexcept -> result_t<std::size_t>
+      log_map_e metric = log_map_e::max_log) const noexcept -> result_t<std::size_t>
   {
+    const bool exact_log_map = metric == log_map_e::exact;
     const std::size_t out_bits = rx_symbols.size() * BITS_PER_SYMBOL;
     if (llr_out.size() < out_bits)
     {

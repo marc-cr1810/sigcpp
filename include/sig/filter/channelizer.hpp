@@ -361,7 +361,7 @@ public:
     }
     const double cutoff = 0.45 / static_cast<double>(num_channels);
     const double beta = kaiser_beta(stopband_atten_db);
-    if (const auto r = fill_fir_lowpass<T>(proto.span(), cutoff, window_e::kaiser, beta, true); !r)
+    if (const auto r = fill_fir_lowpass<T>(proto.span(), cutoff, window_e::kaiser, beta, tap_gain_e::unity); !r)
     {
       return r;
     }
@@ -551,7 +551,7 @@ public:
     }
     const double cutoff = 0.45 / static_cast<double>(num_channels);
     const double beta = kaiser_beta(stopband_atten_db);
-    if (const auto r = fill_fir_lowpass<T>(proto.span(), cutoff, window_e::kaiser, beta, true); !r)
+    if (const auto r = fill_fir_lowpass<T>(proto.span(), cutoff, window_e::kaiser, beta, tap_gain_e::unity); !r)
     {
       return r;
     }

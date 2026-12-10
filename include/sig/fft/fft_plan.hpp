@@ -59,6 +59,7 @@ public:
     m_valid = false;
     m_n = 0;
     m_scratch_needed = 0;
+    m_stage_len = 0;
     if (n == 0)
     {
       return std::unexpected(error_e::invalid_size);
@@ -119,6 +120,16 @@ public:
   [[nodiscard]] auto scratch_size() const noexcept -> std::size_t
   {
     return m_scratch_needed;
+  }
+
+  // Scratch that also lets a transform into a misaligned `out` run at full
+  // speed: `scratch_size()` plus room for one aligned staging copy of the
+  // output. Equal to `scratch_size()` where staging does not pay (short
+  // transforms, and Stockham and Bluestein plans, whose passes run in scratch).
+  // The plan's own `forward`/`inverse` always have this much.
+  [[nodiscard]] auto staged_scratch_size() const noexcept -> std::size_t
+  {
+    return m_scratch_needed + m_stage_len;
   }
 
   // Single-thread / per-thread plan execution using pre-allocated internal scratch (0 heap allocs).
@@ -237,6 +248,12 @@ private:
     bluestein,
   };
 
+  // Shortest DIT length that stages a misaligned `out` (see init_dit), and the
+  // extra elements that let the staging copy start on a 64-byte boundary
+  // wherever the scratch span starts.
+  static constexpr std::size_t STAGE_MIN_N = 512;
+  static constexpr std::size_t STAGE_PAD = SIMD_ALIGN_BYTES / sizeof(std::complex<T>);
+
   // Largest radix any Stockham stage can be, i.e. max(FFT_STAGE_RADICES).
   static constexpr std::size_t MAX_ODD_RADIX = 13;
 
@@ -261,9 +278,21 @@ private:
     // scratch: its digit reversal is not an involution, so it cannot be done
     // by swapping, and the input is copied aside first.
     m_scratch_needed = m_dit.pow2 ? 0 : n;
+    // Every radix pass reads and writes `out`. When `out` is not 64-byte
+    // aligned, vector loads and stores in those passes straddle cache lines,
+    // which cost 15-40% (AVX2, 8- and 16-byte offsets alike; a misaligned
+    // input, read once, costs ~4%). So the plan keeps room to run the passes
+    // in an aligned buffer and copy the result out once. The staged transform
+    // then costs the aligned one plus that copy, which measured 3-16% faster
+    // than running in place on the misaligned `out` from N = 512 up and was
+    // never slower; below 512 there is nothing to win. Trying instead to have
+    // the last pass write to `out` directly was slower than either: its
+    // misaligned stores land on lines not yet in cache.
+    m_stage_len = n >= STAGE_MIN_N ? n + STAGE_PAD : 0;
     const std::size_t groups = n / m_dit.first_radix;
     if (!m_first_dest.resize(std::max<std::size_t>(1, groups)) ||
-        !m_tw_dit.resize(std::max<std::size_t>(1, m_dit.tw_size)) || !m_scratch.resize(m_scratch_needed))
+        !m_tw_dit.resize(std::max<std::size_t>(1, m_dit.tw_size)) ||
+        !m_scratch.resize(m_scratch_needed + m_stage_len))
     {
       return std::unexpected(error_e::out_of_memory);
     }
@@ -500,7 +529,15 @@ private:
       out[0] = in[0];
       return {};
     case mode_e::dit:
-      exec_dit(in, out.subspan(0, m_n), scratch, is_inverse);
+      if (std::complex<T>* stage = staging_for(out.data(), scratch); stage != nullptr)
+      {
+        exec_dit(in, {stage, m_n}, scratch, is_inverse);
+        std::copy_n(stage, m_n, out.data());
+      }
+      else
+      {
+        exec_dit(in, out.subspan(0, m_n), scratch, is_inverse);
+      }
       break;
     case mode_e::stockham_235:
       exec_stockham(in, out.subspan(0, m_n), scratch, is_inverse);
@@ -529,6 +566,24 @@ private:
       }
     }
     return {};
+  }
+
+  // The aligned staging buffer to transform into instead of `out`, or null
+  // when `out` is aligned, the plan does not stage, or `scratch` is too short.
+  auto staging_for(const std::complex<T>* out, std::span<std::complex<T>> scratch) const noexcept -> std::complex<T>*
+  {
+    if (m_stage_len == 0 || reinterpret_cast<std::uintptr_t>(out) % SIMD_ALIGN_BYTES == 0 ||
+        scratch.size() < m_scratch_needed + m_stage_len)
+    {
+      return nullptr;
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(scratch.data() + m_scratch_needed);
+    const std::size_t skip = ((SIMD_ALIGN_BYTES - base % SIMD_ALIGN_BYTES) % SIMD_ALIGN_BYTES) / sizeof(std::complex<T>);
+    if (skip > STAGE_PAD || (base + skip * sizeof(std::complex<T>)) % SIMD_ALIGN_BYTES != 0)
+    {
+      return nullptr;
+    }
+    return scratch.data() + m_scratch_needed + skip;
   }
 
   auto exec_dit(
@@ -889,6 +944,7 @@ private:
 
   std::size_t m_n = 0;
   std::size_t m_scratch_needed = 0;
+  std::size_t m_stage_len = 0;
   mode_e m_mode = mode_e::trivial;
   bool m_valid = false;
 

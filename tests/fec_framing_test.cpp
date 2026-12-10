@@ -240,8 +240,8 @@ TEST_CASE("Block, Forney convolutional, and 3GPP LTE QPP interleavers are exact 
 
   SECTION("DVB-style Forney convolutional interleaver (B = 12, M = 17) recovers stream with exact B*(B-1)*M delay")
   {
-    convolutional_interleaver_t<uint16_t> tx_int(12, 17, false);
-    convolutional_interleaver_t<uint16_t> rx_deint(12, 17, true);
+    convolutional_interleaver_t<uint16_t> tx_int(12, 17, interleave_dir_e::interleave);
+    convolutional_interleaver_t<uint16_t> rx_deint(12, 17, interleave_dir_e::deinterleave);
     const std::size_t delay = tx_int.pair_delay(); // 12 * 11 * 17 = 2244
     REQUIRE(delay == 2244U);
 

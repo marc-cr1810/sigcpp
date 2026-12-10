@@ -53,9 +53,9 @@ public:
       std::size_t interp_l,
       std::size_t decim_m,
       std::span<const TapT> prototype_taps,
-      bool scale_by_interp = true) noexcept
+      tap_gain_e gain = tap_gain_e::unity) noexcept
   {
-    (void)configure(interp_l, decim_m, prototype_taps, scale_by_interp);
+    (void)configure(interp_l, decim_m, prototype_taps, gain);
   }
 
   [[nodiscard]] auto configure(
@@ -84,18 +84,18 @@ public:
     // Place -6 dB cutoff slightly inside 0.5 / max(L, M) so transition clears alias edge.
     const double cutoff = 0.45 / max_lm;
     const double beta = kaiser_beta(stopband_atten_db);
-    if (const auto r = fill_fir_lowpass<TapT>(proto.span(), cutoff, window_e::kaiser, beta, true); !r)
+    if (const auto r = fill_fir_lowpass<TapT>(proto.span(), cutoff, window_e::kaiser, beta, tap_gain_e::unity); !r)
     {
       return r;
     }
-    return configure(l, m, proto.span(), true);
+    return configure(l, m, proto.span(), tap_gain_e::unity);
   }
 
   [[nodiscard]] auto configure(
       std::size_t interp_l,
       std::size_t decim_m,
       std::span<const TapT> prototype_taps,
-      bool scale_by_interp = true) noexcept -> result_t<void>
+      tap_gain_e gain = tap_gain_e::unity) noexcept -> result_t<void>
   {
     m_valid = false;
     if (interp_l == 0 || decim_m == 0 || prototype_taps.empty())
@@ -117,14 +117,14 @@ public:
     }
 
     // Scale unity-DC prototype by L so average DC power across L arms equals 1.0.
-    const real_t gain = scale_by_interp ? static_cast<real_t>(m_interp) : real_t{1};
+    const real_t tap_scale = gain == tap_gain_e::unity ? static_cast<real_t>(m_interp) : real_t{1};
     for (std::size_t arm = 0; arm < m_interp; ++arm)
     {
       auto dst = m_bank_rev.span().subspan(arm * m_taps_per_arm, m_taps_per_arm);
       for (std::size_t k = 0; k < m_taps_per_arm; ++k)
       {
         const std::size_t idx = arm + k * m_interp;
-        dst[m_taps_per_arm - 1 - k] = (idx < prototype_taps.size()) ? (prototype_taps[idx] * gain) : TapT{};
+        dst[m_taps_per_arm - 1 - k] = (idx < prototype_taps.size()) ? (prototype_taps[idx] * tap_scale) : TapT{};
       }
       detail::fill_fir_blocked_taps<SampleT, TapT>(dst, m_bank_dup.span().subspan(arm * blocked, blocked));
     }
@@ -356,7 +356,7 @@ public:
       return std::unexpected(error_e::out_of_memory);
     }
     const double beta = kaiser_beta(stopband_atten_db);
-    if (const auto r = fill_fir_lowpass<TapT>(m_proto.span(), 0.25, window_e::kaiser, beta, true); !r)
+    if (const auto r = fill_fir_lowpass<TapT>(m_proto.span(), 0.25, window_e::kaiser, beta, tap_gain_e::unity); !r)
     {
       return r;
     }
@@ -585,7 +585,7 @@ public:
     const double cutoff_scale = std::min(1.0, rate);
     const double cutoff = 0.45 * cutoff_scale / static_cast<double>(num_arms);
     const double beta = kaiser_beta(stopband_atten_db);
-    if (const auto r = fill_fir_lowpass<TapT>(proto.span(), cutoff, window_e::kaiser, beta, true); !r)
+    if (const auto r = fill_fir_lowpass<TapT>(proto.span(), cutoff, window_e::kaiser, beta, tap_gain_e::unity); !r)
     {
       return r;
     }

@@ -49,6 +49,18 @@ The "FFTW estimate" and "pocketfft" columns are ratios against sigcpp. In short:
 - It is behind on odd composite lengths (1183), which still go through the Stockham path.
 - Against FFTW's `ESTIMATE` plans, which need no planning time, it is ahead everywhere except odd lengths.
 
+**Buffers off a 64-byte boundary.** A sub-span of a larger capture, or a `std::vector`, is often only 8- or 16-byte aligned. With input and output 8 bytes off a boundary (FFTW planned with `FFTW_UNALIGNED` on the same offset arrays):
+
+| N | 256 | 1024 | 4096 | 65536 | 1200 | 1408 | 3584 | 6144 | 1009 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sigcpp aligned, µs | 0.237 | 1.11 | 5.33 | 158 | 1.59 | 1.90 | 4.73 | 11.1 | 6.40 |
+| sigcpp +8 B, µs | 0.264 | 1.23 | 6.46 | 194 | 1.75 | 2.08 | 5.76 | 12.7 | 6.49 |
+| cost of misalignment | 11% | 11% | 21% | 23% | 10% | 10% | 22% | 15% | 1% |
+| FFTW measure +8 B, µs | 1.32 | 4.73 | 25.3 | 517 | 7.94 | 11.6 | 25.3 | 40.6 | 20.8 |
+| FFTW / sigcpp, both +8 B | 5.0× | 3.8× | 3.9× | 2.7× | 4.5× | 5.6× | 4.4× | 3.2× | 3.2× |
+
+Misalignment costs sigcpp 1–23%. Before 0.2 it cost 15–40%: the decimation-in-time path uses the output as its working buffer for every pass. Plans of 512 points or more now run in aligned scratch and copy out once, so what remains is mostly the copy. FFTW's unaligned plans give up its aligned SIMD codelets: on the same buffers they are 2.7–6.6× slower than sigcpp for powers of two and smooth lengths, and 1.4–1.5× for primes and odd lengths. Bluestein lengths (1009) barely notice, since they work in scratch anyway.
+
 Real-input FFT (`rfft_plan_t` against FFTW r2c `MEASURE`): sigcpp runs at 0.88–0.94× from 256 to 16384 points and 1.17× at 65536. The output agrees to 2e-7.
 
 ### Filters and multirate (complex float, µs per 65536 input samples, liquid-dsp as reference)
@@ -111,13 +123,13 @@ sigcpp works on unpacked bits and liquid on symbol indices; each is timed on its
 
 - **Viterbi:** both encoders produce bit-identical output, and both decoders make the same six bit errors at 4 dB, so this is a straight speed gap.
 - **Turbo encoder:** it matches turbofec bit for bit on all 188 LTE block sizes.
-- **Turbo decoder:** it is also far stronger at low SNR. At 0.5 dB its BLER is 0.24 against turbofec's 0.98.
+- **Turbo decoder:** it is also far stronger at low SNR. At K = 6144 and 0.5 dB its BLER is 0.25 against turbofec's 0.98. The four sigcpp decoders trade speed, latency and coding gain differently; [Choosing a turbo decoder](fec_and_framing.md#choosing-a-turbo-decoder) has their error rates side by side.
 
 ## 2. Chains: `sig::pipe` vs block by block vs liquid
 
 The same three chains, run four ways on one megasample:
 
-- **sig pipe:** the blocks composed with `operator|`, using the chain's 512-sample L1 tile.
+- **sig pipe:** the blocks composed with `operator|`, with the tile size the chain picks (2048 samples for all three chains).
 - **sig blocks:** the same block objects, called one after another over each chunk, with chunk-sized buffers in between.
 - **liquid blocks:** liquid's equivalent objects, called the same way.
 - **liquid fused:** liquid's streaming idiom. Each sample goes through every object before the next sample starts.
@@ -128,47 +140,50 @@ Every variant receives the input one chunk at a time, and the chunk size is the 
 
 | chunk | sig pipe | sig blocks | liquid blocks | liquid fused | pipe vs sig blocks | liquid vs pipe |
 |---|---:|---:|---:|---:|---:|---:|
-| 256 | 12.7 | 12.0 | 43.6 | 49.8 | 6% slower | 3.4× / 3.9× slower |
-| 1024 | 9.66 | 8.94 | 44.2 | 50.1 | 8% slower | 4.6× / 5.2× slower |
-| 4096 | 9.50 | 8.47 | 44.5 | 50.1 | 12% slower | 4.7× / 5.3× slower |
-| 65536 | 9.37 | 8.28 | 44.3 | 50.1 | 13% slower | 4.7× / 5.3× slower |
-| all at once | 9.72 | 9.60 | 44.8 | 54.9 | 1% slower | 4.6× / 5.6× slower |
+| 256 | 12.4 | 12.0 | 43.1 | 49.9 | 4% slower | 3.5× / 4.0× slower |
+| 1024 | 9.16 | 8.96 | 44.0 | 50.1 | 2% slower | 4.8× / 5.5× slower |
+| 4096 | 8.45 | 8.25 | 44.1 | 49.7 | 2% slower | 5.2× / 5.9× slower |
+| 65536 | 8.40 | 8.17 | 44.4 | 49.7 | 3% slower | 5.3× / 5.9× slower |
+| all at once | 8.58 | 8.75 | 44.5 | 49.7 | 2% faster | 5.2× / 5.8× slower |
 
-With the AGC updating its gain every sample, the same rate as liquid's, sigcpp takes 21.5–26.0 ms and is 1.7–2.4× faster than liquid.
+With the AGC updating its gain every sample, the same rate as liquid's, sigcpp takes 21.6–25.6 ms, pipe and blocks within 1% of each other, and is 1.7–2.3× faster than liquid.
 
 **Transmitter.** QPSK symbols → RRC interpolate ×4 (33 taps) → mix up → scale → ci16. Times are in ms per 1M samples out:
 
 | chunk (output samples) | sig pipe | sig blocks | liquid blocks | liquid fused |
 |---|---:|---:|---:|---:|
-| 256 | 9.40 | 8.89 | 29.4 | 29.8 |
-| 4096 | 7.59 | 6.40 | 29.4 | 29.7 |
-| 65536 | 7.57 | 6.32 | 30.4 | 29.8 |
+| 256 | 9.12 | 8.90 | 29.4 | 29.8 |
+| 4096 | 6.60 | 6.40 | 29.4 | 29.7 |
+| 65536 | 6.58 | 6.31 | 30.4 | 29.8 |
+| all at once | 6.58 | 7.03 | 30.2 | 29.4 |
 
 **FM broadcast receiver.** ci16 at 1 MS/s → mix down 200 kHz → FIR decimate ×4 (65 taps) → FM demodulate (75 kHz deviation) → 75 µs de-emphasis → arbitrary resample to 48 kHz. The last two stages run on real float audio, through the real-float resampler kernel. Times are in ms per 1M samples in:
 
 | chunk | sig pipe | sig blocks | liquid blocks | liquid fused |
 |---|---:|---:|---:|---:|
-| 256 | 11.1 | 10.3 | 32.3 | 35.8 |
-| 1024 | 9.14 | 8.46 | 32.4 | 35.7 |
-| 4096 | 8.94 | 7.95 | 32.3 | 35.7 |
-| 65536 | 9.04 | 7.91 | 32.8 | 35.6 |
-| all at once | 9.10 | 8.63 | 33.4 | 35.6 |
+| 256 | 10.7 | 10.3 | 32.2 | 35.9 |
+| 1024 | 8.49 | 8.33 | 32.3 | 35.8 |
+| 4096 | 8.14 | 7.91 | 32.5 | 35.7 |
+| 65536 | 8.40 | 8.09 | 33.0 | 35.9 |
+| all at once | 8.48 | 8.69 | 33.6 | 36.0 |
 
 In every chain the pipe and the block-by-block run agree to rounding (2.5e-7 relative for the receivers; the transmitter's 3.1e-5 is the ci16 quantization step).
 
 What this shows:
 - **sigcpp is 3–5× faster than liquid for a whole chain,** in either of liquid's styles. The gain comes from the blocks themselves.
-- **Fusing a chain into a pipe does not beat calling the blocks yourself on this machine.** At chunks of 1024 or more, the pipe takes 8–20% longer.
+- **A pipe now runs level with calling the blocks yourself.** It is 2–4% behind at every chunk size, and 2–7% ahead when the whole input goes in one call, where block by block needs megabyte buffers between stages.
 
-The cache footprint the pipe saves does not matter much here: even 8 MB intermediate buffers ("all at once") cost block by block only about 10%. Call count matters more. The pipe runs every stage on a 512-sample tile, where block by block runs each stage once per chunk.
+Until 0.2 the pipe was 8–20% behind. Two things closed the gap:
 
-That used to be worse after a decimator. The pipe ran each stage on whatever one input tile became, so after a ×4 decimator every later stage was called with 128 samples. The pipe now runs a stage only once its input tile is full, so those stages get 512-sample calls too. On the receiver that took about 5% off; the remaining gap is the 512-sample tile itself. A larger tile closes most of it. This is the receiver pipe with the whole input in one call:
+- **Tile size.** Every stage pays its per-call setup once per tile, so larger tiles are faster. The tiles live on the stack, one per stage boundary, and the default was a fixed 512 samples. A chain now picks the largest power of two, up to 4096, whose tiles fit in 64 KB (16 KB in freestanding builds). This is the receiver pipe with the whole input in one call:
 
-| tile | 64 | 128 | 256 | 512 (default) | 1024 | 2048 | 4096 |
+| tile | 64 | 128 | 256 | 512 (old default) | 1024 | 2048 (now) | 4096 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| ms | 18.4 | 14.7 | 11.8 | 10.2 | 9.60 | 9.18 | 9.07 |
+| ms | 17.0 | 13.6 | 11.0 | 9.79 | 8.94 | 8.58 | 8.50 |
 
-The default stays at 512 because the tiles live on the stack, one per stage boundary: 2048 would put 64 KB on the stack for this five-stage receiver, too much for the freestanding builds the pipe also serves. `make_pipeline<2048>(...)` picks a larger one where the stack allows it.
+- **Tiles are no longer cleared.** `std::complex`'s default constructor zeroes, so declaring the tiles cleared all of them on every `process()` call. With 512-sample tiles that was hidden; at 2048 it made 256-sample calls 50% slower than block by block. The tiles are now raw storage, and small calls cost the same whatever the tile size.
+
+A stage after a decimator still gets full tiles: the pipe runs a stage only once its input tile is full, so a ×4 decimator does not hand every later stage a quarter tile.
 
 The pipe's other advantages are unaffected by this:
 - no intermediate buffers to size or allocate;

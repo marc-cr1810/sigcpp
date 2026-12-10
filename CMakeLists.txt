@@ -1,7 +1,15 @@
 cmake_minimum_required(VERSION 3.28)
 
+# The version lives in one place, include/sig/core/version.hpp.
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/include/sig/core/version.hpp" _sig_version_lines
+     REGEX "^#define SIG_VERSION_(MAJOR|MINOR|PATCH) [0-9]+$")
+foreach(_line IN LISTS _sig_version_lines)
+  string(REGEX MATCH "SIG_VERSION_(MAJOR|MINOR|PATCH) ([0-9]+)" _ "${_line}")
+  set(_sig_version_${CMAKE_MATCH_1} ${CMAKE_MATCH_2})
+endforeach()
+
 project(sigcpp
-  VERSION      0.1.0
+  VERSION      ${_sig_version_MAJOR}.${_sig_version_MINOR}.${_sig_version_PATCH}
   DESCRIPTION  "Modern C++23 DSP, spectral, communications, and FEC library"
   LANGUAGES    CXX C
 )
@@ -175,9 +183,15 @@ target_compile_definitions(sigcpp PRIVATE ${SIGCPP_TARGET_DEFS})
 find_package(Threads REQUIRED)
 target_link_libraries(sigcpp PUBLIC Threads::Threads)
 
+# While the major version is 0, every minor release may change the ABI.
+if(PROJECT_VERSION_MAJOR EQUAL 0)
+  set(SIGCPP_SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
+else()
+  set(SIGCPP_SOVERSION ${PROJECT_VERSION_MAJOR})
+endif()
 set_target_properties(sigcpp PROPERTIES
   VERSION   ${PROJECT_VERSION}
-  SOVERSION ${PROJECT_VERSION_MAJOR}
+  SOVERSION ${SIGCPP_SOVERSION}
 )
 
 set(SIGCPP_WARNING_TARGETS sigcpp)
@@ -245,6 +259,10 @@ if(SIGCPP_BENCH_REFERENCE)
     target_link_libraries(sigcpp-bench-ref PRIVATE "${TURBOFEC_LIBRARY}")
     target_compile_definitions(sigcpp-bench-ref PRIVATE SIGCPP_HAVE_TURBOFEC=1)
     list(APPEND SIGCPP_REF_FOUND turbofec)
+    # Regenerates tests/vectors/ from turbofec; see the tool's header.
+    add_executable(sigcpp-gen-vectors tools/gen_reference_vectors.cpp)
+    target_include_directories(sigcpp-gen-vectors SYSTEM PRIVATE "${TURBOFEC_INCLUDE_DIR}")
+    target_link_libraries(sigcpp-gen-vectors PRIVATE "${TURBOFEC_LIBRARY}")
   else()
     target_compile_definitions(sigcpp-bench-ref PRIVATE SIGCPP_HAVE_TURBOFEC=0)
     list(APPEND SIGCPP_REF_MISSING turbofec)
@@ -310,6 +328,8 @@ if(SIGCPP_BUILD_TESTS)
   add_executable(sigcpp-tests
     tests/alloc_guard.hpp
     tests/core_types_test.cpp
+    tests/create_test.cpp
+    tests/reference_vectors_test.cpp
     tests/math_window_test.cpp
     tests/nco_test.cpp
     tests/simd_kernels_test.cpp
@@ -326,6 +346,8 @@ if(SIGCPP_BUILD_TESTS)
     tests/io_transceiver_test.cpp
   )
   target_link_libraries(sigcpp-tests PRIVATE sigcpp Catch2::Catch2WithMain)
+  # Golden vectors from independent implementations; see tests/vectors/.
+  target_compile_definitions(sigcpp-tests PRIVATE SIGCPP_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors")
   list(APPEND SIGCPP_WARNING_TARGETS sigcpp-tests)
 
   include(Catch)

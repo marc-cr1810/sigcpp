@@ -7,12 +7,12 @@ Modules covered:
 
 ---
 
-## 1. Layer 2: Compile-Time L1-Tiled `operator|` Pipelines
+## 1. Layer 2: Compile-Time Tiled `operator|` Pipelines
 
 Standard GNU Radio graphs copy samples into shared ring buffers between every tiny block, thrashing L1/L2 caches on every hop. Layer 2 in `sigcpp` (`<sig/pipe.hpp>`) fuses arbitrary chains of DSP stages directly via C++23 `operator|`:
 
-* **L1-cache resident**: Intermediate buffers (`static_buffer_t<MidT, TileN>`, default `512` samples = 4 KB for `complex<float>`) live on the stack inside `process()` and stay completely inside L1d cache across all stages.
-* **Full tiles at every stage**: a stage runs when its input tile is full (or everything upstream has drained), so the stages after a ×4 decimator see 512-sample calls, not 128. A stage that takes only part of its tile keeps the rest for its next run, and every sample a call admits is through the chain by the time it returns, so nothing is held between calls.
+* **Stack-resident tiles**: Intermediate buffers (`static_buffer_t<MidT, TileN>`), one per stage boundary, live on the stack inside `process()`. A chain sizes them itself: the largest power of two from 64 to 4096 samples whose tiles fit in `SIG_PIPE_TILE_STACK_BYTES` (64 KB hosted, 16 KB freestanding; define the macro to change it). A four-boundary `complex<float>` receiver gets 2048-sample tiles. Tiles are not cleared between calls, so small calls cost no more with large tiles. `make_pipeline<N>(...)` fixes the size instead.
+* **Full tiles at every stage**: a stage runs when its input tile is full (or everything upstream has drained), so the stages after a ×4 decimator get full tiles, not quarter tiles. A stage that takes only part of its tile keeps the rest for its next run, and every sample a call admits is through the chain by the time it returns, so nothing is held between calls.
 * **Zero dynamic allocations**: Safe for `-fno-exceptions -fno-rtti` and bare-metal targets (`SIG_HOSTED == 0` when using static-extent stages like `fir_t<..., N>`, `biquad_sos_t`, `nco_t`, `agc_t`, `cic_decimator_t`).
 * **Lvalue vs Rvalue semantics**: Existing stateful objects (`fir`, `decim`, `agc`) bind by reference (`Stage&`), while temporary adapters (`scale_stage(0.5f)`, `mix_down_stage(lo)`, `map_stage(...)`) are owned by value.
 * **Automatic rate propagation**: 1:1 stages (`fir_t`, `fast_convolver_t`, `biquad_sos_t`, `agc_t`) return a count; integer decimators (`fir_decimator_t`, `cic_decimator_t`), integer interpolators (`fir_interpolator_t`, `cic_interpolator_t`), arbitrary ratio blocks (`polyphase_resampler_t`, `arbitrary_resampler_t`, `symbol_sync_gardner_t`) and the PFB channelizer return `io_count_t { consumed, produced }`. The pipe needs nothing else from a stage: any block of your own that returns one or the other composes the same way.
@@ -41,11 +41,67 @@ auto ddc = sig::ci16_to_cf32_stage()
 const sig::io_count_t io = ddc.process(wire_iq16, baseband_out);
 ```
 
-**Measured cost.** A pipe is not faster than calling the same blocks yourself over chunks of 1024 samples or more: on the benchmark chains it takes 8–20% longer, because it runs every stage on a 512-sample tile where block by block runs each once per chunk. A stage after a decimator still gets full 512-sample tiles: the pipe runs a stage only once its input tile is full. A larger tile (`make_pipeline<2048>`) closes most of the gap, at four times the stack. Against liquid-dsp the same chains are 3–5× faster either way. See [Benchmarks](benchmarks.md#2-chains-sigpipe-vs-block-by-block-vs-liquid).
+**Measured cost.** On the benchmark chains a pipe runs level with calling the same blocks yourself: 2–4% behind at every chunk size from 256 samples up, and 2–7% ahead when the whole input goes in one call. Choose it for what it does rather than for speed: no buffers to size between stages, positions and delay tracked through the chain, and one object to reset, flush and profile. Against liquid-dsp the same chains are 3–6× faster either way. See [Benchmarks](benchmarks.md#2-chains-sigpipe-vs-block-by-block-vs-liquid).
 
 When `out` is exactly full a pipe may stop a few inputs short -- it admits input only while it can prove room for everything that input may become -- and reports them as not consumed, for the next call.
 
-When every stage supports `.step(x)` (for instance `biquad_sos_t | scale_stage | map_stage`), `chain.step(x)` also evaluates a single sample completely in registers. Call `make_pipeline<TileN>(s0, s1, ...)` to choose a custom L1 tile size (e.g., `64` or `1024`).
+When every stage supports `.step(x)` (for instance `biquad_sos_t | scale_stage | map_stage`), `chain.step(x)` also evaluates a single sample completely in registers. Call `make_pipeline<TileN>(s0, s1, ...)` to fix the tile size (e.g., `64` for a small stack); `decltype(chain)::tile_samples<InT>()` says what a chain uses.
+
+### Bursts: `flush()` and `preroll()`
+
+Burst receivers start and stop. `chain.reset()` clears every stage. `chain.preroll(history)` runs samples through the chain and discards what comes out, so filters and loops have settled before the first output you keep; feed it the samples just before the burst, or a known preamble. At the end, `chain.flush<InT>(out)` feeds zeros until the output representing the last real input has come out: `chain.flush_length()` of them, the chain's group delay rounded up. If `out` fills first it stops, and the next `flush` call continues.
+
+```cpp
+ddc.reset();
+ddc.preroll(std::span(capture).subspan(start - ddc.flush_length(), ddc.flush_length()));
+auto io = ddc.process(std::span(capture).subspan(start, burst_len), baseband);
+io.produced += ddc.flush<sig::iq16_t>(std::span(baseband).subspan(io.produced)).produced;
+```
+
+### Fan-out: `tee_stage`
+
+`tee_stage(branch, sink)` passes its input through unchanged and also runs it through `branch` (any stage or chain), handing the branch's output to `sink`. One front end then feeds several back ends without being computed twice:
+
+```cpp
+auto rx = sig::ci16_to_cf32_stage() | sig::mix_down_stage(lo) | decim
+        | sig::tee_stage(audio_chain, [&](std::span<const float> pcm) { play(pcm); })
+        | symbol_sync;
+```
+
+The tee is 1:1 with no delay, so positions downstream are unchanged. The branch runs on each tile before the stages after the tee, and its output arrives in pieces of up to 256 samples.
+
+### Profiling a chain
+
+`chain.process(in, out, profile)` with a `decltype(chain)::profile_t` adds each stage's calls, samples consumed and produced, and nanoseconds spent (hosted builds) to `profile.stages[i]`. It shows which stage is slow without taking the chain apart. A plain `process(in, out)` compiles to the same code as before, so the hook costs nothing unless used.
+
+### Writing a stage
+
+Any class composes with `|` if it has one of:
+
+* `process(std::span<const In>, std::span<Out>) -> std::size_t`: a 1:1 block; return how many samples it handled, `min(in.size(), out.size())`.
+* `process(std::span<const In>, std::span<Out>) -> sig::io_count_t`: a block that changes the rate or works in groups; return what it took and what it wrote, and keep any partial group as state.
+* `step(In) -> Out`: one sample at a time; the chain loops it and can also use it for `chain.step(x)`.
+
+The output type comes from, in order: a member template `pipe_output_for_t<In>`, a member `pipe_output_t`, the return type of `step`, a member `output_t`, or else the input type. A rate changer also needs `max_expansion()` (outputs per input, at most, for an interpolator) or `factor`/`rate`, and `input_position(sample_pos_t)` if positions or tags are to pass through it. `reset()` is called by `chain.reset()` if present.
+
+```cpp
+struct clip_stage_t
+{
+  float limit = 1.0f;
+  auto process(std::span<const float> in, std::span<float> out) noexcept -> std::size_t
+  {
+    const std::size_t n = std::min(in.size(), out.size());
+    for (std::size_t i = 0; i < n; ++i) { out[i] = std::clamp(in[i], -limit, limit); }
+    return n;
+  }
+};
+
+auto chain = demod | clip_stage_t{0.8f} | deemph;
+```
+
+If a stage cannot take what the stage before it produces, the failing `process` call names it: the expected output span's type becomes `sig::stage_cannot_take_input<Stage, In>`. Composing with something that is not a stage at all fails at the `|`, with a message listing what a stage needs.
+
+The one rule a stage must keep: given room to write, it takes its input. A stage that takes nothing while it has output room would stall the chain; a debug build asserts on it.
 
 ### Sample positions through rate changes
 
@@ -108,6 +164,9 @@ ring.commit_read(1024);
 
 * `fg.run_until_done()` — deterministic single-threaded scheduling (reproducible unit testing), or
 * `fg.run_threaded()` / `fg.start()` / `fg.wait()` — one `std::jthread` per node with lock-free backpressure.
+* `fg.run_threaded(n)` / `fg.start(n)` — a pool of `n` workers, each running a fixed share of the nodes in turn, for graphs with more nodes than cores.
+
+A worker whose nodes are all idle spins briefly, then sleeps until some node in the graph makes progress. Stages and sinks wait only on other nodes, so their workers sleep until woken (at most 2 ms, a safety net for channels fed from outside the graph). Sources and `add_node` nodes may become ready on their own, from hardware, a socket or a clock, so their workers also wake every 50 µs to poll them. On a ten-node graph fed 1000 samples every 10 ms, this took CPU use from 0.23 s to 0.09 s per 0.5 s of wall time, most of what is left being the source polling its own clock. A node that blocks (a source waiting on a device read) blocks the other nodes sharing its worker, so in a pool give it its own thread by running it outside the graph, or make it return `idle` instead of waiting.
 
 ```cpp
 sig::channel_t<std::complex<float>> ch_in(4096), ch_out(4096);

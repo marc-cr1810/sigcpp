@@ -602,10 +602,10 @@ public:
     (void)configure(code);
   }
 
-  // `enable_batch` additionally allocates the interleaved working set
+  // `batch_e::enabled` additionally allocates the interleaved working set
   // `decode_batch` needs -- `BATCH_FRAMES` times the single-frame one -- so it
   // is opt-in and callers that only use `decode()` never pay for it.
-  [[nodiscard]] auto configure(const qc_ldpc_code_t& code, bool enable_batch = false) noexcept -> result_t<void>
+  [[nodiscard]] auto configure(const qc_ldpc_code_t& code, batch_e batch = batch_e::disabled) noexcept -> result_t<void>
   {
     m_valid = false;
     if (!code.valid())
@@ -624,7 +624,7 @@ public:
     }
 
     m_batch_ready = false;
-    if (enable_batch)
+    if (batch == batch_e::enabled)
     {
       constexpr std::size_t b = BATCH_FRAMES;
       if (!m_bpost.resize(code.codeword_size() * b) ||
@@ -666,7 +666,7 @@ public:
   // shift of `sh` block rows becomes a shift of `sh * BATCH_FRAMES` elements,
   // the rotations stay contiguous copies.
   //
-  // Requires `configure(code, enable_batch = true)`. `codeword_llrs` holds
+  // Requires `configure(code, batch_e::enabled)`. `codeword_llrs` holds
   // `frames * N` values frame-major and `bits_out` takes `frames * K` bits (or
   // `frames * N` for full codewords) frame-major; `stats_out`, if given, takes
   // one record per frame. A frame's bits are snapshotted the iteration its

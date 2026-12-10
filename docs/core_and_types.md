@@ -32,6 +32,34 @@ if (const auto res = plan.configure(1024); !res)
 
 Every `configure()` returns `result_t<void>` and rejects a setting it cannot honour rather than clamping it; the block then reports `valid() == false`, and a streaming block that is not valid processes nothing (`process()` returns 0, or an empty `io_count_t`). Constructors that take settings call `configure()` and keep the result in `valid()`.
 
+### Checked construction (`sig::create`)
+
+A constructor cannot return an error. `sig::create<T>(args...)` default-constructs a `T`, calls `configure(args...)`, and returns the block, or `configure`'s error:
+
+```cpp
+auto fir = sig::create<sig::fir_t<std::complex<float>, float>>(taps.span());
+if (!fir) { return std::unexpected(fir.error()); }
+fir->process(in, out);
+
+// Blocks configured by a named member: pass the member.
+auto dec = sig::create<&sig::turbo_decoder_t::configure_lte>(6144, sig::batch_e::enabled);
+```
+
+It works for every block with a `configure` returning `result_t<void>`, except `channel_t`, which cannot be moved. Use it wherever settings come from outside the program; the constructors remain for `constexpr` and static use.
+
+### Named settings instead of booleans
+
+Where a call used to take a bare `bool`, it takes an enum from `<sig/core/types.hpp>`, so a call site says what it chooses:
+
+| enum | values | used by |
+|---|---|---|
+| `log_map_e` | `max_log`, `exact` | turbo `decode*`, `demodulate_llr` |
+| `batch_e` | `disabled`, `enabled` | turbo and LDPC `configure` (batched int16 decoders) |
+| `combine_e` | `overwrite`, `accumulate` | rate `dematch` (HARQ soft combining) |
+| `interleave_dir_e` | `interleave`, `deinterleave` | `convolutional_interleaver_t` |
+| `tap_gain_e` | `unity`, `as_given` | `fill_fir_lowpass`, FIR and polyphase interpolators |
+| `freq_order_e` | `natural`, `centered` | `fft_freqs` |
+
 ## Stream counts (`sig::io_count_t`)
 
 A streaming block that keeps the sample rate returns the number of samples it wrote, which is also the number it read. One that changes the rate, or works in whole groups, returns `sig::io_count_t { consumed, produced }` from `<sig/core/types.hpp>`: decimators, interpolators, resamplers, timing loops, the PFB channelizer and synthesizer, and pipes. It may stop early when `out` fills; `consumed` is where the next call resumes.

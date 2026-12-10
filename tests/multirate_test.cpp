@@ -58,7 +58,7 @@ TEST_CASE("fir_decimator_t and fir_interpolator_t preserve in-band tones and sup
       base_in[n] = std::polar(1.0f, TWO_PI<float> * 0.08f * static_cast<float>(n));
     }
 
-    fir_interpolator_t<std::complex<float>, float> interp(taps, FACTOR, /*scale_by_factor=*/true);
+    fir_interpolator_t<std::complex<float>, float> interp(taps, FACTOR, sig::tap_gain_e::unity);
     REQUIRE(interp.valid());
 
     test::alloc_guard_t ig;

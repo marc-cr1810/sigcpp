@@ -296,9 +296,9 @@ TEST_CASE("CRC-aided early stop ends turbo iteration sooner and never fires on a
     (void)qpsk.demodulate_llr(syms.span(), n0, llrs.span());
 
     test::alloc_guard_t guard;
-    const auto st_hook = dec.decode(llrs.span(), rx_hook.span(), 12, false, hook);
+    const auto st_hook = dec.decode(llrs.span(), rx_hook.span(), 12, sig::log_map_e::max_log, hook);
     REQUIRE(guard.allocations() == 0U);
-    const auto st_plain = dec.decode(llrs.span(), rx_plain.span(), 12, false);
+    const auto st_plain = dec.decode(llrs.span(), rx_plain.span(), 12, sig::log_map_e::max_log);
     REQUIRE(st_hook.has_value());
     REQUIRE(st_plain.has_value());
 
@@ -364,7 +364,7 @@ TEST_CASE("Turbo stop hook is not consulted into a false stop on an undecodable 
     llrs[i] = (static_cast<float>(rng.next_u64() % 2000U) - 1000.0f) * 0.002f;
   }
 
-  const auto st = dec.decode(llrs.span(), out.span(), 8, false, lte_crc24b_stop_hook());
+  const auto st = dec.decode(llrs.span(), out.span(), 8, sig::log_map_e::max_log, lte_crc24b_stop_hook());
   REQUIRE(st.has_value());
   CHECK_FALSE(st->stop_hook_passed);
   CHECK_FALSE(crc24b_lte_t::check_bits(std::span<const uint8_t>{out.data(), K}));
@@ -382,7 +382,7 @@ TEST_CASE("Fixed-point turbo batch decoding is bit-exact across ISAs and matches
 
   turbo_encoder_t enc(K);
   turbo_decoder_t dec;
-  REQUIRE(dec.configure_lte(K, /*enable_batch=*/true).has_value());
+  REQUIRE(dec.configure_lte(K, sig::batch_e::enabled).has_value());
   const std::size_t n = enc.coded_size();
 
   prng_t rng(0x1D16u);
@@ -452,7 +452,7 @@ TEST_CASE("Fixed-point turbo batch decoding is bit-exact across ISAs and matches
     // only difference between the two numbers is the arithmetic.
     aligned_buffer_t<uint8_t> out_f32(FRAMES * K);
     aligned_buffer_t<uint8_t> out_i16(FRAMES * K);
-    REQUIRE(dec.decode_batch(llrs.span(), out_f32.span(), FRAMES, 8, false).has_value());
+    REQUIRE(dec.decode_batch(llrs.span(), out_f32.span(), FRAMES, 8, sig::log_map_e::max_log).has_value());
     REQUIRE(dec.decode_batch_i16(llrs.span(), out_i16.span(), FRAMES, 8).has_value());
 
     std::size_t disagree = 0;
@@ -476,7 +476,7 @@ TEST_CASE("Fixed-point turbo batch decoding is bit-exact across ISAs and matches
     // Batch decoding has to be asked for at configure time, since it is what
     // allocates the interleaved buffers.
     turbo_decoder_t plain;
-    REQUIRE(plain.configure_lte(K, /*enable_batch=*/false).has_value());
+    REQUIRE(plain.configure_lte(K, sig::batch_e::disabled).has_value());
     REQUIRE_FALSE(plain.decode_batch_i16(llrs.span(), out.span(), FRAMES, 8).has_value());
   }
 
@@ -553,7 +553,7 @@ TEST_CASE("LTE turbo codec round-trips block sizes that only the full QPP table 
     }
 
     test::alloc_guard_t guard;
-    const auto st = dec.decode(llrs.span(), rx.span(), 4, false);
+    const auto st = dec.decode(llrs.span(), rx.span(), 4, sig::log_map_e::max_log);
     REQUIRE(guard.allocations() == 0U);
     REQUIRE(st.has_value());
     CHECK(count_bit_errors(tx.span(), rx.span()) == 0U);
@@ -600,8 +600,8 @@ TEST_CASE("3GPP LTE QPP BCJR Turbo codec achieves near-capacity waterfall recove
     (void)chan.apply(syms.span(), syms.span());
     (void)qpsk.demodulate_llr(syms.span(), n0, llrs.span());
 
-    const auto st_max = dec.decode(llrs.span(), rx_maxlog.span(), /*max_iterations=*/8, /*exact_log_map=*/false);
-    const auto st_exact = dec.decode(llrs.span(), rx_logmap.span(), /*max_iterations=*/8, /*exact_log_map=*/true);
+    const auto st_max = dec.decode(llrs.span(), rx_maxlog.span(), /*max_iterations=*/8, sig::log_map_e::max_log);
+    const auto st_exact = dec.decode(llrs.span(), rx_logmap.span(), /*max_iterations=*/8, sig::log_map_e::exact);
     REQUIRE(guard.allocations() == 0U);
 
     REQUIRE(st_max.has_value());
@@ -895,7 +895,7 @@ TEST_CASE("Inter-frame batch decoders reproduce per-frame output bit for bit on 
     qc_ldpc_code_t code;
     REQUIRE(code.configure_ieee80211_n648(wlan_ldpc_rate_e::r1_2).has_value());
     ldpc_decoder_t dec;
-    REQUIRE(dec.configure(code, /*enable_batch=*/true).has_value());
+    REQUIRE(dec.configure(code, sig::batch_e::enabled).has_value());
     const std::size_t n = code.codeword_size();
     const std::size_t k = code.info_size();
 
@@ -948,7 +948,7 @@ TEST_CASE("Inter-frame batch decoders reproduce per-frame output bit for bit on 
     turbo_encoder_t enc;
     REQUIRE(enc.configure_lte(512).has_value());
     turbo_decoder_t dec;
-    REQUIRE(dec.configure_lte(512, /*enable_batch=*/true).has_value());
+    REQUIRE(dec.configure_lte(512, sig::batch_e::enabled).has_value());
     const std::size_t k = dec.block_size();
     const std::size_t n = dec.coded_size();
 
@@ -1184,7 +1184,7 @@ TEST_CASE("LTE rate matching follows 36.212 5.1.4.1 and dematching inverts it", 
       {
         soft[i] = e[i] != 0U ? -1.0f : 1.0f;
       }
-      REQUIRE(rm.dematch(soft.span(), llrs.span(), rv, 0, /*accumulate=*/true).has_value());
+      REQUIRE(rm.dematch(soft.span(), llrs.span(), rv, 0, sig::combine_e::accumulate).has_value());
     }
 
     std::size_t covered = 0;
@@ -1353,13 +1353,13 @@ TEST_CASE("Windowed single-frame turbo decoding trades a known BLER cost for lan
   SECTION("availability follows the stated block-size contract")
   {
     turbo_decoder_t d1024;
-    REQUIRE(d1024.configure_lte(K, true));
+    REQUIRE(d1024.configure_lte(K, sig::batch_e::enabled));
     REQUIRE(d1024.windowing_available());
 
     // 40 is a valid LTE size but gives windows of 2 symbols, far below the
     // memory depth of the code, so it is declined rather than decoded badly.
     turbo_decoder_t d40;
-    REQUIRE(d40.configure_lte(40, true));
+    REQUIRE(d40.configure_lte(40, sig::batch_e::enabled));
     REQUIRE_FALSE(d40.windowing_available());
 
     // Without the batch buffers there are no lanes to window into.
@@ -1374,7 +1374,7 @@ TEST_CASE("Windowed single-frame turbo decoding trades a known BLER cost for lan
   turbo_encoder_t enc;
   REQUIRE(enc.configure_lte(K));
   turbo_decoder_t dec;
-  REQUIRE(dec.configure_lte(K, true));
+  REQUIRE(dec.configure_lte(K, sig::batch_e::enabled));
 
   // prng_t's complex rails each carry variance 1/2, so a unit-variance real
   // sample is one rail times sqrt(2).
