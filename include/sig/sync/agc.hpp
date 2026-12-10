@@ -57,7 +57,7 @@ public:
         static_cast<real_t>(fast_log2(static_cast<float>(std::max(initial_gain, real_t{1e-6})))),
         m_min_log2_gain,
         m_max_log2_gain);
-    m_gain = cx::exp(m_log2_gain * LN2<real_t>);
+    m_gain = cx::exp2(m_log2_gain);
     m_avg_err = real_t{1};
   }
 
@@ -104,23 +104,92 @@ public:
       // Signal too loud (err < 0) -> use attack_bw; signal too quiet (err > 0) -> use decay_bw.
       const real_t bw = (err < real_t{0}) ? m_attack_bw : m_decay_bw;
       m_log2_gain = std::clamp(m_log2_gain + bw * err, m_min_log2_gain, m_max_log2_gain);
-      m_gain = cx::exp(m_log2_gain * LN2<real_t>);
+      m_gain = cx::exp2(m_log2_gain);
       m_avg_err = (real_t{1} - bw) * m_avg_err + bw * cx::abs(err);
     }
     return y;
   }
 
+  // How many samples share one gain update in `process()`. 1 keeps the
+  // per-sample loop exactly as it was.
+  //
+  // A gain loop runs far slower than the sample rate -- at bandwidth 0.01 its
+  // time constant is about 100 samples -- so updating every sample buys nothing
+  // and costs a log2, an exp2 and a clamp per sample. Spreading one update over
+  // a block leaves `process()` a tight multiply-and-accumulate over the block,
+  // with the loop bandwidth scaled so the response is the same.
+  //
+  // This is opt-in rather than the default because it is a different control
+  // loop, not just a faster one: it measures the block's mean power instead of
+  // each sample's magnitude, so converged gains agree but the sample-by-sample
+  // trajectory does not.
+  constexpr auto set_gain_interval(std::size_t samples) noexcept -> void
+  {
+    m_gain_interval = samples == 0 ? 1 : samples;
+  }
+
+  [[nodiscard]] constexpr auto gain_interval() const noexcept -> std::size_t
+  {
+    return m_gain_interval;
+  }
+
   constexpr auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> std::size_t
   {
     const std::size_t n = std::min(in.size(), out.size());
-    for (std::size_t k = 0; k < n; ++k)
+    if (m_gain_interval <= 1)
     {
-      out[k] = step(in[k]);
+      for (std::size_t k = 0; k < n; ++k)
+      {
+        out[k] = step(in[k]);
+      }
+      return n;
+    }
+
+    std::size_t k = 0;
+    while (k < n)
+    {
+      const std::size_t blk = std::min(m_gain_interval, n - k);
+      // One gain for the whole block, so this loop is a scale and a reduction.
+      const real_t g = m_gain;
+      real_t acc{0};
+      for (std::size_t i = 0; i < blk; ++i)
+      {
+        const SampleT y = in[k + i] * g;
+        out[k + i] = y;
+        if constexpr (complex_sample_c<SampleT>)
+        {
+          acc += y.real() * y.real() + y.imag() * y.imag();
+        }
+        else
+        {
+          acc += y * y;
+        }
+      }
+      k += blk;
+      update_gain(acc / static_cast<real_t>(blk), blk);
     }
     return n;
   }
 
 private:
+  // One gain update from a block's mean power. `blk` scales the loop bandwidth
+  // so a block of n samples moves the gain as n single-sample steps would,
+  // capped because a bandwidth at or above 1 would overshoot rather than settle.
+  constexpr auto update_gain(real_t mean_mag_sq, std::size_t blk) noexcept -> void
+  {
+    if (mean_mag_sq <= real_t{1e-20})
+    {
+      return;
+    }
+    const real_t y_log2 = real_t{0.5} * static_cast<real_t>(fast_log2(static_cast<float>(mean_mag_sq)));
+    const real_t err = m_target_log2 - y_log2;
+    const real_t bw = (err < real_t{0}) ? m_attack_bw : m_decay_bw;
+    const real_t eff = std::min(bw * static_cast<real_t>(blk), real_t{0.5});
+    m_log2_gain = std::clamp(m_log2_gain + eff * err, m_min_log2_gain, m_max_log2_gain);
+    m_gain = cx::exp2(m_log2_gain);
+    m_avg_err = (real_t{1} - eff) * m_avg_err + eff * cx::abs(err);
+  }
+
   real_t m_target_log2 = real_t{0};
   real_t m_attack_bw = real_t{0.01};
   real_t m_decay_bw = real_t{0.01};
@@ -129,6 +198,7 @@ private:
   real_t m_log2_gain = real_t{0};
   real_t m_gain = real_t{1};
   real_t m_avg_err = real_t{1};
+  std::size_t m_gain_interval = 1;
 };
 
 } // namespace sig

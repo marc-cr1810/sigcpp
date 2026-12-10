@@ -191,9 +191,32 @@ template <real_sample_c T>
   return static_cast<T>(sincos_double(px).sin / px);
 }
 
+// exp(x), and exp2(x) below, with a constant-evaluation branch.
+//
+// These are constexpr so tables and filter coefficients can be built at compile
+// time, but the series below is a 10-term double-precision Horner evaluation
+// and was being run per sample at run time -- the AGC's gain update called it
+// once per sample and spent 71 ns a sample doing it. Compile-time and run-time
+// parity should mean the same values, not the same code: libm's exp is both
+// faster and more accurate here, so run time gets libm and constant evaluation
+// gets the series.
 template <real_sample_c T>
 [[nodiscard]] constexpr auto exp(T x) noexcept -> T
 {
+  if (!std::is_constant_evaluated())
+  {
+    // The float overload, not a round trip through double: a float AGC gain has
+    // no use for double precision and pays for it in the libm call.
+    if constexpr (std::is_same_v<T, float>)
+    {
+      return std::exp(x);
+    }
+    else
+    {
+      return static_cast<T>(std::exp(static_cast<double>(x)));
+    }
+  }
+
   constexpr double INV_LN2 = 1.44269504088896340736;
   constexpr double LN2_HI = 0.69314718055994528623;
   constexpr double LN2_LO = 2.31904681384629955842e-17;
@@ -218,6 +241,26 @@ template <real_sample_c T>
   const uint64_t pow2_bits = static_cast<uint64_t>(k + 1023) << 52;
   const double scale = std::bit_cast<double>(pow2_bits);
   return static_cast<T>(er * scale);
+}
+
+// 2^x. Spelled separately from exp(x * LN2) because that is one multiply and
+// one libm call where this is one call, and because a gain held in log2 -- as
+// the AGC holds it -- wants exactly this.
+template <real_sample_c T>
+[[nodiscard]] constexpr auto exp2(T x) noexcept -> T
+{
+  if (!std::is_constant_evaluated())
+  {
+    if constexpr (std::is_same_v<T, float>)
+    {
+      return std::exp2(x);
+    }
+    else
+    {
+      return static_cast<T>(std::exp2(static_cast<double>(x)));
+    }
+  }
+  return exp(static_cast<T>(static_cast<double>(x) * 0.69314718055994530942));
 }
 
 // Zeroth-order modified Bessel function of the first kind I_0(x), used by
@@ -363,6 +406,12 @@ template <real_sample_c T>
 {
   return x <= 0.0 ? -1022.0 : std::log2(x);
 }
+
+// There is deliberately no fast_exp2 to match fast_log2. A bit-trick version
+// with a degree-4 polynomial measured 63 ns a sample in the AGC's loop against
+// 50 for std::exp2 on float: glibc's exp2f is already short and well
+// vectorized, and the branches plus the integer round trip cost more than they
+// save. cx::exp2 is the one to use.
 
 template <real_sample_c T>
 [[nodiscard]] SIG_ALWAYS_INLINE constexpr auto fast_log10(T x) noexcept -> T

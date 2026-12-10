@@ -15,6 +15,30 @@
 namespace sig
 {
 
+// Samples per L1 tile. Measured, not guessed: 4M samples through
+// ci16->cf32 | mix_down | fir_decimator_t x4 with 33 taps, one configuration
+// per process and pinned to a P-core, milliseconds:
+//
+//   tile      no AGC   + AGC (block gain)
+//   64         35.25        36.57
+//   128        28.05        29.28
+//   256        24.92        25.75
+//   512        22.27        23.89
+//   2048       21.11        25.34
+//   4096       21.09        25.88
+//   separate   26.93        30.23
+//
+// 256 to 2048 are all within about 5% and 512 sits in the middle of that
+// plateau, so it stays. Smaller tiles lose clearly: at 64 the per-tile call
+// into each stage stops being amortized.
+//
+// This used to be the other way round. A reviewer measuring an earlier version
+// found 64 always best and 512 never, which was true then -- the per-sample
+// blocks underneath were slow enough to hide the per-tile overhead, so only the
+// cache footprint mattered. Once the blocks moved to one dispatched call per
+// block, tile size started trading cache footprint against call overhead, and
+// the optimum moved up by three octaves. Re-measure this after any change to
+// the kernels, not after a change to this file.
 inline constexpr std::size_t DEFAULT_PIPE_TILE_SAMPLES = 512;
 
 namespace detail

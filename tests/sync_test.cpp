@@ -378,3 +378,103 @@ TEST_CASE("adaptive equalizers instantiate and converge at both precisions", "[s
     run(double{});
   }
 }
+
+// The AGC's gain loop runs far slower than the sample rate, so it does not need
+// a log2 and an exp2 per sample. `set_gain_interval(n)` spreads one update over
+// n samples; this fixes both the convergence and the blocking behaviour.
+TEST_CASE("AGC block gain updates converge and estimate level more accurately", "[sync][agc][block]")
+{
+  constexpr std::size_t N = 65536;
+  constexpr float RMS = 0.05F;
+  const float true_db = 20.0F * std::log10(RMS);
+
+  prng_t rng(97);
+  std::vector<std::complex<float>> in(N);
+  for (std::size_t i = 0; i < N; ++i)
+  {
+    in[i] = RMS * rng.complex_normal_unit<float>();
+  }
+  std::vector<std::complex<float>> out(N);
+
+  SECTION("interval 1 matches step() sample for sample")
+  {
+    agc_t<std::complex<float>> a(1.0F, 0.01F);
+    agc_t<std::complex<float>> b(1.0F, 0.01F);
+    a.configure(1.0F, 0.01F, 0.01F);
+    b.configure(1.0F, 0.01F, 0.01F);
+    b.set_gain_interval(1);
+    REQUIRE(b.process(std::span{in}, std::span{out}) == N);
+    for (std::size_t i = 0; i < N; ++i)
+    {
+      REQUIRE(a.step(in[i]) == out[i]);
+    }
+    REQUIRE(a.gain() == b.gain());
+  }
+
+  SECTION("block mode converges to a gain that holds the target")
+  {
+    for (const std::size_t iv : {4U, 16U, 64U})
+    {
+      agc_t<std::complex<float>> agc(1.0F, 0.01F);
+      agc.configure(1.0F, 0.01F, 0.01F);
+      agc.set_gain_interval(iv);
+      REQUIRE(agc.gain_interval() == iv);
+      REQUIRE(agc.process(std::span{in}, std::span{out}) == N);
+
+      // Output RMS should sit at the target of 1.0 once settled.
+      double acc = 0.0;
+      const std::size_t tail = N / 2;
+      for (std::size_t i = tail; i < N; ++i)
+      {
+        acc += std::norm(out[i]);
+      }
+      const double rms = std::sqrt(acc / double(N - tail));
+      INFO("interval " << iv << " settled output rms " << rms);
+      REQUIRE(rms > 0.7);
+      REQUIRE(rms < 1.4);
+    }
+  }
+
+  SECTION("block mode reports input level closer to the truth than per-sample")
+  {
+    // Averaging in the log domain is a geometric mean, which for a Rayleigh
+    // envelope sits about 2.5 dB below the RMS the block mode measures. The
+    // per-sample loop is biased low by that amount; the block mode is not.
+    agc_t<std::complex<float>> per_sample(1.0F, 0.01F);
+    per_sample.configure(1.0F, 0.01F, 0.01F);
+    REQUIRE(per_sample.process(std::span{in}, std::span{out}) == N);
+
+    agc_t<std::complex<float>> blocked(1.0F, 0.01F);
+    blocked.configure(1.0F, 0.01F, 0.01F);
+    blocked.set_gain_interval(16);
+    REQUIRE(blocked.process(std::span{in}, std::span{out}) == N);
+
+    const float err_sample = std::abs(per_sample.rssi_db() - true_db);
+    const float err_block = std::abs(blocked.rssi_db() - true_db);
+    INFO("true " << true_db << " per-sample " << per_sample.rssi_db() << " blocked " << blocked.rssi_db());
+    REQUIRE(err_block < 0.5F);
+    REQUIRE(err_sample > 1.5F);
+  }
+
+  SECTION("a block interval survives being cut across process() calls")
+  {
+    agc_t<std::complex<float>> agc(1.0F, 0.01F);
+    agc.configure(1.0F, 0.01F, 0.01F);
+    agc.set_gain_interval(16);
+    // Prime chunk sizes, so blocks are repeatedly cut short.
+    std::size_t k = 0;
+    for (const std::size_t chunk : {17U, 53U, 101U, 7U})
+    {
+      while (k + chunk <= N)
+      {
+        const auto wrote = agc.process(std::span{in}.subspan(k, chunk), std::span{out}.subspan(k, chunk));
+        REQUIRE(wrote == chunk);
+        k += chunk;
+      }
+    }
+    // Still converged, and the gain is finite and positive.
+    REQUIRE(agc.gain() > 0.0F);
+    REQUIRE(std::isfinite(agc.gain()));
+    REQUIRE(std::abs(agc.rssi_db() - true_db) < 1.0F);
+  }
+}
