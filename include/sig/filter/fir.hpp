@@ -118,6 +118,33 @@ template <sample_c SampleT, sample_c TapT>
   return std::is_same_v<SampleT, std::complex<float>> && std::is_same_v<TapT, float>;
 }
 
+// Bring the delay line up to date after a block path ran without pushing.
+//
+// Only the tail needs to reach it. The delay line exists to give the NEXT
+// call's prologue its history, which is the last `keep` samples and nothing
+// earlier, so pushing every consumed sample spends two stores each on samples
+// no one will read again -- and in a decimator, on three samples in four whose
+// dots were never taken, which is the first thing a reviewer pointed at.
+//
+// A mirrored delay is a ring: pushing a contiguous run in order leaves it
+// holding exactly the last `keep` of them, so skipping ahead is safe as long as
+// the run ends at `upto - 1` and no sample between `start` and `upto` is
+// skipped.
+template <typename DelayT, sample_c SampleT>
+inline auto sync_delay_tail(
+    DelayT& delay,
+    std::span<const SampleT> in,
+    std::size_t pushed,
+    std::size_t upto,
+    std::size_t keep) noexcept -> void
+{
+  const std::size_t start = (upto > keep && upto - keep > pushed) ? (upto - keep) : pushed;
+  for (std::size_t p = start; p < upto; ++p)
+  {
+    delay.push(in[p]);
+  }
+}
+
 // The block form of eval_fir_dot: `count` outputs, output j being the dot of
 // the taps against the window at `in + j * stride`.
 //
@@ -217,12 +244,7 @@ public:
       {
         detail::eval_fir_block<SampleT, TapT>(in.data() + k - (Extent - 1), m_blocked_taps, Extent, n - k, 1, 1,
                                               out.data() + k);
-        // The delay line is what the next call's prologue reads, so the samples
-        // the block path consumed without pushing are pushed now.
-        for (; k < n; ++k)
-        {
-          m_delay.push(in[k]);
-        }
+        detail::sync_delay_tail(m_delay, in, k, n, Extent);
         return n;
       }
     }
@@ -317,12 +339,7 @@ public:
       {
         detail::eval_fir_block<SampleT, TapT>(in.data() + k - (nt - 1), m_blocked_taps.span(), nt, n - k, 1, 1,
                                               out.data() + k);
-        // The delay line is what the next call's prologue reads, so the samples
-        // the block path consumed without pushing are pushed now.
-        for (; k < n; ++k)
-        {
-          m_delay.push(in[k]);
-        }
+        detail::sync_delay_tail(m_delay, in, k, n, nt);
         return n;
       }
     }
@@ -417,12 +434,7 @@ public:
         i = first + (count - 1) * m_factor + 1;
         m_phase = 1 % m_factor;
 
-        // The delay line is what the next call's prologue reads, so the samples
-        // the block path consumed without pushing are pushed now.
-        for (std::size_t p = prologue; p < i; ++p)
-        {
-          m_delay.push(in[p]);
-        }
+        detail::sync_delay_tail(m_delay, in, prologue, i, nt);
       }
     }
 
@@ -543,12 +555,7 @@ public:
         i = first + (count - 1) * m_factor + 1;
         m_phase = 1 % m_factor;
 
-        // The delay line is what the next call's prologue reads, so the samples
-        // the block path consumed without pushing are pushed now.
-        for (std::size_t p = prologue; p < i; ++p)
-        {
-          m_delay.push(in[p]);
-        }
+        detail::sync_delay_tail(m_delay, in, prologue, i, nt);
       }
     }
 
@@ -697,10 +704,8 @@ public:
                                                 m_bank_blocked.span().subspan(phase * blocked, blocked), p, count, 1,
                                                 m_factor, out.data() + i * m_factor + phase);
         }
-        for (; i < max_in; ++i)
-        {
-          m_delay.push(in[i]);
-        }
+        detail::sync_delay_tail(m_delay, in, i, max_in, p);
+        i = max_in;
         return max_in * m_factor;
       }
     }

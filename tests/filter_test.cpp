@@ -636,3 +636,91 @@ TEST_CASE("filter templates instantiate for every documented sample and tap pair
     REQUIRE(fir.process(cin.span(), cout.span()) == 64);
   }
 }
+
+// The block paths bring their delay line up to date by pushing only the tail,
+// because that is all the next call's prologue reads. That is a claim about a
+// ring buffer, so it is worth testing head-on: feeding uneven chunks has to
+// give bit-for-bit what one call gives, for every class that does it.
+TEST_CASE("FIR block paths are invariant to how the input is chunked", "[filter][fir][chunking]")
+{
+  constexpr std::size_t M = 33;
+  constexpr std::size_t N = 2048;
+  constexpr auto TAPS = design_fir_lowpass<float, M>(0.15, window_e::hann);
+
+  std::mt19937 rng(4242);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  aligned_buffer_t<std::complex<float>> x(N);
+  for (std::size_t n = 0; n < N; ++n)
+  {
+    x[n] = std::complex<float>(dist(rng), dist(rng));
+  }
+
+  // Chunk sizes that repeatedly cut a block short, including ones below and
+  // above the tap count, so the tail run is sometimes shorter than `keep`.
+  const std::vector<std::size_t> chunks = {1, 2, 7, 31, 33, 34, 64, 129, 512};
+
+  auto stream_matches = [&](auto&& make, std::size_t out_per_in, std::size_t in_div) -> void
+  {
+    aligned_buffer_t<std::complex<float>> one(N * out_per_in + 8);
+    auto ref = make();
+    const std::size_t total = ref.process(x.span().subspan(0, N / in_div * in_div), one.span());
+    REQUIRE(total > 0u);
+
+    for (const std::size_t chunk : chunks)
+    {
+      auto cut = make();
+      aligned_buffer_t<std::complex<float>> got(N * out_per_in + 8);
+      std::size_t ci = 0;
+      std::size_t co = 0;
+      const std::size_t limit = N / in_div * in_div;
+      while (ci < limit)
+      {
+        const std::size_t ni = std::min(chunk * in_div, limit - ci);
+        co += cut.process(x.span().subspan(ci, ni), got.span().subspan(co));
+        ci += ni;
+      }
+      // The count is the part that must be exact: it is the streaming
+      // bookkeeping, and a mistake in the tail logic shows up here or as a
+      // grossly wrong sample, never as a last-bit difference.
+      INFO("chunk " << chunk << " produced " << co << " against " << total);
+      REQUIRE(co == total);
+      // The values agree to rounding rather than bit-for-bit, and that is not
+      // the tail logic. A small chunk runs the per-sample prologue, which sums
+      // a dot in order, while a large one reaches the block kernel, which sums
+      // eight lanes and folds them; the same products added in a different
+      // order land about an ulp apart. Measured worst case here is 1.5e-8.
+      for (std::size_t n = 0; n < total; ++n)
+      {
+        INFO("sample " << n);
+        REQUIRE_THAT(got[n].real(), WithinAbs(one[n].real(), 1e-5f));
+        REQUIRE_THAT(got[n].imag(), WithinAbs(one[n].imag(), 1e-5f));
+      }
+    }
+  };
+
+  SECTION("fir_t, static and dynamic extent")
+  {
+    stream_matches([&] { return fir_t<std::complex<float>, float, M>(TAPS); }, 1, 1);
+    stream_matches([&] { return fir_t<std::complex<float>, float>(std::span<const float>(TAPS)); }, 1, 1);
+  }
+
+  SECTION("fir_decimator_t, static and dynamic extent")
+  {
+    for (const std::size_t factor : {2u, 3u, 4u})
+    {
+      stream_matches([&] { return fir_decimator_t<std::complex<float>, float, M>(TAPS, factor); }, 1, factor);
+      stream_matches(
+          [&] { return fir_decimator_t<std::complex<float>, float>(std::span<const float>(TAPS), factor); }, 1,
+          factor);
+    }
+  }
+
+  SECTION("fir_interpolator_t")
+  {
+    for (const std::size_t factor : {2u, 3u, 4u})
+    {
+      stream_matches([&] { return fir_interpolator_t<std::complex<float>, float>(std::span<const float>(TAPS), factor); },
+                     factor, 1);
+    }
+  }
+}

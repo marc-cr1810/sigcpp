@@ -271,10 +271,7 @@ public:
 
     // The delay line is what the next call's prologue reads, so the samples the
     // block path consumed without pushing are pushed now.
-    for (; pushed < in_idx; ++pushed)
-    {
-      m_delay.push(in[pushed]);
-    }
+    detail::sync_delay_tail(m_delay, in, pushed, in_idx, taps);
 
     return {in_idx, out_idx};
   }
@@ -451,10 +448,7 @@ public:
           {
             out[out_idx + 2 * j + 1] = in[in_idx + j - (w - 1) + m_center_slot] * m_center;
           }
-          for (std::size_t j = 0; j < n; ++j)
-          {
-            m_delay.push(in[in_idx + j]);
-          }
+          detail::sync_delay_tail(m_delay, in, in_idx, in_idx + n, w);
           in_idx += n;
           out_idx += 2 * n;
         }
@@ -825,10 +819,7 @@ private:
     // The delay line is the state the next call's prologue reads, so every
     // sample the block path consumed without pushing is pushed now. Two stores
     // per input sample against two dot products per output: it does not show up.
-    for (; pushed < in_idx; ++pushed)
-    {
-      m_delay.push(in[pushed]);
-    }
+    detail::sync_delay_tail(m_delay, in, pushed, in_idx, taps);
 
     return {in_idx, out_idx};
   }
