@@ -648,6 +648,50 @@ auto turbo_lte_siso_batch_f32(
   }
 }
 
+auto fir_block_cf32(
+    const std::complex<float>* in,
+    const float* taps_dup,
+    std::size_t n_taps,
+    std::size_t count,
+    std::size_t in_stride,
+    std::size_t out_stride,
+    std::complex<float>* out) noexcept -> void
+{
+  if (count > 0 && n_taps > 0 && in_stride > 0 && out_stride > 0)
+  {
+    active_table().fir_block_cf32(in, taps_dup, n_taps, count, in_stride, out_stride, out);
+  }
+}
+
+auto fir_block_gather_cf32(
+    const std::complex<float>* const* windows,
+    const float* bank_dup,
+    std::size_t n_taps,
+    std::size_t count,
+    std::size_t arm_stride,
+    std::complex<float>* out) noexcept -> void
+{
+  if (count > 0 && n_taps > 0)
+  {
+    active_table().fir_block_gather_cf32(windows, bank_dup, n_taps, count, arm_stride, out);
+  }
+}
+
+auto fir_block_f32(
+    const float* in,
+    const float* taps,
+    std::size_t n_taps,
+    std::size_t count,
+    std::size_t in_stride,
+    std::size_t out_stride,
+    float* out) noexcept -> void
+{
+  if (count > 0 && n_taps > 0 && in_stride > 0 && out_stride > 0)
+  {
+    active_table().fir_block_f32(in, taps, n_taps, count, in_stride, out_stride, out);
+  }
+}
+
 auto resamp_arb_block(
     const std::complex<float>* in,
     const float* bank_rev,

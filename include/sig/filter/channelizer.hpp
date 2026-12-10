@@ -343,13 +343,15 @@ public:
       return r;
     }
 
+    m_arm_stride = detail::fir_blocked_taps_size<complex_t, T>(m_taps_per_ch);
     if (!m_bank_rev.resize(num_channels * m_taps_per_ch, T{0}) ||
-        !m_poly_out.resize(num_channels))
+        !m_bank_dup.resize(num_channels * m_arm_stride, T{0}) || !m_poly_out.resize(num_channels))
     {
       return std::unexpected(error_e::out_of_memory);
     }
 
     m_delays.resize(num_channels);
+    m_windows.resize(num_channels, nullptr);
     for (std::size_t p = 0; p < num_channels; ++p)
     {
       if (!m_delays[p].configure(m_taps_per_ch))
@@ -362,6 +364,7 @@ public:
         const std::size_t idx = p + r * num_channels;
         dst[m_taps_per_ch - 1 - r] = (idx < prototype_taps.size()) ? prototype_taps[idx] : T{0};
       }
+      detail::fill_fir_blocked_taps<complex_t, T>(dst, m_bank_dup.span().subspan(p * m_arm_stride, m_arm_stride));
     }
 
     m_valid = true;
@@ -403,11 +406,29 @@ public:
 
     // Commutator feeds newest sample wideband_block[M - 1 - p] into branch p:
     // Y_k[m] = sum_{p=0}^{M-1} (sum_{r=0}^{P-1} h[p + r*M] * x[m*M - p - r*M]) * exp(+j*2*pi*k*p/M).
-    for (std::size_t p = 0; p < m_channels; ++p)
+    // One dispatched call for the whole branch bank rather than one per branch.
+    // A branch's window is contiguous but each lives in its own delay line, so
+    // the kernel takes a pointer per output; recording M pointers costs one
+    // store per input sample against the ~35 ns a dispatched dot per branch was
+    // costing.
+    if constexpr (std::is_same_v<T, float>)
     {
-      m_delays[p].push(wideband_block[m_channels - 1 - p]);
-      const auto arm = m_bank_rev.span().subspan(p * m_taps_per_ch, m_taps_per_ch);
-      m_poly_out[p] = detail::eval_fir_dot<complex_t, T>(m_delays[p].window(), arm);
+      for (std::size_t p = 0; p < m_channels; ++p)
+      {
+        m_delays[p].push(wideband_block[m_channels - 1 - p]);
+        m_windows[p] = m_delays[p].window().data();
+      }
+      simd::fir_block_gather_cf32(m_windows.data(), m_bank_dup.data(), m_taps_per_ch, m_channels, m_arm_stride,
+                                  m_poly_out.data());
+    }
+    else
+    {
+      for (std::size_t p = 0; p < m_channels; ++p)
+      {
+        m_delays[p].push(wideband_block[m_channels - 1 - p]);
+        const auto arm = m_bank_rev.span().subspan(p * m_taps_per_ch, m_taps_per_ch);
+        m_poly_out[p] = detail::eval_fir_dot<complex_t, T>(m_delays[p].window(), arm);
+      }
     }
 
     return m_fft.inverse(m_poly_out.span(), channels_out.subspan(0, m_channels), fft_norm_e::none);
@@ -443,6 +464,11 @@ private:
   fft_plan_t<T> m_fft;
   aligned_buffer_t<T> m_bank_rev;
   aligned_buffer_t<complex_t> m_poly_out;
+  // The bank in the block kernel's layout, and one window pointer per branch;
+  // fir.hpp's fill_fir_blocked_taps is the one place that layout is produced.
+  aligned_buffer_t<T> m_bank_dup;
+  std::vector<const complex_t*> m_windows;
+  std::size_t m_arm_stride = 0;
   std::vector<mirrored_delay_t<complex_t, std::dynamic_extent>> m_delays;
 };
 
@@ -505,13 +531,16 @@ public:
     {
       return r;
     }
-    if (!m_bank_rev.resize(num_channels * m_taps_per_ch, T{0}) || !m_ifft_out.resize(num_channels))
+    m_arm_stride = detail::fir_blocked_taps_size<complex_t, T>(m_taps_per_ch);
+    if (!m_bank_rev.resize(num_channels * m_taps_per_ch, T{0}) ||
+        !m_bank_dup.resize(num_channels * m_arm_stride, T{0}) || !m_ifft_out.resize(num_channels))
     {
       return std::unexpected(error_e::out_of_memory);
     }
 
     const auto gain = static_cast<T>(num_channels);
     m_delays.resize(num_channels);
+    m_windows.resize(num_channels, nullptr);
     for (std::size_t p = 0; p < num_channels; ++p)
     {
       if (!m_delays[p].configure(m_taps_per_ch))
@@ -524,6 +553,7 @@ public:
         const std::size_t idx = p + r * num_channels;
         dst[m_taps_per_ch - 1 - r] = (idx < prototype_taps.size()) ? (prototype_taps[idx] * gain) : T{0};
       }
+      detail::fill_fir_blocked_taps<complex_t, T>(dst, m_bank_dup.span().subspan(p * m_arm_stride, m_arm_stride));
     }
 
     m_valid = true;
@@ -569,11 +599,26 @@ public:
       return r;
     }
 
-    for (std::size_t p = 0; p < m_channels; ++p)
+    // One dispatched call for the whole branch bank; see the channelizer's
+    // process_block for why the kernel takes a pointer per branch.
+    if constexpr (std::is_same_v<T, float>)
     {
-      m_delays[p].push(m_ifft_out[p]);
-      const auto arm = m_bank_rev.span().subspan(p * m_taps_per_ch, m_taps_per_ch);
-      wideband_out[p] = detail::eval_fir_dot<complex_t, T>(m_delays[p].window(), arm);
+      for (std::size_t p = 0; p < m_channels; ++p)
+      {
+        m_delays[p].push(m_ifft_out[p]);
+        m_windows[p] = m_delays[p].window().data();
+      }
+      simd::fir_block_gather_cf32(m_windows.data(), m_bank_dup.data(), m_taps_per_ch, m_channels, m_arm_stride,
+                                  wideband_out.data());
+    }
+    else
+    {
+      for (std::size_t p = 0; p < m_channels; ++p)
+      {
+        m_delays[p].push(m_ifft_out[p]);
+        const auto arm = m_bank_rev.span().subspan(p * m_taps_per_ch, m_taps_per_ch);
+        wideband_out[p] = detail::eval_fir_dot<complex_t, T>(m_delays[p].window(), arm);
+      }
     }
     return {};
   }
@@ -585,6 +630,11 @@ private:
 
   fft_plan_t<T> m_fft;
   aligned_buffer_t<T> m_bank_rev;
+  // The bank in the block kernel's layout, and one window pointer per branch;
+  // fir.hpp's fill_fir_blocked_taps is the one place that layout is produced.
+  aligned_buffer_t<T> m_bank_dup;
+  std::vector<const complex_t*> m_windows;
+  std::size_t m_arm_stride = 0;
   aligned_buffer_t<complex_t> m_ifft_out;
   std::vector<mirrored_delay_t<complex_t, std::dynamic_extent>> m_delays;
 };

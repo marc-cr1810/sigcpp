@@ -583,3 +583,56 @@ TEST_CASE("Nearest-arm resampling is exact on arm-commensurate rates and trades 
     REQUIRE(co > static_cast<std::size_t>(1.2f * static_cast<float>(IN_LEN)) - 64);
   }
 }
+
+// The block kernels cover complex-float samples with real taps and, for the
+// plain FIR path, real samples with real taps. Every other instantiation has to
+// keep working through the per-sample path, and a block path guarded by a
+// runtime test instead of `if constexpr` still has to compile for all of them --
+// which is how `arbitrary_resampler_t<float, float>` briefly stopped compiling.
+// Instantiating each one here is the cheapest way to keep that from recurring.
+TEST_CASE("filter templates instantiate for every documented sample and tap pair", "[filter][instantiation]")
+{
+  aligned_buffer_t<float> rin(64);
+  aligned_buffer_t<float> rout(64);
+  aligned_buffer_t<std::complex<float>> cin(64);
+  aligned_buffer_t<std::complex<float>> cout(64);
+  const std::array<float, 7> taps{0.1F, 0.2F, 0.3F, 0.4F, 0.3F, 0.2F, 0.1F};
+
+  SECTION("real samples with real taps take the per-sample path where no kernel exists")
+  {
+    fir_t<float, float> fir;
+    REQUIRE(fir.configure(taps).has_value());
+    REQUIRE(fir.process(rin.span(), rout.span()) == 64);
+
+    fir_decimator_t<float, float> dec;
+    REQUIRE(dec.configure(taps, 2).has_value());
+    REQUIRE(dec.process(rin.span(), rout.span()) == 32);
+
+    fir_interpolator_t<float, float> interp;
+    REQUIRE(interp.configure(taps, 2).has_value());
+    REQUIRE(interp.process(rin.span().subspan(0, 32), rout.span()) == 64);
+
+    polyphase_resampler_t<float, float> poly;
+    REQUIRE(poly.configure(3, 2).has_value());
+    const auto pc = poly.process(rin.span(), rout.span());
+    REQUIRE(pc.produced > 0);
+
+    halfband_interpolator_t<float, float> hb;
+    REQUIRE(hb.configure(8).has_value());
+    const auto hc = hb.process(rin.span().subspan(0, 32), rout.span());
+    REQUIRE(hc.produced == 64);
+
+    arbitrary_resampler_t<float, float> arb;
+    REQUIRE(arb.configure(0.5).has_value());
+    const auto ac = arb.process(rin.span(), rout.span());
+    REQUIRE(ac.produced > 0);
+  }
+
+  SECTION("complex taps against complex samples")
+  {
+    const std::array<std::complex<float>, 3> ctaps{{{0.5F, 0.1F}, {0.3F, 0.0F}, {0.2F, -0.1F}}};
+    fir_t<std::complex<float>, std::complex<float>> fir;
+    REQUIRE(fir.configure(ctaps).has_value());
+    REQUIRE(fir.process(cin.span(), cout.span()) == 64);
+  }
+}

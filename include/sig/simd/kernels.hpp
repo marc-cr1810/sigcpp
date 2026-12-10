@@ -298,6 +298,42 @@ auto turbo_lte_siso_batch_i16(
 // `batch` must be exactly 16.
 auto turbo_lte_tail_beta_i16(const int16_t* tail6, std::size_t batch, int16_t* beta_out) noexcept -> void;
 
+// Block FIR: `count` outputs, output j being the dot of the taps against the
+// window at `in + j * stride`. One dispatched call per block rather than per
+// output sample -- see src/simd/fir_kernels.hpp for why that distinction is
+// worth a kernel. `in_stride` carries a decimation factor and `out_stride` an
+// interpolator's interleave. Complex samples take
+// the duplicated tap layout that `fill_fir_blocked_taps` produces.
+auto fir_block_cf32(
+    const std::complex<float>* in,
+    const float* taps_dup,
+    std::size_t n_taps,
+    std::size_t count,
+    std::size_t in_stride,
+    std::size_t out_stride,
+    std::complex<float>* out) noexcept -> void;
+
+auto fir_block_f32(
+    const float* in,
+    const float* taps,
+    std::size_t n_taps,
+    std::size_t count,
+    std::size_t in_stride,
+    std::size_t out_stride,
+    float* out) noexcept -> void;
+
+// Block FIR over windows that are each contiguous but scattered: output j is
+// the dot of `bank_dup + j * arm_stride` against `windows[j]`. For the
+// polyphase channelizer, whose per-branch delay lines cannot be reached as a
+// strided view of one buffer.
+auto fir_block_gather_cf32(
+    const std::complex<float>* const* windows,
+    const float* bank_dup,
+    std::size_t n_taps,
+    std::size_t count,
+    std::size_t arm_stride,
+    std::complex<float>* out) noexcept -> void;
+
 // Arbitrary-ratio resampler output block, one dispatched call for `count`
 // outputs rather than one or two per output. `pos[j]` indexes the oldest sample
 // of output j's window; `arm[j]` and `frac[j]` select and blend the polyphase

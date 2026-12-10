@@ -55,6 +55,100 @@ template <sample_c SampleT, sample_c TapT>
   return acc;
 }
 
+// The tap layout the block kernels want: complex samples need every tap stored
+// twice, [h0, h0, h1, h1, ...], so a complex-by-real dot becomes a flat
+// elementwise multiply-add; real samples take their taps as they are.
+//
+// This lives here, beside eval_fir_block, so that every filter class producing
+// the layout produces the same one. Each rolling its own duplication loop is
+// how layouts drift apart.
+template <sample_c SampleT, sample_c TapT>
+[[nodiscard]] constexpr auto fir_blocked_taps_size(std::size_t n_taps) noexcept -> std::size_t
+{
+  if constexpr (std::is_same_v<SampleT, std::complex<float>> && std::is_same_v<TapT, float>)
+  {
+    return 2 * n_taps;
+  }
+  else
+  {
+    return n_taps;
+  }
+}
+
+template <sample_c SampleT, sample_c TapT>
+constexpr auto fill_fir_blocked_taps(std::span<const TapT> rev_taps, std::span<TapT> blocked) noexcept -> void
+{
+  const std::size_t n = rev_taps.size();
+  if (blocked.size() < fir_blocked_taps_size<SampleT, TapT>(n))
+  {
+    return;
+  }
+  if constexpr (std::is_same_v<SampleT, std::complex<float>> && std::is_same_v<TapT, float>)
+  {
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      blocked[2 * i] = rev_taps[i];
+      blocked[2 * i + 1] = rev_taps[i];
+    }
+  }
+  else
+  {
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      blocked[i] = rev_taps[i];
+    }
+  }
+}
+
+// Whether a block kernel covers this sample and tap pair. The classes keep
+// their per-sample path for the combinations that have none, so adding a type
+// costs speed rather than silently losing the dot product.
+template <sample_c SampleT, sample_c TapT>
+[[nodiscard]] constexpr auto fir_block_available() noexcept -> bool
+{
+  return (std::is_same_v<SampleT, float> && std::is_same_v<TapT, float>) ||
+         (std::is_same_v<SampleT, std::complex<float>> && std::is_same_v<TapT, float>);
+}
+
+// Whether the arbitrary-ratio resampler's block kernel covers this pair. It is
+// complex-float only, so the other instantiations keep the per-sample path.
+template <sample_c SampleT, sample_c TapT>
+[[nodiscard]] constexpr auto resamp_block_available() noexcept -> bool
+{
+  return std::is_same_v<SampleT, std::complex<float>> && std::is_same_v<TapT, float>;
+}
+
+// The block form of eval_fir_dot: `count` outputs, output j being the dot of
+// the taps against the window at `in + j * stride`.
+//
+// eval_fir_dot reaches simd::dot_product, which is defined in dispatch.cpp and
+// found through the target table, so calling it once per output sample spends a
+// cross-translation-unit indirect call on 16 taps of arithmetic -- 31.1 ns per
+// output against 13.4 ns for the same arithmetic inlined. Dispatch has to be
+// amortized over a block, so the block has to reach the SIMD layer intact.
+// `in_stride` carries a decimation factor so a decimator computes only the
+// outputs it keeps; `out_stride` lets an interpolator write one arm straight
+// into its interleaved output.
+template <sample_c SampleT, sample_c TapT>
+auto eval_fir_block(
+    const SampleT* in,
+    std::span<const TapT> blocked,
+    std::size_t n_taps,
+    std::size_t count,
+    std::size_t in_stride,
+    std::size_t out_stride,
+    fir_output_t<SampleT, TapT>* out) noexcept -> void
+{
+  if constexpr (std::is_same_v<SampleT, std::complex<float>> && std::is_same_v<TapT, float>)
+  {
+    simd::fir_block_cf32(in, blocked.data(), n_taps, count, in_stride, out_stride, out);
+  }
+  else if constexpr (std::is_same_v<SampleT, float> && std::is_same_v<TapT, float>)
+  {
+    simd::fir_block_f32(in, blocked.data(), n_taps, count, in_stride, out_stride, out);
+  }
+}
+
 } // namespace detail
 
 // Stateful SIMD FIR filter supporting both freestanding static extent (Extent = N,
@@ -84,6 +178,7 @@ public:
     {
       m_rev_taps[i] = taps[Extent - 1 - i];
     }
+    detail::fill_fir_blocked_taps<SampleT, TapT>(m_rev_taps, m_blocked_taps);
   }
 
   constexpr auto reset() noexcept -> void
@@ -105,7 +200,34 @@ public:
   constexpr auto process(std::span<const SampleT> in, std::span<output_t> out) noexcept -> std::size_t
   {
     const std::size_t n = std::min(in.size(), out.size());
-    for (std::size_t k = 0; k < n; ++k)
+    std::size_t k = 0;
+
+    // Per-sample while a window still reaches back into the previous call's
+    // samples; from output Extent - 1 on, every window lies inside `in` and
+    // the whole remainder goes to the SIMD layer in one call.
+    const std::size_t prologue = std::min(n, Extent - 1);
+    for (; k < prologue; ++k)
+    {
+      out[k] = step(in[k]);
+    }
+
+    if constexpr (detail::fir_block_available<SampleT, TapT>())
+    {
+      if (!std::is_constant_evaluated() && k < n)
+      {
+        detail::eval_fir_block<SampleT, TapT>(in.data() + k - (Extent - 1), m_blocked_taps, Extent, n - k, 1, 1,
+                                              out.data() + k);
+        // The delay line is what the next call's prologue reads, so the samples
+        // the block path consumed without pushing are pushed now.
+        for (; k < n; ++k)
+        {
+          m_delay.push(in[k]);
+        }
+        return n;
+      }
+    }
+
+    for (; k < n; ++k)
     {
       out[k] = step(in[k]);
     }
@@ -114,6 +236,7 @@ public:
 
 private:
   alignas(SIMD_ALIGN_BYTES) std::array<TapT, Extent> m_rev_taps{};
+  alignas(SIMD_ALIGN_BYTES) std::array<TapT, detail::fir_blocked_taps_size<SampleT, TapT>(Extent)> m_blocked_taps{};
   mirrored_delay_t<SampleT, Extent> m_delay;
 };
 
@@ -139,7 +262,8 @@ public:
       return std::unexpected(error_e::invalid_size);
     }
     const std::size_t m = taps.size();
-    if (!m_rev_taps.resize(m) || !m_delay.configure(m))
+    if (!m_rev_taps.resize(m) || !m_blocked_taps.resize(detail::fir_blocked_taps_size<SampleT, TapT>(m)) ||
+        !m_delay.configure(m))
     {
       return std::unexpected(error_e::out_of_memory);
     }
@@ -147,6 +271,7 @@ public:
     {
       m_rev_taps[i] = taps[m - 1 - i];
     }
+    detail::fill_fir_blocked_taps<SampleT, TapT>(m_rev_taps.span(), m_blocked_taps.span());
     return {};
   }
 
@@ -174,7 +299,35 @@ public:
   auto process(std::span<const SampleT> in, std::span<output_t> out) noexcept -> std::size_t
   {
     const std::size_t n = std::min(in.size(), out.size());
-    for (std::size_t k = 0; k < n; ++k)
+    const std::size_t nt = m_rev_taps.size();
+    std::size_t k = 0;
+
+    // Per-sample while a window still reaches back into the previous call's
+    // samples; from output nt - 1 on, every window lies inside `in` and the
+    // whole remainder goes to the SIMD layer in one call.
+    const std::size_t prologue = nt == 0 ? n : std::min(n, nt - 1);
+    for (; k < prologue; ++k)
+    {
+      out[k] = step(in[k]);
+    }
+
+    if constexpr (detail::fir_block_available<SampleT, TapT>())
+    {
+      if (nt > 0 && k < n)
+      {
+        detail::eval_fir_block<SampleT, TapT>(in.data() + k - (nt - 1), m_blocked_taps.span(), nt, n - k, 1, 1,
+                                              out.data() + k);
+        // The delay line is what the next call's prologue reads, so the samples
+        // the block path consumed without pushing are pushed now.
+        for (; k < n; ++k)
+        {
+          m_delay.push(in[k]);
+        }
+        return n;
+      }
+    }
+
+    for (; k < n; ++k)
     {
       out[k] = step(in[k]);
     }
@@ -183,6 +336,7 @@ public:
 
 private:
   aligned_buffer_t<TapT> m_rev_taps;
+  aligned_buffer_t<TapT> m_blocked_taps;
   mirrored_delay_t<SampleT, std::dynamic_extent> m_delay;
 };
 
@@ -210,6 +364,7 @@ public:
     {
       m_rev_taps[i] = taps[Extent - 1 - i];
     }
+    detail::fill_fir_blocked_taps<SampleT, TapT>(m_rev_taps, m_blocked_taps);
   }
 
   constexpr auto reset() noexcept -> void
@@ -226,14 +381,60 @@ public:
   // Process `in` and write decimated samples to `out`. Returns number of output samples written.
   constexpr auto process(std::span<const SampleT> in, std::span<output_t> out) noexcept -> std::size_t
   {
+    const std::size_t nt = Extent;
     std::size_t produced = 0;
-    for (const auto& s : in)
+    std::size_t i = 0;
+
+    // Per-sample while a window still reaches back into the previous call's
+    // samples. From input nt - 1 on every window lies inside `in`, and the
+    // kept outputs are a strided read over it.
+    const std::size_t prologue = nt == 0 ? in.size() : std::min(in.size(), nt - 1);
+    for (; i < prologue; ++i)
+    {
+      if (produced >= out.size())
+      {
+        return produced;
+      }
+      m_delay.push(in[i]);
+      if (m_phase == 0)
+      {
+        out[produced++] = detail::eval_fir_dot<SampleT, TapT>(m_delay.window(), m_rev_taps);
+      }
+      m_phase = (m_phase + 1 == m_factor) ? 0 : (m_phase + 1);
+    }
+
+    if constexpr (detail::fir_block_available<SampleT, TapT>())
+    {
+      // The next input the filter keeps is the next one whose phase is zero.
+      const std::size_t first = i + ((m_factor - m_phase) % m_factor);
+      if (!std::is_constant_evaluated() && nt > 0 && first < in.size() && produced < out.size())
+      {
+        const std::size_t avail = (in.size() - first + m_factor - 1) / m_factor;
+        const std::size_t count = std::min(avail, out.size() - produced);
+        detail::eval_fir_block<SampleT, TapT>(in.data() + first - (nt - 1), m_blocked_taps, nt, count, m_factor, 1,
+                                              out.data() + produced);
+        produced += count;
+        i = first + (count - 1) * m_factor + 1;
+        m_phase = 1 % m_factor;
+
+        // The delay line is what the next call's prologue reads, so the samples
+        // the block path consumed without pushing are pushed now.
+        for (std::size_t p = prologue; p < i; ++p)
+        {
+          m_delay.push(in[p]);
+        }
+      }
+    }
+
+    // Any trailing inputs the block path could not turn into an output: fewer
+    // than m_factor of them, or none when `out` filled up first.
+    for (; i < in.size(); ++i)
     {
       if (produced >= out.size())
       {
         break;
       }
-      m_delay.push(s);
+      m_delay.push(in[i]);
       if (m_phase == 0)
       {
         out[produced++] = detail::eval_fir_dot<SampleT, TapT>(m_delay.window(), m_rev_taps);
@@ -245,6 +446,7 @@ public:
 
 private:
   alignas(SIMD_ALIGN_BYTES) std::array<TapT, Extent> m_rev_taps{};
+  alignas(SIMD_ALIGN_BYTES) std::array<TapT, detail::fir_blocked_taps_size<SampleT, TapT>(Extent)> m_blocked_taps{};
   mirrored_delay_t<SampleT, Extent> m_delay;
   std::size_t m_factor = 1;
   std::size_t m_phase = 0;
@@ -272,7 +474,8 @@ public:
       return std::unexpected(error_e::invalid_argument);
     }
     const std::size_t m = taps.size();
-    if (!m_rev_taps.resize(m) || !m_delay.configure(m))
+    if (!m_rev_taps.resize(m) || !m_blocked_taps.resize(detail::fir_blocked_taps_size<SampleT, TapT>(m)) ||
+        !m_delay.configure(m))
     {
       return std::unexpected(error_e::out_of_memory);
     }
@@ -280,6 +483,7 @@ public:
     {
       m_rev_taps[i] = taps[m - 1 - i];
     }
+    detail::fill_fir_blocked_taps<SampleT, TapT>(m_rev_taps.span(), m_blocked_taps.span());
     m_factor = factor;
     m_phase = 0;
     return {};
@@ -303,14 +507,60 @@ public:
 
   auto process(std::span<const SampleT> in, std::span<output_t> out) noexcept -> std::size_t
   {
+    const std::size_t nt = m_rev_taps.size();
     std::size_t produced = 0;
-    for (const auto& s : in)
+    std::size_t i = 0;
+
+    // Per-sample while a window still reaches back into the previous call's
+    // samples. From input nt - 1 on every window lies inside `in`, and the
+    // kept outputs are a strided read over it.
+    const std::size_t prologue = nt == 0 ? in.size() : std::min(in.size(), nt - 1);
+    for (; i < prologue; ++i)
+    {
+      if (produced >= out.size())
+      {
+        return produced;
+      }
+      m_delay.push(in[i]);
+      if (m_phase == 0)
+      {
+        out[produced++] = detail::eval_fir_dot<SampleT, TapT>(m_delay.window(), m_rev_taps.span());
+      }
+      m_phase = (m_phase + 1 == m_factor) ? 0 : (m_phase + 1);
+    }
+
+    if constexpr (detail::fir_block_available<SampleT, TapT>())
+    {
+      // The next input the filter keeps is the next one whose phase is zero.
+      const std::size_t first = i + ((m_factor - m_phase) % m_factor);
+      if (nt > 0 && first < in.size() && produced < out.size())
+      {
+        const std::size_t avail = (in.size() - first + m_factor - 1) / m_factor;
+        const std::size_t count = std::min(avail, out.size() - produced);
+        detail::eval_fir_block<SampleT, TapT>(in.data() + first - (nt - 1), m_blocked_taps.span(), nt, count, m_factor, 1,
+                                              out.data() + produced);
+        produced += count;
+        i = first + (count - 1) * m_factor + 1;
+        m_phase = 1 % m_factor;
+
+        // The delay line is what the next call's prologue reads, so the samples
+        // the block path consumed without pushing are pushed now.
+        for (std::size_t p = prologue; p < i; ++p)
+        {
+          m_delay.push(in[p]);
+        }
+      }
+    }
+
+    // Any trailing inputs the block path could not turn into an output: fewer
+    // than m_factor of them, or none when `out` filled up first.
+    for (; i < in.size(); ++i)
     {
       if (produced >= out.size())
       {
         break;
       }
-      m_delay.push(s);
+      m_delay.push(in[i]);
       if (m_phase == 0)
       {
         out[produced++] = detail::eval_fir_dot<SampleT, TapT>(m_delay.window(), m_rev_taps.span());
@@ -322,6 +572,7 @@ public:
 
 private:
   aligned_buffer_t<TapT> m_rev_taps;
+  aligned_buffer_t<TapT> m_blocked_taps;
   mirrored_delay_t<SampleT, std::dynamic_extent> m_delay;
   std::size_t m_factor = 1;
   std::size_t m_phase = 0;
@@ -359,7 +610,9 @@ public:
 
     m_factor = factor;
     m_taps_per_arm = (taps.size() + factor - 1) / factor;
-    if (!m_bank_rev.resize(factor * m_taps_per_arm, TapT{}) || !m_delay.configure(m_taps_per_arm))
+    const std::size_t blocked = detail::fir_blocked_taps_size<SampleT, TapT>(m_taps_per_arm);
+    if (!m_bank_rev.resize(factor * m_taps_per_arm, TapT{}) || !m_bank_blocked.resize(factor * blocked, TapT{}) ||
+        !m_delay.configure(m_taps_per_arm))
     {
       return std::unexpected(error_e::out_of_memory);
     }
@@ -375,6 +628,7 @@ public:
         const std::size_t src_idx = phase + k * factor;
         arm[m_taps_per_arm - 1 - k] = (src_idx < taps.size()) ? (taps[src_idx] * gain) : TapT{};
       }
+      detail::fill_fir_blocked_taps<SampleT, TapT>(arm, m_bank_blocked.span().subspan(phase * blocked, blocked));
     }
 
     m_valid = true;
@@ -417,7 +671,41 @@ public:
       return 0;
     }
     const std::size_t max_in = std::min(in.size(), out.size() / m_factor);
-    for (std::size_t i = 0; i < max_in; ++i)
+    const std::size_t p = m_taps_per_arm;
+    std::size_t i = 0;
+
+    // Per-sample while a window still reaches back into the previous call's
+    // samples.
+    const std::size_t prologue = p == 0 ? max_in : std::min(max_in, p - 1);
+    for (; i < prologue; ++i)
+    {
+      step(in[i], out.subspan(i * m_factor, m_factor));
+    }
+
+    if constexpr (detail::fir_block_available<SampleT, TapT>())
+    {
+      if (p > 0 && i < max_in)
+      {
+        // One dispatched call per arm for the whole block, rather than every
+        // arm of every input sample. Each arm writes straight into its own
+        // phase of the interleaved output, which is what out_stride is for.
+        const std::size_t count = max_in - i;
+        const std::size_t blocked = detail::fir_blocked_taps_size<SampleT, TapT>(p);
+        for (std::size_t phase = 0; phase < m_factor; ++phase)
+        {
+          detail::eval_fir_block<SampleT, TapT>(in.data() + i - (p - 1),
+                                                m_bank_blocked.span().subspan(phase * blocked, blocked), p, count, 1,
+                                                m_factor, out.data() + i * m_factor + phase);
+        }
+        for (; i < max_in; ++i)
+        {
+          m_delay.push(in[i]);
+        }
+        return max_in * m_factor;
+      }
+    }
+
+    for (; i < max_in; ++i)
     {
       step(in[i], out.subspan(i * m_factor, m_factor));
     }
@@ -426,6 +714,7 @@ public:
 
 private:
   aligned_buffer_t<TapT> m_bank_rev;
+  aligned_buffer_t<TapT> m_bank_blocked;
   mirrored_delay_t<SampleT, std::dynamic_extent> m_delay;
   std::size_t m_factor = 1;
   std::size_t m_taps_per_arm = 0;

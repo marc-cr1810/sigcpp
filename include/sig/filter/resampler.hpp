@@ -107,7 +107,9 @@ public:
     m_decim = decim_m / g;
     m_taps_per_arm = (prototype_taps.size() + m_interp - 1) / m_interp;
 
-    if (!m_bank_rev.resize(m_interp * m_taps_per_arm, TapT{}) || !m_delay.configure(m_taps_per_arm))
+    const std::size_t blocked = detail::fir_blocked_taps_size<SampleT, TapT>(m_taps_per_arm);
+    if (!m_bank_rev.resize(m_interp * m_taps_per_arm, TapT{}) || !m_bank_dup.resize(m_interp * blocked, TapT{}) ||
+        !m_delay.configure(m_taps_per_arm))
     {
       return std::unexpected(error_e::out_of_memory);
     }
@@ -122,6 +124,7 @@ public:
         const std::size_t idx = arm + k * m_interp;
         dst[m_taps_per_arm - 1 - k] = (idx < prototype_taps.size()) ? (prototype_taps[idx] * gain) : TapT{};
       }
+      detail::fill_fir_blocked_taps<SampleT, TapT>(dst, m_bank_dup.span().subspan(arm * blocked, blocked));
     }
 
     reset();
@@ -172,8 +175,13 @@ public:
 
     std::size_t in_idx = 0;
     std::size_t out_idx = 0;
+    const std::size_t taps = m_taps_per_arm;
+    std::size_t pushed = 0;
 
-    while (out_idx < out.size())
+    // Per-sample while a window still reaches back into the previous call's
+    // samples; once `taps` samples of this call are consumed every window lies
+    // inside `in` and the block kernel can index it directly.
+    while (out_idx < out.size() && in_idx < taps)
     {
       if (m_in_needed > 0)
       {
@@ -182,11 +190,12 @@ public:
           break;
         }
         m_delay.push(in[in_idx++]);
+        ++pushed;
         --m_in_needed;
         continue;
       }
 
-      const auto arm_taps = m_bank_rev.span().subspan(m_arm * m_taps_per_arm, m_taps_per_arm);
+      const auto arm_taps = m_bank_rev.span().subspan(m_arm * taps, taps);
       out[out_idx++] = detail::eval_fir_dot<SampleT, TapT>(m_delay.window(), arm_taps);
 
       const std::size_t next = m_arm + m_decim;
@@ -194,11 +203,87 @@ public:
       m_arm = next % m_interp;
     }
 
+    // One dispatched call per block of outputs. A rational resampler picks one
+    // arm per output and never blends, so this is the same kernel the
+    // arbitrary-ratio resampler uses with interpolation switched off.
+    if constexpr (detail::resamp_block_available<SampleT, TapT>())
+    {
+      constexpr std::size_t BLOCK = 256;
+      std::array<uint32_t, BLOCK> pos{};
+      std::array<uint32_t, BLOCK> arm{};
+      std::array<float, BLOCK> frc{};
+      while (out_idx < out.size() && in_idx >= taps)
+      {
+        std::size_t nb = 0;
+        std::size_t bi = in_idx;
+        std::size_t needed = m_in_needed;
+        std::size_t a = m_arm;
+        bool starved = false;
+
+        const std::size_t room = std::min(BLOCK, out.size() - out_idx);
+        while (nb < room)
+        {
+          while (needed > 0)
+          {
+            if (bi >= in.size())
+            {
+              starved = true;
+              break;
+            }
+            ++bi;
+            --needed;
+          }
+          if (starved)
+          {
+            break;
+          }
+          // The newest sample of this window is in[bi - 1], so the oldest is
+          // in[bi - taps].
+          pos[nb] = static_cast<uint32_t>(bi - taps);
+          arm[nb] = static_cast<uint32_t>(a);
+          ++nb;
+
+          const std::size_t next = a + m_decim;
+          needed = next / m_interp;
+          a = next % m_interp;
+        }
+
+        if (nb == 0)
+        {
+          in_idx = bi;
+          m_in_needed = needed;
+          m_arm = a;
+          break;
+        }
+
+        simd::resamp_arb_block(in.data(), m_bank_dup.data(), m_bank_dup.data(), pos.data(), arm.data(), frc.data(), nb,
+                               taps, false, out.data() + out_idx);
+        out_idx += nb;
+        in_idx = bi;
+        m_in_needed = needed;
+        m_arm = a;
+        if (starved)
+        {
+          break;
+        }
+      }
+    }
+
+    // The delay line is what the next call's prologue reads, so the samples the
+    // block path consumed without pushing are pushed now.
+    for (; pushed < in_idx; ++pushed)
+    {
+      m_delay.push(in[pushed]);
+    }
+
     return {in_idx, out_idx};
   }
 
 private:
   aligned_buffer_t<TapT> m_bank_rev;
+  // The bank in the layout the block kernel wants; fir.hpp's
+  // fill_fir_blocked_taps is the one place that layout is produced.
+  aligned_buffer_t<TapT> m_bank_dup;
   mirrored_delay_t<SampleT, std::dynamic_extent> m_delay;
   std::size_t m_interp = 1;
   std::size_t m_decim = 1;
@@ -274,7 +359,8 @@ public:
       return std::unexpected(error_e::invalid_argument);
     }
     const std::size_t w = (len + 1) / 2;
-    if (!m_even_rev.resize(w, TapT{}) || !m_delay.configure(w))
+    if (!m_even_rev.resize(w, TapT{}) ||
+        !m_even_blocked.resize(detail::fir_blocked_taps_size<SampleT, TapT>(w), TapT{}) || !m_delay.configure(w))
     {
       return std::unexpected(error_e::out_of_memory);
     }
@@ -284,6 +370,7 @@ public:
     {
       m_even_rev[w - 1 - i] = static_cast<TapT>(2) * prototype[2 * i];
     }
+    detail::fill_fir_blocked_taps<SampleT, TapT>(m_even_rev.span(), m_even_blocked.span());
     m_center = static_cast<TapT>(2) * prototype[w - 1];
     m_center_slot = w / 2;
     m_delay.reset();
@@ -324,6 +411,57 @@ public:
     }
     std::size_t in_idx = 0;
     std::size_t out_idx = 0;
+    const std::size_t w = m_even_rev.size();
+
+    // Per-sample to finish a pair the previous call left half-done, and while a
+    // window still reaches back into the previous call's samples.
+    while (out_idx < out.size() && (m_phase != 0 || in_idx < w))
+    {
+      if (m_phase == 0)
+      {
+        if (in_idx >= in.size())
+        {
+          return {in_idx, out_idx};
+        }
+        m_delay.push(in[in_idx++]);
+        out[out_idx++] = detail::eval_fir_dot<SampleT, TapT>(m_delay.window(), m_even_rev.span());
+        m_phase = 1;
+      }
+      else
+      {
+        // The free arm: one tap, so a scaled read of the delay line.
+        out[out_idx++] = m_delay.window()[m_center_slot] * m_center;
+        m_phase = 0;
+      }
+    }
+
+    // Each input produces one dot and one free-arm sample, interleaved, so the
+    // two kinds are strided views of the same output block: one dispatched call
+    // for every dot, and a copy loop for the arm that needs no arithmetic.
+    if constexpr (detail::fir_block_available<SampleT, TapT>())
+    {
+      if (out_idx < out.size() && m_phase == 0 && in_idx >= w && w > 0)
+      {
+        const std::size_t n = std::min((out.size() - out_idx) / 2, in.size() - in_idx);
+        if (n > 0)
+        {
+          detail::eval_fir_block<SampleT, TapT>(in.data() + in_idx - (w - 1), m_even_blocked.span(), w, n, 1, 2,
+                                                out.data() + out_idx);
+          for (std::size_t j = 0; j < n; ++j)
+          {
+            out[out_idx + 2 * j + 1] = in[in_idx + j - (w - 1) + m_center_slot] * m_center;
+          }
+          for (std::size_t j = 0; j < n; ++j)
+          {
+            m_delay.push(in[in_idx + j]);
+          }
+          in_idx += n;
+          out_idx += 2 * n;
+        }
+      }
+    }
+
+    // A trailing odd output, or the pair that `out` had no room for.
     while (out_idx < out.size())
     {
       if (m_phase == 0)
@@ -338,7 +476,6 @@ public:
       }
       else
       {
-        // The free arm: one tap, so a scaled read of the delay line.
         out[out_idx++] = m_delay.window()[m_center_slot] * m_center;
         m_phase = 0;
       }
@@ -349,6 +486,7 @@ public:
 private:
   aligned_buffer_t<TapT> m_proto;
   aligned_buffer_t<TapT> m_even_rev;
+  aligned_buffer_t<TapT> m_even_blocked;
   mirrored_delay_t<SampleT, std::dynamic_extent> m_delay;
   TapT m_center{};
   std::size_t m_center_slot = 0;
@@ -413,8 +551,8 @@ public:
     aligned_buffer_t<TapT> proto(proto_len);
     if (!m_bank_rev.resize((num_arms + 1) * taps_per_arm, TapT{}) ||
         !m_diff_rev.resize(num_arms * taps_per_arm, TapT{}) ||
-        !m_bank_dup.resize(2 * (num_arms + 1) * taps_per_arm, TapT{}) ||
-        !m_diff_dup.resize(2 * num_arms * taps_per_arm, TapT{}) ||
+        !m_bank_dup.resize(detail::fir_blocked_taps_size<SampleT, TapT>((num_arms + 1) * taps_per_arm), TapT{}) ||
+        !m_diff_dup.resize(detail::fir_blocked_taps_size<SampleT, TapT>(num_arms * taps_per_arm), TapT{}) ||
         !m_delay.configure(taps_per_arm) ||
         proto.empty())
     {
@@ -461,16 +599,8 @@ public:
       }
     }
 
-    for (std::size_t i = 0; i < m_bank_rev.size(); ++i)
-    {
-      m_bank_dup[2 * i] = m_bank_rev[i];
-      m_bank_dup[2 * i + 1] = m_bank_rev[i];
-    }
-    for (std::size_t i = 0; i < m_diff_rev.size(); ++i)
-    {
-      m_diff_dup[2 * i] = m_diff_rev[i];
-      m_diff_dup[2 * i + 1] = m_diff_rev[i];
-    }
+    detail::fill_fir_blocked_taps<SampleT, TapT>(m_bank_rev.span(), m_bank_dup.span());
+    detail::fill_fir_blocked_taps<SampleT, TapT>(m_diff_rev.span(), m_diff_dup.span());
 
     reset();
     m_valid = true;
@@ -624,6 +754,10 @@ private:
     // one or two per output. The triples are cheap scalar bookkeeping; what
     // this buys is not doing a cross-translation-unit indirect call for every
     // 16-tap dot product.
+    // if constexpr, not a runtime test: the kernel below is complex-float only,
+    // so for any other instantiation this body must not be compiled at all.
+    if constexpr (detail::resamp_block_available<SampleT, TapT>())
+    {
     constexpr std::size_t BLOCK = 256;
     std::array<uint32_t, BLOCK> pos{};
     std::array<uint32_t, BLOCK> arm{};
@@ -685,6 +819,7 @@ private:
       {
         break;
       }
+    }
     }
 
     // The delay line is the state the next call's prologue reads, so every

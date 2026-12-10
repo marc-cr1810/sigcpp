@@ -1213,6 +1213,41 @@ auto sse41_polar_batch_interleave_f32(
   polar_batch_interleave_generic(src, src_stride, dst, 0, n, batch, rows);
 }
 
+auto sse41_fir_block_cf32(
+    const std::complex<float>* in,
+    const float* taps_dup,
+    std::size_t n_taps,
+    std::size_t count,
+    std::size_t in_stride,
+    std::size_t out_stride,
+    std::complex<float>* out) noexcept -> void
+{
+  fir_block_cf32_generic(in, taps_dup, n_taps, count, in_stride, out_stride, out);
+}
+
+auto sse41_fir_block_gather_cf32(
+    const std::complex<float>* const* windows,
+    const float* bank_dup,
+    std::size_t n_taps,
+    std::size_t count,
+    std::size_t arm_stride,
+    std::complex<float>* out) noexcept -> void
+{
+  fir_block_gather_cf32_generic(windows, bank_dup, n_taps, count, arm_stride, out);
+}
+
+auto sse41_fir_block_f32(
+    const float* in,
+    const float* taps,
+    std::size_t n_taps,
+    std::size_t count,
+    std::size_t in_stride,
+    std::size_t out_stride,
+    float* out) noexcept -> void
+{
+  fir_block_f32_generic(in, taps, n_taps, count, in_stride, out_stride, out);
+}
+
 auto sse41_resamp_arb_block_cf32(
     const std::complex<float>* in,
     const float* bank_rev,
@@ -1307,6 +1342,9 @@ const target_table_t SSE41_TABLE = {
     sse41_polar_batch_interleave_f32,
     sse41_turbo_lte_siso_batch_f32,
     sse41_turbo_lte_siso_batch_i16,
+    sse41_fir_block_cf32,
+    sse41_fir_block_gather_cf32,
+    sse41_fir_block_f32,
     sse41_resamp_arb_block_cf32,
     true,
 };

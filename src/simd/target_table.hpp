@@ -13,6 +13,7 @@
 #include "sig/core/types.hpp"
 #include "sig/simd/dispatch.hpp"
 #include "sig/simd/kernels.hpp"
+#include "simd/fir_kernels.hpp"
 #include "simd/resamp_kernels.hpp"
 
 namespace sig::simd::detail
@@ -94,6 +95,10 @@ struct target_table_t
   void (*polar_batch_interleave_f32)(const float* src, std::size_t src_stride, float* dst, std::size_t n, std::size_t batch, std::size_t rows) noexcept;
   void (*turbo_lte_siso_batch_f32)(const float* sys, const float* apriori, const float* par, const float* tail6, std::size_t k, std::size_t batch, float ext_scale, bool exact_log_map, float* alpha_scratch, float* ext_out, float* app_out) noexcept;
   void (*turbo_lte_siso_batch_i16)(const int16_t* sys, const int16_t* apriori, const int16_t* par, const int16_t* tail6, std::size_t k, std::size_t batch, int16_t* alpha_scratch, int16_t* ext_out, int16_t* app_out, const sig::simd::turbo_window_bounds_t* bounds) noexcept;
+
+  void (*fir_block_cf32)(const std::complex<float>* in, const float* taps_dup, std::size_t n_taps, std::size_t count, std::size_t in_stride, std::size_t out_stride, std::complex<float>* out) noexcept;
+  void (*fir_block_gather_cf32)(const std::complex<float>* const* windows, const float* bank_dup, std::size_t n_taps, std::size_t count, std::size_t arm_stride, std::complex<float>* out) noexcept;
+  void (*fir_block_f32)(const float* in, const float* taps, std::size_t n_taps, std::size_t count, std::size_t in_stride, std::size_t out_stride, float* out) noexcept;
 
   void (*resamp_arb_block_cf32)(const std::complex<float>* in, const float* bank_rev, const float* diff_rev, const uint32_t* pos, const uint32_t* arm, const float* frac, std::size_t count, std::size_t taps, bool interpolated, std::complex<float>* out) noexcept;
 
