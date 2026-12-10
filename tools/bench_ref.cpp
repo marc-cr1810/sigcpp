@@ -30,6 +30,7 @@
 #include <complex>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -49,6 +50,12 @@
 
 #if SIGCPP_HAVE_LIQUID
 #include <liquid/liquid.h>
+#endif
+
+#if SIGCPP_HAVE_TURBOFEC
+extern "C" {
+#include <turbofec/turbo.h>
+}
 #endif
 
 using namespace sig;
@@ -335,6 +342,277 @@ auto bench_resampler() -> void
 #endif
 }
 
+// Turbo decoding against turbofec.
+//
+// This is the only comparison here that checks correctness against an
+// independent implementation rather than against sigcpp itself. Every turbo
+// test in the suite encodes and decodes with the same library, which cannot
+// catch a wrong-but-self-consistent QPP interleaver: pi(i) = (f1*i + f2*i^2)
+// mod K is a bijection whenever gcd(f1, K) = 1 and every prime factor of K
+// divides f2, so a wrong (f1, f2) pair round-trips perfectly and still fails
+// to interoperate with any real network. Agreeing with turbofec's encoder on
+// every LTE block size is what rules that out.
+auto bench_turbo() -> void
+{
+#if SIGCPP_HAVE_TURBOFEC
+  std::printf("\nLTE turbo encoder vs turbofec, all 188 block sizes\n");
+
+  std::size_t checked = 0;
+  std::size_t agreed = 0;
+  std::size_t first_bad = 0;
+  for (std::size_t k = 40; k <= 6144; ++k)
+  {
+    turbo_encoder_t enc;
+    if (!enc.configure_lte(k))
+    {
+      continue;  // not one of the 188 valid sizes
+    }
+    ++checked;
+
+    std::mt19937_64 rng(0xC0DEu + k);
+    aligned_buffer_t<uint8_t> info(k);
+    for (std::size_t i = 0; i < k; ++i)
+    {
+      info[i] = static_cast<uint8_t>(rng() & 1U);
+    }
+
+    aligned_buffer_t<uint8_t> coded(3 * k + 12);
+    if (!enc.encode(info.span(), coded.span()))
+    {
+      continue;
+    }
+
+    std::vector<uint8_t> tin(info.data(), info.data() + k);
+    std::vector<uint8_t> d0(k + 4), d1(k + 4), d2(k + 4);
+    const lte_turbo_code tc{2, 4, static_cast<int>(k), 013, 015};
+    lte_turbo_encode(&tc, tin.data(), d0.data(), d1.data(), d2.data());
+
+    bool same = true;
+    for (std::size_t i = 0; i < k && same; ++i)
+    {
+      same = (coded[3 * i + 0] == d0[i]) && (coded[3 * i + 1] == d1[i]) && (coded[3 * i + 2] == d2[i]);
+    }
+    // The 12 termination bits, distributed over the three streams as
+    // 36.212 5.1.3.2.2 prescribes. sigcpp stores them as
+    // [x_K, z_K, x_K+1, z_K+1, x_K+2, z_K+2] per constituent encoder.
+    const uint8_t* t1 = &coded[3 * k];
+    const uint8_t* t2 = &coded[3 * k + 6];
+    const std::array<uint8_t, 4> e0{t1[0], t1[3], t2[0], t2[3]};
+    const std::array<uint8_t, 4> e1{t1[1], t1[4], t2[1], t2[4]};
+    const std::array<uint8_t, 4> e2{t1[2], t1[5], t2[2], t2[5]};
+    for (std::size_t t = 0; t < 4 && same; ++t)
+    {
+      same = (e0[t] == d0[k + t]) && (e1[t] == d1[k + t]) && (e2[t] == d2[k + t]);
+    }
+
+    if (same)
+    {
+      ++agreed;
+    }
+    else if (first_bad == 0)
+    {
+      first_bad = k;
+    }
+  }
+
+  if (agreed == checked)
+  {
+    std::printf("  %zu/%zu sizes agree bit-for-bit, payload and all 12 tail bits\n", agreed, checked);
+  }
+  else
+  {
+    std::printf("  DISAGREES: %zu/%zu agree, first failure at K=%zu\n", agreed, checked, first_bad);
+  }
+
+  // Equal-quality decode comparison. Speed is only meaningful beside the error
+  // rate it was achieved at, so both are reported; the representations differ
+  // by design (turbofec int8, sigcpp float and int16) and that is the point.
+  std::printf("\nLTE turbo decoder, K=6144, 6 iterations, %d frames per point\n", 128);
+  std::printf("%-22s %7s %10s %10s %10s %10s\n", "decoder", "Eb/N0", "us/frame", "Mbps", "BER", "BLER");
+  std::printf("%s\n", std::string(74, '-').c_str());
+
+  constexpr std::size_t K = 6144;
+  constexpr std::size_t FRAMES = 128;
+  constexpr std::size_t ITERS = 6;
+
+  // Swept rather than taken at one point. At 1.0 dB all three decoders are
+  // error-free and at -0.5 dB all three fail, so a speed table at either says
+  // nothing about quality. These points bracket the waterfall, where the two
+  // implementations' thresholds actually separate.
+  for (const double EBNO_DB : {0.25, 0.5, 0.75, 1.0})
+  {
+
+  turbo_encoder_t enc;
+  if (!enc.configure_lte(K))
+  {
+    std::printf("  encoder configure failed\n");
+    break;
+  }
+  const std::size_t n_coded = 3 * K + 12;
+  const double rate = static_cast<double>(K) / static_cast<double>(n_coded);
+  const double esno = std::pow(10.0, EBNO_DB / 10.0) * rate;
+  const double sigma = std::sqrt(1.0 / (2.0 * esno));
+
+  std::vector<std::vector<uint8_t>> info(FRAMES, std::vector<uint8_t>(K));
+  std::vector<std::vector<float>> llr(FRAMES, std::vector<float>(n_coded));
+  std::mt19937_64 rng(0xBE57u);
+  std::normal_distribution<double> gauss(0.0, sigma);
+  for (std::size_t f = 0; f < FRAMES; ++f)
+  {
+    for (std::size_t i = 0; i < K; ++i)
+    {
+      info[f][i] = static_cast<uint8_t>(rng() & 1U);
+    }
+    aligned_buffer_t<uint8_t> coded(n_coded);
+    (void)enc.encode(std::span<const uint8_t>(info[f]), coded.span());
+    for (std::size_t i = 0; i < n_coded; ++i)
+    {
+      // BPSK: bit 0 -> +1. Channel LLR log(P0/P1) = 2y/sigma^2, so a positive
+      // LLR means bit 0 -- sigcpp's convention. turbofec's is the opposite
+      // sign, which is applied where its buffers are filled.
+      const double y = (coded[i] != 0 ? -1.0 : 1.0) + gauss(rng);
+      llr[f][i] = static_cast<float>(2.0 * y / (sigma * sigma));
+    }
+  }
+
+  const auto report = [&](const char* name, double us, std::size_t bit_err, std::size_t blk_err)
+  {
+    const double mbps = static_cast<double>(K) / us;
+    std::printf("%-22s %6.1f %10.1f %10.2f %10.2e %10.2e\n", name, EBNO_DB, us, mbps,
+                static_cast<double>(bit_err) / static_cast<double>(K * FRAMES),
+                static_cast<double>(blk_err) / static_cast<double>(FRAMES));
+  };
+
+  // sigcpp, single frame, float.
+  {
+    turbo_decoder_t dec;
+    if (!dec.configure_lte(K))
+    {
+      std::printf("  decoder configure failed\n");
+      break;
+    }
+    aligned_buffer_t<uint8_t> out(K);
+    std::size_t be = 0;
+    std::size_t fe = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (std::size_t f = 0; f < FRAMES; ++f)
+    {
+      (void)dec.decode(std::span<const float>(llr[f]), out.span(), ITERS);
+      std::size_t e = 0;
+      for (std::size_t i = 0; i < K; ++i)
+      {
+        e += (out[i] != info[f][i]) ? 1U : 0U;
+      }
+      be += e;
+      fe += (e != 0) ? 1U : 0U;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    report("sigcpp f32 (1 frame)",
+           std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(FRAMES), be, fe);
+  }
+
+  // sigcpp, 16 frames per batch, int16.
+  {
+    turbo_decoder_t dec;
+    if (!dec.configure_lte(K, true))
+    {
+      std::printf("  batch decoder configure failed\n");
+    }
+    else
+    {
+      constexpr std::size_t B = 16;
+      aligned_buffer_t<uint8_t> out(B * K);
+      std::vector<float> packed(B * n_coded);
+      std::size_t be = 0;
+      std::size_t fe = 0;
+      const auto t0 = std::chrono::steady_clock::now();
+      for (std::size_t f0 = 0; f0 + B <= FRAMES; f0 += B)
+      {
+        for (std::size_t b = 0; b < B; ++b)
+        {
+          std::copy(llr[f0 + b].begin(), llr[f0 + b].end(), packed.begin() + static_cast<std::ptrdiff_t>(b * n_coded));
+        }
+        (void)dec.decode_batch_i16(std::span<const float>(packed), out.span(), B, ITERS);
+        for (std::size_t b = 0; b < B; ++b)
+        {
+          std::size_t e = 0;
+          for (std::size_t i = 0; i < K; ++i)
+          {
+            e += (out[b * K + i] != info[f0 + b][i]) ? 1U : 0U;
+          }
+          be += e;
+          fe += (e != 0) ? 1U : 0U;
+        }
+      }
+      const auto t1 = std::chrono::steady_clock::now();
+      report("sigcpp i16 (16 frames)",
+             std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(FRAMES), be, fe);
+    }
+  }
+
+  // turbofec, single frame, int8. Fed from the same channel, with its own sign
+  // convention (positive = bit 1) and its own amplitude scale.
+  {
+    tdecoder* td = alloc_tdec();
+    std::vector<int8_t> d0(K + 4);
+    std::vector<int8_t> d1(K + 4);
+    std::vector<int8_t> d2(K + 4);
+    std::vector<uint8_t> out(K);
+    std::size_t be = 0;
+    std::size_t fe = 0;
+    // turbofec's own test pipeline emits soft bits as received symbols at
+    // amplitude 32 (its DEFAULT_AMP), not as LLRs. Since LLR = 2y/sigma^2, the
+    // symbol is y = LLR * sigma^2 / 2, so scaling by 16 * sigma^2 puts a
+    // noiseless bit at +-32 exactly as its tests do -- giving it the int8
+    // resolution it was tuned for instead of an arbitrary fraction of it. The
+    // sign flips because positive means bit 1 there and bit 0 here. Max-log-MAP
+    // is scale invariant, so this sets resolution, not the decision rule.
+    const float tf_scale = -16.0F * static_cast<float>(sigma * sigma);
+    const auto q = [tf_scale](float v)
+    { return static_cast<int8_t>(std::clamp(v * tf_scale, -127.0F, 127.0F)); };
+    const auto t0 = std::chrono::steady_clock::now();
+    for (std::size_t f = 0; f < FRAMES; ++f)
+    {
+      for (std::size_t i = 0; i < K; ++i)
+      {
+        d0[i] = q(llr[f][3 * i + 0]);
+        d1[i] = q(llr[f][3 * i + 1]);
+        d2[i] = q(llr[f][3 * i + 2]);
+      }
+      const float* t1p = &llr[f][3 * K];
+      const float* t2p = &llr[f][3 * K + 6];
+      const std::array<float, 4> e0{t1p[0], t1p[3], t2p[0], t2p[3]};
+      const std::array<float, 4> e1{t1p[1], t1p[4], t2p[1], t2p[4]};
+      const std::array<float, 4> e2{t1p[2], t1p[5], t2p[2], t2p[5]};
+      for (std::size_t t = 0; t < 4; ++t)
+      {
+        d0[K + t] = q(e0[t]);
+        d1[K + t] = q(e1[t]);
+        d2[K + t] = q(e2[t]);
+      }
+      lte_turbo_decode_unpack(td, static_cast<int>(K), static_cast<int>(ITERS), out.data(), d0.data(), d1.data(),
+                              d2.data());
+      std::size_t e = 0;
+      for (std::size_t i = 0; i < K; ++i)
+      {
+        e += (out[i] != info[f][i]) ? 1U : 0U;
+      }
+      be += e;
+      fe += (e != 0) ? 1U : 0U;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    free_tdec(td);
+    report("turbofec i8 (1 frame)",
+           std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(FRAMES), be, fe);
+  }
+  std::printf("\n");
+  }
+#else
+  std::printf("\n  (turbofec not found: point -DTURBOFEC_INCLUDE_DIR and -DTURBOFEC_LIBRARY at a checkout\n");
+  std::printf("   to compare the turbo encoder and decoder against an independent implementation)\n");
+#endif
+}
+
 }  // namespace
 
 auto main() -> int
@@ -357,5 +635,6 @@ auto main() -> int
 
   bench_fft();
   bench_resampler();
+  bench_turbo();
   return 0;
 }
