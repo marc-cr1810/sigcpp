@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "simd/fft_kernels.hpp"
-#include "simd/fft_pow2_simd.hpp"
+#include "simd/fft_dit_simd.hpp"
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
 #include "simd/x86_fec_kernels.hpp"
@@ -542,7 +542,7 @@ auto sse41_nco_mix_cf32(
   phase_inout = p;
 }
 
-// Vector operations for the power-of-two FFT kernels (fft_pow2_simd.hpp): two
+// Vector operations for the power-of-two FFT kernels (fft_dit_simd.hpp): two
 // interleaved complex values per register. No FMA here, so the multiplies are
 // mul + addsub.
 struct sse41_fft_ops
@@ -614,18 +614,19 @@ struct sse41_fft_ops
   }
 };
 
-// Power-of-two FFT: the shared kernels of fft_pow2_simd.hpp on this target.
-using sse41_pow2 = fft_pow2_simd<sse41_fft_ops>;
+// Decimation-in-time FFT: the shared kernels of fft_dit_simd.hpp on this target.
+using sse41_dit = fft_dit_simd<sse41_fft_ops>;
 
-auto sse41_fft_pow2_cf32(
+auto sse41_fft_dit_cf32(
     const std::complex<float>* in,
     std::complex<float>* out,
-    const sig::detail::fft_pow2::layout_t& layout,
-    const uint32_t* group_bitrev,
+    const sig::detail::fft_dit::layout_t& layout,
+    const uint32_t* first_dest,
     const float* tw,
+    std::complex<float>* scratch,
     bool inverse) noexcept -> void
 {
-  sig::detail::fft_pow2::execute<sse41_pow2>(in, out, layout, group_bitrev, tw, inverse);
+  sig::detail::fft_dit::execute<sse41_dit>(in, out, layout, first_dest, tw, inverse, scratch);
 }
 
 // SSE4.1 has no FMA; these keep the odd-radix stage below readable and let the
@@ -1223,7 +1224,7 @@ const target_table_t SSE41_TABLE = {
     sse41_polar_hard_decide_f32,
     sse41_polar_psum_combine_u8,
     sse41_polar_transform_u8,
-    sse41_fft_pow2_cf32,
+    sse41_fft_dit_cf32,
     sse41_fft_stockham_l1_cf32,
     sse41_polar_batch_hard_u8,
     sse41_polar_batch_llr_sum_f32,

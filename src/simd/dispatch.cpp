@@ -495,17 +495,20 @@ auto nco_mix_or_generate(
   }
 }
 
-auto fft_pow2(
+auto fft_dit(
     const std::complex<float>* in,
     std::complex<float>* out,
-    const sig::detail::fft_pow2::layout_t& layout,
-    const uint32_t* group_bitrev,
+    const sig::detail::fft_dit::layout_t& layout,
+    const uint32_t* first_dest,
     const float* tw,
+    std::complex<float>* scratch,
     bool inverse) noexcept -> void
 {
-  if (in != nullptr && out != nullptr && (layout.first_radix < 4 || (group_bitrev != nullptr && tw != nullptr)))
+  const bool tables_ok = layout.first_radix < 4 || (first_dest != nullptr && tw != nullptr);
+  const bool scratch_ok = layout.pow2 || in != out || scratch != nullptr;
+  if (in != nullptr && out != nullptr && layout.first_radix != 0 && tables_ok && scratch_ok)
   {
-    active_table().fft_pow2_cf32(in, out, layout, group_bitrev, tw, inverse);
+    active_table().fft_dit_cf32(in, out, layout, first_dest, tw, scratch, inverse);
   }
 }
 

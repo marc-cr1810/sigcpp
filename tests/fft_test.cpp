@@ -134,6 +134,50 @@ auto ref_fft_pow2(const std::vector<std::complex<double>>& in, bool inverse) -> 
   return a;
 }
 
+// Any-length DFT in double by Bluestein's chirp-z over ref_fft_pow2: shares
+// no code or tables with the library, and costs O(N log N), so it can check
+// lengths a direct DFT would take minutes on. Unnormalized.
+auto ref_dft_any(const std::vector<std::complex<double>>& x, bool inverse) -> std::vector<std::complex<double>>
+{
+  const std::size_t n = x.size();
+  std::size_t m = 1;
+  while (m < 2 * n - 1)
+  {
+    m <<= 1;
+  }
+  const double sgn = inverse ? 1.0 : -1.0;
+  std::vector<std::complex<double>> w(n);
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    const auto kk = static_cast<double>((static_cast<unsigned long long>(k) * k) % (2ULL * n));
+    w[k] = std::polar(1.0, sgn * std::numbers::pi * kk / static_cast<double>(n));
+  }
+  std::vector<std::complex<double>> a(m);
+  std::vector<std::complex<double>> b(m);
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    a[k] = x[k] * w[k];
+    b[k] = std::conj(w[k]);
+    if (k != 0)
+    {
+      b[m - k] = std::conj(w[k]);
+    }
+  }
+  auto fa = ref_fft_pow2(a, false);
+  const auto fb = ref_fft_pow2(b, false);
+  for (std::size_t i = 0; i < m; ++i)
+  {
+    fa[i] *= fb[i];
+  }
+  const auto conv = ref_fft_pow2(fa, true);
+  std::vector<std::complex<double>> out(n);
+  for (std::size_t k = 0; k < n; ++k)
+  {
+    out[k] = w[k] * conv[k] / static_cast<double>(m);
+  }
+  return out;
+}
+
 template <typename T>
 auto rel_rms_error(const std::complex<T>* got, const std::vector<std::complex<double>>& want) -> double
 {
@@ -248,10 +292,11 @@ TEST_CASE("static_fft_t gives the power-of-two plan's results at every layout", 
 
 TEST_CASE("fft_plan_t matches naive DFT oracle across power-of-2, Stockham 2-3-5, and Bluestein prime sizes", "[fft][plan]")
 {
-  // Covers trivial (1), pow2 (2, 4, 8, 16, 128), Stockham over every stage radix
-  // -- 3, 5, 7, 11, 13 alone and in combination (6, 12, 15, 21, 30, 60, 120,
-  // 180, 56, 77, 91, 143, 1400, 1408) -- and Bluestein, which now only sees
-  // lengths with a prime factor above 13 (17, 19, 97, 131, 289).
+  // Covers trivial (1), powers of two (2, 4, 8, 16, 128), the decimation-in-time
+  // path's odd radices (12, 56, 60, 120, 180, 1400, 1408), Stockham over every
+  // stage radix for lengths not divisible by four (3, 5, 6, 7, 11, 13, 15, 21,
+  // 30, 77, 91, 143), and Bluestein, which only sees lengths with a prime
+  // factor above 13 (17, 19, 97, 131, 289).
   constexpr std::array<std::size_t, 30> SIZES = {
       1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 15, 16, 17, 19, 21,
       30, 56, 60, 77, 91, 97, 120, 128, 131, 143, 180, 289, 1400, 1408};
@@ -308,10 +353,10 @@ TEST_CASE("fft_plan_t matches naive DFT oracle across power-of-2, Stockham 2-3-5
 
 TEST_CASE("Bluestein plans honour scratch_size() on awkward lengths and match the internal-scratch path", "[fft][plan][bluestein]")
 {
-  // `bluestein_conv_size` picks the cyclic-convolution length M, which is no
-  // longer always a power of two. A 5-smooth M builds a *Stockham* sub-plan,
-  // and that sub-plan needs scratch of its own where a power-of-two sub-plan
-  // needed none -- so `scratch_size()` has to account for it. Getting this
+  // `bluestein_conv_size` picks the cyclic-convolution length M, which is
+  // rarely a power of two. Such an M builds a sub-plan that declares scratch of
+  // its own where a power-of-two sub-plan declared none -- so `scratch_size()`
+  // has to account for it. Getting this
   // wrong does not throw: the sub-transform fails its size check, leaves the
   // buffer untouched, and the plan returns plausible-looking garbage. Compare
   // the `const` explicit-scratch path against the internal-scratch path and
@@ -701,6 +746,65 @@ TEST_CASE("Many-transform execution matches a loop over single transforms", "[ff
 
     fft_plan_t<float> unset;
     REQUIRE_FALSE(unset.forward_many(in.span(), out.span(), 1).has_value());
+  }
+}
+
+TEST_CASE("Mixed-radix decimation-in-time plans match an independent reference", "[fft][dit]")
+{
+  // Every odd radix alone and together, each power-of-two remainder (first
+  // pass of 4 and 8, with and without the radix-4 stage), group counts that
+  // leave a remainder below a vector (7500: 1875 groups), the block-major path
+  // past 16384 points, in and out of place, both precisions, every target.
+  constexpr std::array<std::size_t, 26> SIZES = {
+      12, 20, 28, 44, 52, 24, 40, 48, 96, 120, 240, 360, 1200, 1400, 1408, 1536, 2016, 3840,
+      4004, 3888, 7500, 6144, 15360, 49152, 98304, 4 * 3 * 5 * 7 * 11 * 13};
+  std::mt19937 rng(0xd17u);
+  std::uniform_real_distribution<double> dist(-1.0, 1.0);
+  const auto norm = fft_norm_e::none;
+
+  for (const std::size_t n : SIZES)
+  {
+    std::vector<std::complex<double>> src(n);
+    for (auto& x : src)
+    {
+      x = {dist(rng), dist(rng)};
+    }
+    fft_plan_t<double> plan_d(n);
+    fft_plan_t<float> plan_f(n);
+    REQUIRE(plan_d.valid());
+    REQUIRE(plan_f.valid());
+    REQUIRE(plan_f.scratch_size() == n);
+
+    for (const bool inverse : {false, true})
+    {
+      INFO("n=" << n << " inverse=" << inverse);
+      const auto ref = ref_dft_any(src, inverse);
+
+      aligned_buffer_t<std::complex<double>> in_d(n);
+      aligned_buffer_t<std::complex<double>> out_d(n);
+      std::copy_n(src.data(), n, in_d.data());
+      REQUIRE((inverse ? plan_d.inverse(in_d.span(), out_d.span(), norm) : plan_d.forward(in_d.span(), out_d.span(), norm)));
+      REQUIRE(rel_rms_error(out_d.data(), ref) < 1e-12);
+      REQUIRE((inverse ? plan_d.inverse(in_d.span(), in_d.span(), norm) : plan_d.forward(in_d.span(), in_d.span(), norm)));
+      REQUIRE(rel_rms_error(in_d.data(), ref) < 1e-12);
+
+      aligned_buffer_t<std::complex<float>> in_f(n);
+      aligned_buffer_t<std::complex<float>> out_f(n);
+      for (const auto arch : simd::supported_archs())
+      {
+        INFO("arch=" << simd::to_string(arch));
+        REQUIRE(simd::select_arch(arch));
+        for (std::size_t i = 0; i < n; ++i)
+        {
+          in_f[i] = {static_cast<float>(src[i].real()), static_cast<float>(src[i].imag())};
+        }
+        REQUIRE((inverse ? plan_f.inverse(in_f.span(), out_f.span(), norm) : plan_f.forward(in_f.span(), out_f.span(), norm)));
+        REQUIRE(rel_rms_error(out_f.data(), ref) < 2e-6);
+        REQUIRE((inverse ? plan_f.inverse(in_f.span(), in_f.span(), norm) : plan_f.forward(in_f.span(), in_f.span(), norm)));
+        REQUIRE(rel_rms_error(in_f.data(), ref) < 2e-6);
+      }
+      (void)simd::reset_arch();
+    }
   }
 }
 

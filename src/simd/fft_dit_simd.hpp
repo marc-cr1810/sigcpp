@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-// Vector kernels for the power-of-two FFT in sig/fft/fft_pow2.hpp: the
+// Vector kernels for the decimation-in-time FFT in sig/fft/fft_dit.hpp: the
 // `Kernels` its `execute` driver runs on a vector target.
 //
 // Written once against a small operations struct, so SSE4.1, AVX2, AVX-512
@@ -19,7 +19,7 @@
 //   pm_rot<Inv>(a, b, p, m)      p = a + rot(b), m = a - rot(b)
 //   transpose(in, out)           K x K complex transpose, registers <-> lanes
 
-#include "sig/fft/fft_pow2.hpp"
+#include "sig/fft/fft_dit.hpp"
 
 #include <complex>
 #include <cstddef>
@@ -32,12 +32,12 @@ namespace
 {
 
 template <class Ops>
-struct fft_pow2_simd
+struct fft_dit_simd
 {
   using v = typename Ops::v;
   static constexpr std::size_t K = Ops::K;
-  static constexpr std::size_t ROW = sig::detail::fft_pow2::TW_ROW;
-  static constexpr std::size_t GROUP = sig::detail::fft_pow2::TW_GROUP;
+  static constexpr std::size_t ROW = sig::detail::fft_dit::TW_ROW;
+  static constexpr std::size_t GROUP = sig::detail::fft_dit::TW_GROUP;
   static_assert(GROUP % K == 0, "a vector must not straddle a twiddle group");
 
   // Lane-wise natural-order DFT of four vectors.
@@ -160,29 +160,85 @@ struct fft_pow2_simd
     }
   }
 
-  // Out-of-place bit-reversing first pass, K groups per vector.
+  // Odd radix P, legs in natural order, by the symmetric butterfly of
+  // fft_dit::dft_odd run lane-wise: K columns per vector.
+  template <bool Inv, unsigned P>
+  static auto stage_odd(std::complex<float>* data, const float* tw, std::size_t n, std::size_t l) noexcept -> void
+  {
+    constexpr unsigned H = (P - 1) / 2;
+    using c = sig::detail::fft_dit::odd_consts<float, P>;
+    for (std::size_t base = 0; base < n; base += P * l)
+    {
+      std::complex<float>* p = data + base;
+      for (std::size_t j = 0; j < l; j += K)
+      {
+        const float* group = tw + (j / GROUP) * (P - 1) * 2 * ROW;
+        const std::size_t jj = j % GROUP;
+        v x[P];
+        x[0] = Ops::load(p + j);
+        for (unsigned r = 1; r < P; ++r)
+        {
+          x[r] = leg<Inv, P>(p + r * l + j, group, jj, r);
+        }
+        v sum[H + 1];
+        v dif[H + 1];
+        v total = x[0];
+        for (unsigned k = 1; k <= H; ++k)
+        {
+          sum[k] = Ops::add(x[k], x[P - k]);
+          dif[k] = Ops::sub(x[k], x[P - k]);
+          total = Ops::add(total, sum[k]);
+        }
+        Ops::store(p + j, total);
+        for (unsigned u = 1; u <= H; ++u)
+        {
+          v r = x[0];
+          v q = Ops::scale(dif[1], c::SIN[u - 1]);
+          r = Ops::add(r, Ops::scale(sum[1], c::COS[u - 1]));
+          for (unsigned k = 2; k <= H; ++k)
+          {
+            const unsigned m = (k * u) % P;
+            r = Ops::add(r, Ops::scale(sum[k], c::COS[m - 1]));
+            q = Ops::add(q, Ops::scale(dif[k], c::SIN[m - 1]));
+          }
+          const v rq = Ops::template rot<Inv>(q);
+          Ops::store(p + u * l + j, Ops::add(r, rq));
+          Ops::store(p + (P - u) * l + j, Ops::sub(r, rq));
+        }
+      }
+    }
+  }
+
+  // Out-of-place digit-reversing first pass, K groups per vector, over the
+  // first `blocks * K` groups; `first` runs any remainder.
   //
-  // The blocks of K consecutive groups are visited in a scrambled order (an odd
-  // multiplier modulo the block count, which is a power of two), not in
-  // sequence. In sequence, consecutive iterations store to bit-reversed
-  // addresses: power-of-two strides that land in the same cache sets, which
-  // measured 2.5x slower than the same stores in random order -- the
-  // scattered write pattern, not the scattering, is what costs. Scrambling
-  // the block order breaks the stride and took the N = 65536 first pass from
-  // 68 us to 46 us on AVX2. The loads stay unit-stride within each vector.
+  // The blocks of K consecutive groups are visited in a scrambled order -- a
+  // walk with a prime step modulo the block count -- not in sequence. In
+  // sequence, consecutive iterations store to digit-reversed addresses: for a
+  // power of two, strides that land in the same cache sets, which measured
+  // 2.5x slower than the same stores in random order -- the scattered write
+  // pattern, not the scattering, is what costs. Scrambling the block order
+  // breaks the stride and took the N = 65536 first pass from 68 us to 46 us on
+  // AVX2. A prime above 13 is coprime to every block count a layout can have,
+  // so the walk visits each block once. The loads stay unit-stride within each
+  // vector.
   template <bool Inv, unsigned R>
   static auto first_vec(
       const std::complex<float>* in,
       std::complex<float>* out,
-      const uint32_t* group_bitrev,
-      std::size_t n) noexcept -> void
+      const uint32_t* first_dest,
+      std::size_t n,
+      std::size_t blocks) noexcept -> void
   {
+    constexpr std::size_t STEP_PRIME = 2654435761U;
     const std::size_t groups = n / R;
-    const std::size_t blocks = groups / K;
-    const std::size_t mask = blocks - 1;
+    const std::size_t step = ((blocks & (blocks - 1)) == 0) ? (STEP_PRIME & (blocks - 1)) : (STEP_PRIME % blocks);
+    std::size_t at = 0;
     for (std::size_t b = 0; b < blocks; ++b)
     {
-      const std::size_t c = K * ((b * std::size_t{0x9E3779B1U}) & mask);
+      const std::size_t c = K * at;
+      at += step;
+      at = (at >= blocks) ? at - blocks : at;
       v x[R];
       for (std::size_t t = 0; t < R; ++t)
       {
@@ -204,7 +260,7 @@ struct fft_pow2_simd
         Ops::transpose(x + k0, y);
         for (std::size_t i = 0; i < K; ++i)
         {
-          Ops::store(out + group_bitrev[c + i] + k0, y[i]);
+          Ops::store(out + first_dest[c + i] + k0, y[i]);
         }
       }
     }
@@ -247,7 +303,7 @@ struct fft_pow2_simd
         }
       }
     }
-    sig::detail::fft_pow2::first4_inplace(data, n, Inv, g);
+    sig::detail::fft_dit::first4_inplace(data, n, Inv, g);
   }
 
   static auto stage(
@@ -260,7 +316,7 @@ struct fft_pow2_simd
   {
     if (sub_len % K != 0)
     {
-      sig::detail::fft_pow2::dit_stage(data, tw, n, sub_len, static_cast<unsigned>(radix), inverse);
+      sig::detail::fft_dit::dit_stage(data, tw, n, sub_len, static_cast<unsigned>(radix), inverse);
       return;
     }
     switch (radix)
@@ -274,6 +330,21 @@ struct fft_pow2_simd
     case 8:
       inverse ? stage8<true>(data, tw, n, sub_len) : stage8<false>(data, tw, n, sub_len);
       return;
+    case 3:
+      inverse ? stage_odd<true, 3>(data, tw, n, sub_len) : stage_odd<false, 3>(data, tw, n, sub_len);
+      return;
+    case 5:
+      inverse ? stage_odd<true, 5>(data, tw, n, sub_len) : stage_odd<false, 5>(data, tw, n, sub_len);
+      return;
+    case 7:
+      inverse ? stage_odd<true, 7>(data, tw, n, sub_len) : stage_odd<false, 7>(data, tw, n, sub_len);
+      return;
+    case 11:
+      inverse ? stage_odd<true, 11>(data, tw, n, sub_len) : stage_odd<false, 11>(data, tw, n, sub_len);
+      return;
+    case 13:
+      inverse ? stage_odd<true, 13>(data, tw, n, sub_len) : stage_odd<false, 13>(data, tw, n, sub_len);
+      return;
     default:
       return;
     }
@@ -283,16 +354,16 @@ struct fft_pow2_simd
   static auto first(
       const std::complex<float>* in,
       std::complex<float>* out,
-      const uint32_t* group_bitrev,
+      const uint32_t* first_dest,
       std::size_t n,
       bool inverse) noexcept -> void
   {
-    if (n / R < K)
+    const std::size_t blocks = (n / R) / K;
+    if (blocks > 0)
     {
-      sig::detail::fft_pow2::first_pass<R>(in, out, group_bitrev, n, inverse);
-      return;
+      inverse ? first_vec<true, R>(in, out, first_dest, n, blocks) : first_vec<false, R>(in, out, first_dest, n, blocks);
     }
-    inverse ? first_vec<true, R>(in, out, group_bitrev, n) : first_vec<false, R>(in, out, group_bitrev, n);
+    sig::detail::fft_dit::first_pass<R>(in, out, first_dest, n, inverse, blocks * K);
   }
 
   static auto first4_inplace(std::complex<float>* data, std::size_t n, bool inverse) noexcept -> void

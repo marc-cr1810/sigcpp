@@ -200,7 +200,7 @@ auto bench_fft() -> void
   };
 
   std::printf("\nFFT, forward, complex float, microseconds (lower is better)\n");
-  std::printf("%-8s %-13s %10s", "N", "routing", "sigcpp");
+  std::printf("%-8s %-13s %10s", "N", "size class", "sigcpp");
 #if SIGCPP_HAVE_FFTW
   std::printf(" %10s %10s", "fftw-est", "fftw-meas");
 #endif

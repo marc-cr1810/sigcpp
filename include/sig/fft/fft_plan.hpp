@@ -16,7 +16,7 @@
 #include "sig/core/error.hpp"
 #include "sig/core/math.hpp"
 #include "sig/core/types.hpp"
-#include "sig/fft/fft_pow2.hpp"
+#include "sig/fft/fft_dit.hpp"
 #include "sig/fft/fft_util.hpp"
 #include "sig/simd/kernels.hpp"
 
@@ -27,16 +27,17 @@ namespace sig
 
 // Arbitrary-length complex FFT plan without global state or planner locks.
 //
-// Three specialized execution strategies are selected automatically at construction:
-// 1. Power-of-two (N = 2^k): a bit-reversing radix-4 or radix-8 first pass,
-//    then radix-8 decimation-in-time stages (sig/fft/fft_pow2.hpp). Requires 0
-//    scratch elements, so even `const fft_plan_t<T>` runs concurrently across
-//    threads with no external workspace.
-// 2. 5-smooth composite (N = 2^a * 3^b * 5^c, e.g. 1200, 1536, 1920, 3840):
-//    auto-sorting Stockham mixed-radix {4, 2, 3, 5} stages with unit-stride inner
-//    loops and zero irregular scatter.
-// 3. Arbitrary prime / general length N: exact modular-(2N) Bluestein Chirp-Z
-//    reduction mapped onto a power-of-two fast convolution of size M >= 2N - 1.
+// Three execution strategies, selected at construction:
+// 1. Decimation in time (N divisible by 4, other factors 2, 3, 5, 7, 11, 13):
+//    a digit-reversing radix-4 or radix-8 first pass, the odd-radix stages,
+//    then radix-8 stages (sig/fft/fft_dit.hpp). Powers of two need 0 scratch
+//    elements, so even a `const fft_plan_t<T>` runs concurrently across
+//    threads with no external workspace; other lengths need N, and only use
+//    it in place.
+// 2. Remaining factorable lengths (odd, or twice odd, over the same primes):
+//    auto-sorting Stockham mixed-radix stages with unit-stride inner loops.
+// 3. Any other length: exact modular-(2N) Bluestein chirp-z, a cyclic
+//    convolution of length M >= 2N - 1 chosen by cost (fft_util.hpp).
 template <real_sample_c T = float>
 class fft_plan_t
 {
@@ -71,9 +72,9 @@ public:
       return {};
     }
 
-    if (is_power_of_two(n))
+    if (detail::fft_dit::make_layout(n).first_radix != 0)
     {
-      return init_pow2(n);
+      return init_dit(n);
     }
 
     if (is_fft_stage_factorable(n))
@@ -231,7 +232,7 @@ private:
   enum class mode_e : uint8_t
   {
     trivial = 0,
-    pow2,
+    dit,
     stockham_235,
     bluestein,
   };
@@ -247,24 +248,27 @@ private:
     std::size_t tw_offset = 0;   // offset into m_twiddles (size (radix - 1) * L)
   };
 
-  auto init_pow2(std::size_t n) noexcept -> result_t<void>
+  auto init_dit(std::size_t n) noexcept -> result_t<void>
   {
-    m_mode = mode_e::pow2;
-    m_scratch_needed = 0;
+    m_mode = mode_e::dit;
     // The first pass's destination table is 32-bit: every entry is below n.
     if (static_cast<uint64_t>(n) > (uint64_t{1} << 32))
     {
       return std::unexpected(error_e::invalid_size);
     }
-    m_pow2 = detail::fft_pow2::make_layout(n);
-    const std::size_t groups = n / m_pow2.first_radix;
-    if (!m_group_bitrev.resize(std::max<std::size_t>(1, groups)) ||
-        !m_tw_pow2.resize(std::max<std::size_t>(1, m_pow2.tw_size)))
+    m_dit = detail::fft_dit::make_layout(n);
+    // Only an in-place transform of a length that is not a power of two uses
+    // scratch: its digit reversal is not an involution, so it cannot be done
+    // by swapping, and the input is copied aside first.
+    m_scratch_needed = m_dit.pow2 ? 0 : n;
+    const std::size_t groups = n / m_dit.first_radix;
+    if (!m_first_dest.resize(std::max<std::size_t>(1, groups)) ||
+        !m_tw_dit.resize(std::max<std::size_t>(1, m_dit.tw_size)) || !m_scratch.resize(m_scratch_needed))
     {
       return std::unexpected(error_e::out_of_memory);
     }
-    detail::fft_pow2::fill_group_bitrev(m_group_bitrev.data(), n, m_pow2.first_radix);
-    detail::fft_pow2::fill_twiddles(m_tw_pow2.data(), m_pow2);
+    detail::fft_dit::fill_first_dest(m_first_dest.data(), m_dit);
+    detail::fft_dit::fill_twiddles(m_tw_dit.data(), m_dit);
     m_valid = true;
     return {};
   }
@@ -370,9 +374,9 @@ private:
     m_mode = mode_e::bluestein;
     // Bluestein needs *any* cyclic-convolution length M >= 2N - 1; nothing in the
     // chirp construction below requires a power of two. `bluestein_conv_size`
-    // weighs the next power of two against the smallest 5-smooth length, which
-    // is often far shorter: N = 1400 convolves at M = 2880 rather than 4096,
-    // N = 2240 at 4500 rather than 8192.
+    // takes the shortest length the decimation-in-time path runs with its
+    // cheaper stages, which is usually far shorter than the next power of two:
+    // N = 2039 convolves at M = 4080 rather than 8192.
     const std::size_t conv_m = bluestein_conv_size(2 * n - 1);
     m_bluestein_m = conv_m;
 
@@ -418,10 +422,10 @@ private:
       m_chirp_fft[i] *= inv_m;
     }
 
-    // `conv_m` for the convolution buffer, plus whatever the sub-plan needs: a
-    // 5-smooth M selects a Stockham sub-plan, which (unlike the power-of-two
-    // plans this path used to build) requires 2*M scratch of its own.
-    m_scratch_needed = conv_m + m_sub_fft->scratch_size();
+    // Two `conv_m` buffers for the out-of-place sub-transforms, plus whatever
+    // the sub-plan declares it needs, so the plan never depends on which path
+    // the sub-plan took.
+    m_scratch_needed = 2 * conv_m + m_sub_fft->scratch_size();
     if (!m_scratch.resize(m_scratch_needed))
     {
       return std::unexpected(error_e::out_of_memory);
@@ -495,8 +499,8 @@ private:
     case mode_e::trivial:
       out[0] = in[0];
       return {};
-    case mode_e::pow2:
-      exec_pow2(in, out.subspan(0, m_n), is_inverse);
+    case mode_e::dit:
+      exec_dit(in, out.subspan(0, m_n), scratch, is_inverse);
       break;
     case mode_e::stockham_235:
       exec_stockham(in, out.subspan(0, m_n), scratch, is_inverse);
@@ -527,19 +531,21 @@ private:
     return {};
   }
 
-  auto exec_pow2(
+  auto exec_dit(
       std::span<const std::complex<T>> in,
       std::span<std::complex<T>> out,
+      std::span<std::complex<T>> scratch,
       bool is_inverse) const noexcept -> void
   {
+    std::complex<T>* scr = m_scratch_needed > 0 ? scratch.data() : nullptr;
     if constexpr (std::is_same_v<T, float>)
     {
-      simd::fft_pow2(in.data(), out.data(), m_pow2, m_group_bitrev.data(), m_tw_pow2.data(), is_inverse);
+      simd::fft_dit(in.data(), out.data(), m_dit, m_first_dest.data(), m_tw_dit.data(), scr, is_inverse);
     }
     else
     {
-      detail::fft_pow2::execute<detail::fft_pow2::portable_kernels>(
-          in.data(), out.data(), m_pow2, m_group_bitrev.data(), m_tw_pow2.data(), is_inverse);
+      detail::fft_dit::execute<detail::fft_dit::portable_kernels>(
+          in.data(), out.data(), m_dit, m_first_dest.data(), m_tw_dit.data(), is_inverse, scr);
     }
   }
 
@@ -805,8 +811,12 @@ private:
       std::span<std::complex<T>> work,
       bool is_inverse) const noexcept -> result_t<void>
   {
+    // Both sub-transforms run out of place, between `conv` and `spec`: in
+    // place a power-of-two transform has to permute by swapping, which cost
+    // more than the transform at these lengths.
     const auto conv = work.first(m_bluestein_m);
-    const auto sub_scratch = work.subspan(m_bluestein_m);
+    const auto spec = work.subspan(m_bluestein_m, m_bluestein_m);
+    const auto sub_scratch = work.subspan(2 * m_bluestein_m);
 
     // Inverse DFT via conj(DFT(conj(x))): keeps one pre-transformed forward chirp spectrum.
     if constexpr (std::is_same_v<T, float>)
@@ -830,24 +840,24 @@ private:
     }
     std::fill(conv.begin() + static_cast<std::ptrdiff_t>(m_n), conv.end(), std::complex<T>{T{0}, T{0}});
 
-    if (const auto r = m_sub_fft->forward(conv, conv, sub_scratch, fft_norm_e::none); !r)
+    if (const auto r = m_sub_fft->forward(conv, spec, sub_scratch, fft_norm_e::none); !r)
     {
       return r;
     }
 
     if constexpr (std::is_same_v<T, float>)
     {
-      simd::complex_mul(conv, m_chirp_fft.span(), conv);
+      simd::complex_mul(spec, m_chirp_fft.span(), spec);
     }
     else
     {
       for (std::size_t i = 0; i < m_bluestein_m; ++i)
       {
-        conv[i] *= m_chirp_fft[i];
+        spec[i] *= m_chirp_fft[i];
       }
     }
 
-    if (const auto r = m_sub_fft->inverse(conv, conv, sub_scratch, fft_norm_e::none); !r)
+    if (const auto r = m_sub_fft->inverse(spec, conv, sub_scratch, fft_norm_e::none); !r)
     {
       return r;
     }
@@ -883,9 +893,9 @@ private:
   bool m_valid = false;
 
   // Power-of-two plan: stage layout, first-pass destinations, stage twiddles.
-  detail::fft_pow2::layout_t m_pow2{};
-  aligned_buffer_t<uint32_t> m_group_bitrev;
-  aligned_buffer_t<T> m_tw_pow2;
+  detail::fft_dit::layout_t m_dit{};
+  aligned_buffer_t<uint32_t> m_first_dest;
+  aligned_buffer_t<T> m_tw_dit;
 
   // Stockham plan.
   aligned_buffer_t<std::complex<T>> m_twiddles;

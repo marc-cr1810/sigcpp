@@ -594,18 +594,19 @@ auto avx2_nco_mix_cf32(
   phase_inout = p;
 }
 
-// Power-of-two FFT: the shared kernels of fft_pow2_simd.hpp on this target.
-using avx2_pow2 = fft_pow2_simd<avx2_fft_ops>;
+// Decimation-in-time FFT: the shared kernels of fft_dit_simd.hpp on this target.
+using avx2_dit = fft_dit_simd<avx2_fft_ops>;
 
-auto avx2_fft_pow2_cf32(
+auto avx2_fft_dit_cf32(
     const std::complex<float>* in,
     std::complex<float>* out,
-    const sig::detail::fft_pow2::layout_t& layout,
-    const uint32_t* group_bitrev,
+    const sig::detail::fft_dit::layout_t& layout,
+    const uint32_t* first_dest,
     const float* tw,
+    std::complex<float>* scratch,
     bool inverse) noexcept -> void
 {
-  sig::detail::fft_pow2::execute<avx2_pow2>(in, out, layout, group_bitrev, tw, inverse);
+  sig::detail::fft_dit::execute<avx2_dit>(in, out, layout, first_dest, tw, inverse, scratch);
 }
 
 // Vectorized odd-radix Stockham stage, k-major.
@@ -1338,7 +1339,7 @@ const target_table_t AVX2_TABLE = {
     avx2_polar_hard_decide_f32,
     avx2_polar_psum_combine_u8,
     avx2_polar_transform_u8,
-    avx2_fft_pow2_cf32,
+    avx2_fft_dit_cf32,
     avx2_fft_stockham_l1_cf32,
     avx2_polar_batch_hard_u8,
     avx2_polar_batch_llr_sum_f32,

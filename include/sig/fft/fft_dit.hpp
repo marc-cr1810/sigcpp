@@ -1,33 +1,40 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-// Power-of-two decimation-in-time FFT: the stage plan, the twiddle table
-// layout, and the portable kernels every power-of-two path shares.
+// Decimation-in-time FFT for every length divisible by four whose remaining
+// factors are 2, 3, 5, 7, 11 or 13: the stage plan, the tables, the portable
+// kernels and the driver that runs them.
 //
-// One algorithm serves `fft_plan_t` and `static_fft_t`, float and double,
-// run time and constant evaluation, and every SIMD target. The portable
-// kernels here are what double precision and constant evaluation run, what the
-// scalar target dispatches to, and the reference the vector kernels in
-// src/simd/fft_pow2_simd.hpp reproduce lane for lane on the same tables.
+// One algorithm serves `fft_plan_t` and `static_fft_t`, float and double, run
+// time and constant evaluation, and every SIMD target. The portable kernels
+// here are what double precision and constant evaluation run, what the scalar
+// target dispatches to, and the reference the vector kernels in
+// src/simd/fft_dit_simd.hpp reproduce lane for lane on the same tables.
 //
-// Structure. A transform of N = 2^b points is one bit-reversing first pass and
-// then in-place radix-8 stages, with one radix-4 stage when the factors of two
-// do not divide into threes:
+// Structure. A transform is one digit-reversing first pass of radix 4 or 8,
+// then in-place stages: the odd radices, then the radix-8 stages that carry
+// the remaining factors of two, with one radix-4 stage when those do not
+// divide into threes. For N = 2^b * m, m odd:
 //
-//   b % 3 == 0   radix-8 first pass, then radix-8 stages
-//   b % 3 == 2   radix-4 first pass, then radix-8 stages
-//   b % 3 == 1   radix-4 first pass, one radix-4 stage, then radix-8 stages
+//   b % 3 == 0   radix-8 first pass, odd stages, radix-8 stages
+//   b % 3 == 2   radix-4 first pass, odd stages, radix-8 stages
+//   b % 3 == 1   radix-4 first pass, odd stages, one radix-4, radix-8 stages
 //
-// Radix 8 rather than the radix-2 or radix-4 stages this replaced, because a
-// stage is bound by its arithmetic and its loads, and per factor of two a
-// radix-8 stage needs fewer of both: on AVX2 it costs about 15% less per bit
-// than radix 4. N = 4096 is four passes over the data instead of six.
+// Radix 8 rather than radix 2 or 4, because a stage is bound by its arithmetic
+// and its loads, and per factor of two a radix-8 stage needs fewer of both: on
+// AVX2 it costs about 15% less per bit than radix 4. N = 4096 is four passes
+// over the data instead of six.
 //
 // The first pass reads the input in natural order as R unit-stride streams --
 // group c takes in[c + t * N/R] for t < R -- computes an R-point DFT per group,
-// and writes the R results to output element R * bitrev(c), which is where a
-// decimation-in-time transform wants them. Each later stage of radix R merges R
-// interleaved sub-transforms of length L into one of length R * L.
+// and writes the R results to output element first_dest[c], which is where a
+// decimation-in-time transform wants them: the digits of c in the stages'
+// mixed radix, reversed. Each later stage of radix R merges R interleaved
+// sub-transforms of length L into one of length R * L. Leg q of a stage holds
+// the sub-transform of residue leg_residue(q): q itself for an odd radix, and
+// q bit-reversed for a power of two, which makes the whole permutation of a
+// power-of-two length the plain bit reversal -- an involution, so that length
+// can permute in place.
 //
 // Twiddle layout. A radix-R stage at sub-length L multiplies leg r of column j
 // by w^(r * j), w = exp(-2 pi i / (R * L)). Its table is grouped by four
@@ -46,15 +53,18 @@
 
 #include "sig/core/math.hpp"
 
-namespace sig::detail::fft_pow2
+namespace sig::detail::fft_dit
 {
 
 // Columns per twiddle group, and the values of one group's row pair.
 inline constexpr std::size_t TW_GROUP = 4;
 inline constexpr std::size_t TW_ROW = 8;
 
-// Enough for any length a 64-bit size can hold: 2 + 2 + 3 * 20 = 64 bits.
-inline constexpr std::size_t MAX_STAGES = 22;
+// Enough for any length a 64-bit size can hold: 4 * 3^39 > 2^64.
+inline constexpr std::size_t MAX_STAGES = 42;
+
+// The odd radices a stage implements, largest first.
+inline constexpr std::array<unsigned, 5> ODD_RADICES{13, 11, 7, 5, 3};
 
 struct stage_t
 {
@@ -65,13 +75,19 @@ struct stage_t
 
 struct layout_t
 {
-  unsigned bits = 0;
-  unsigned first_radix = 1; // 1 for N = 1, 2 for N = 2, otherwise 4 or 8
+  std::size_t n = 0;
+  // 1 for N = 1, 2 for N = 2, otherwise 4 or 8; 0 when this algorithm does
+  // not cover N.
+  unsigned first_radix = 0;
+  // N is a power of two: the first-pass permutation is an involution, and an
+  // in-place transform can apply it by swapping.
+  bool pow2 = false;
   std::size_t stage_count = 0;
   std::array<stage_t, MAX_STAGES> stages{};
-  // A radix-8 first pass has no in-place form here, so an in-place transform
-  // runs the radix-4 one and finishes the third factor of two with a radix-2
-  // stage at L = 4, whose table sits after the stage tables.
+  // A radix-8 first pass has no in-place form here, so an in-place
+  // power-of-two transform runs the radix-4 one and finishes the third factor
+  // of two with a radix-2 stage at L = 4, whose table sits after the stage
+  // tables.
   std::size_t inplace_tw_offset = 0;
   std::size_t tw_size = 0;
 };
@@ -94,19 +110,42 @@ struct layout_t
 [[nodiscard]] constexpr auto make_layout(std::size_t n) noexcept -> layout_t
 {
   layout_t lay{};
-  lay.bits = log2_exact(n);
-  if (n <= 1)
+  lay.n = n;
+  if (n <= 2)
   {
-    lay.first_radix = 1;
+    lay.first_radix = (n == 2) ? 2U : 1U;
+    lay.pow2 = true;
     return lay;
   }
-  if (lay.bits == 1)
+  if (n % 4 != 0)
   {
-    lay.first_radix = 2;
     return lay;
   }
 
-  lay.first_radix = (lay.bits % 3 == 0) ? 8U : 4U;
+  unsigned bits = 0;
+  std::size_t odd = n;
+  while (odd % 2 == 0)
+  {
+    odd /= 2;
+    ++bits;
+  }
+  std::array<unsigned, MAX_STAGES> odd_stages{};
+  std::size_t odd_count = 0;
+  for (const unsigned p : ODD_RADICES)
+  {
+    while (odd % p == 0)
+    {
+      odd_stages[odd_count++] = p;
+      odd /= p;
+    }
+  }
+  if (odd != 1)
+  {
+    return lay;
+  }
+  lay.pow2 = odd_count == 0;
+
+  lay.first_radix = (bits % 3 == 0) ? 8U : 4U;
   std::size_t sub_len = lay.first_radix;
   std::size_t offset = 0;
   const auto push = [&](unsigned radix) noexcept
@@ -116,7 +155,11 @@ struct layout_t
     offset += stage_tw_size(radix, sub_len);
     sub_len *= radix;
   };
-  if (lay.bits % 3 == 1)
+  for (std::size_t k = 0; k < odd_count; ++k)
+  {
+    push(odd_stages[k]);
+  }
+  if (bits % 3 == 1)
   {
     push(4);
   }
@@ -124,7 +167,7 @@ struct layout_t
   {
     push(8);
   }
-  if (lay.first_radix == 8)
+  if (lay.pow2 && lay.first_radix == 8)
   {
     lay.inplace_tw_offset = offset;
     offset += stage_tw_size(2, 4);
@@ -144,16 +187,32 @@ struct layout_t
   return r;
 }
 
-// Destination table for the first pass: group c lands at R * bitrev(c), the
-// reversal taken over the bits that index the n / R groups.
-template <typename Index>
-constexpr auto fill_group_bitrev(Index* table, std::size_t n, unsigned radix) noexcept -> void
+// The residue whose sub-transform leg q of a radix-R stage holds.
+[[nodiscard]] constexpr auto leg_residue(std::size_t q, unsigned radix) noexcept -> std::size_t
 {
-  const std::size_t groups = n / radix;
-  const unsigned bits = log2_exact(groups);
+  return (radix % 2 == 0) ? bit_reverse(q, log2_exact(radix)) : q;
+}
+
+// Where the first pass writes group c, for c < n / first_radix: the digits of
+// c in the stages' mixed radix, least significant digit for the last stage,
+// each placed at its stage's leg holding that residue.
+template <typename Index>
+constexpr auto fill_first_dest(Index* table, const layout_t& lay) noexcept -> void
+{
+  const std::size_t groups = lay.n / lay.first_radix;
   for (std::size_t c = 0; c < groups; ++c)
   {
-    table[c] = static_cast<Index>(radix * bit_reverse(c, bits));
+    std::size_t rest = c;
+    std::size_t pos = 0;
+    for (std::size_t s = lay.stage_count; s-- > 0;)
+    {
+      const unsigned radix = lay.stages[s].radix;
+      // leg_residue is an involution for every radix, so it also maps a
+      // residue to its leg.
+      pos += leg_residue(rest % radix, radix) * lay.stages[s].sub_len;
+      rest /= radix;
+    }
+    table[c] = static_cast<Index>(pos);
   }
 }
 
@@ -189,11 +248,30 @@ constexpr auto fill_twiddles(T* tw, const layout_t& lay) noexcept -> void
   {
     fill_stage_twiddles(tw + lay.stages[s].tw_offset, lay.stages[s].radix, lay.stages[s].sub_len);
   }
-  if (lay.first_radix == 8)
+  if (lay.pow2 && lay.first_radix == 8)
   {
     fill_stage_twiddles(tw + lay.inplace_tw_offset, 2, 4);
   }
 }
+
+// cos and sin of 2 pi m / P for m = 1 .. P-1: the constants of an odd-radix
+// butterfly, computed once at compile time to the precision of T.
+template <typename T, unsigned P>
+struct odd_consts
+{
+  static constexpr auto make(bool want_sin) noexcept -> std::array<T, P - 1>
+  {
+    std::array<T, P - 1> out{};
+    for (unsigned m = 1; m < P; ++m)
+    {
+      const auto sc = cx::sincos_double(2.0 * PI<double> * static_cast<double>(m) / static_cast<double>(P));
+      out[m - 1] = static_cast<T>(want_sin ? sc.sin : sc.cos);
+    }
+    return out;
+  }
+  static constexpr std::array<T, P - 1> COS = make(false);
+  static constexpr std::array<T, P - 1> SIN = make(true);
+};
 
 // ---------------------------------------------------------------------------
 // Portable kernels.
@@ -246,7 +324,7 @@ template <typename T>
   return {a.real() * s, a.imag() * s};
 }
 
-// Natural-order DFTs of 2, 4 and 8 points, in place in `x`.
+// Natural-order DFTs, in place in `x`.
 template <typename T>
 constexpr auto dft4(std::complex<T>* x, bool inverse) noexcept -> void
 {
@@ -281,6 +359,46 @@ constexpr auto dft8(std::complex<T>* x, bool inverse) noexcept -> void
   }
 }
 
+// Odd radix P by the symmetric butterfly: pairing z_j with z_{P-j} turns the
+// P^2 complex products into (P-1)/2 sums and differences scaled by reals.
+//
+//   s_j = z_j + z_{P-j},  d_j = z_j - z_{P-j},  theta = 2 pi j u / P
+//   r_u = z_0 + sum_j cos(theta) s_j,  q_u = sum_j sin(theta) d_j
+//   X_u = r_u + rot(q_u),  X_{P-u} = r_u - rot(q_u)
+//
+// with rot the -i (forward) or +i (inverse) of the direction.
+template <unsigned P, typename T>
+constexpr auto dft_odd(std::complex<T>* x, bool inverse) noexcept -> void
+{
+  constexpr unsigned H = (P - 1) / 2;
+  using c = odd_consts<T, P>;
+  std::array<std::complex<T>, H + 1> s{};
+  std::array<std::complex<T>, H + 1> d{};
+  std::complex<T> total = x[0];
+  for (unsigned j = 1; j <= H; ++j)
+  {
+    s[j] = add(x[j], x[P - j]);
+    d[j] = sub(x[j], x[P - j]);
+    total = add(total, s[j]);
+  }
+  const std::complex<T> z0 = x[0];
+  x[0] = total;
+  for (unsigned u = 1; u <= H; ++u)
+  {
+    std::complex<T> r = z0;
+    std::complex<T> q{};
+    for (unsigned j = 1; j <= H; ++j)
+    {
+      const unsigned m = (j * u) % P;
+      r = add(r, scale(s[j], c::COS[m - 1]));
+      q = add(q, scale(d[j], c::SIN[m - 1]));
+    }
+    const auto rq = rot(q, inverse);
+    x[u] = add(r, rq);
+    x[P - u] = sub(r, rq);
+  }
+}
+
 template <unsigned R, typename T>
 constexpr auto dft(std::complex<T>* x, bool inverse) noexcept -> void
 {
@@ -294,18 +412,15 @@ constexpr auto dft(std::complex<T>* x, bool inverse) noexcept -> void
   {
     dft4(x, inverse);
   }
-  else
+  else if constexpr (R == 8)
   {
-    static_assert(R == 8, "radix must be 2, 4 or 8");
     dft8(x, inverse);
   }
-}
-
-// Bit reversal of a leg index within a radix-R stage: leg p of a stage holds
-// the sub-transform of residue bitrev_R(p).
-[[nodiscard]] constexpr auto leg_residue(std::size_t p, unsigned radix) noexcept -> std::size_t
-{
-  return bit_reverse(p, log2_exact(radix));
+  else
+  {
+    static_assert(R % 2 == 1, "radix must be 2, 4, 8 or odd");
+    dft_odd<R>(x, inverse);
+  }
 }
 
 // Out-of-place first pass over groups [c_begin, n / R). `in` and `out` must
@@ -314,7 +429,7 @@ template <unsigned R, typename T, typename Index>
 constexpr auto first_pass(
     const std::complex<T>* in,
     std::complex<T>* out,
-    const Index* group_bitrev,
+    const Index* first_dest,
     std::size_t n,
     bool inverse,
     std::size_t c_begin = 0) noexcept -> void
@@ -328,7 +443,7 @@ constexpr auto first_pass(
       x[t] = in[c + t * groups];
     }
     dft<R>(x.data(), inverse);
-    std::complex<T>* d = out + group_bitrev[c];
+    std::complex<T>* d = out + first_dest[c];
     for (std::size_t k = 0; k < R; ++k)
     {
       d[k] = x[k];
@@ -336,45 +451,31 @@ constexpr auto first_pass(
   }
 }
 
+// In place, power-of-two lengths only: permute to bit-reversed order by
+// swapping. Element c * R + k goes where the first pass would have sent it.
 template <typename T, typename Index>
-constexpr auto first_pass(
-    const std::complex<T>* in,
-    std::complex<T>* out,
-    const Index* group_bitrev,
-    std::size_t n,
-    unsigned radix,
-    bool inverse) noexcept -> void
-{
-  if (radix == 2)
-  {
-    first_pass<2>(in, out, group_bitrev, n, inverse);
-  }
-  else if (radix == 4)
-  {
-    first_pass<4>(in, out, group_bitrev, n, inverse);
-  }
-  else
-  {
-    first_pass<8>(in, out, group_bitrev, n, inverse);
-  }
-}
-
-// In place: permute to bit-reversed order using the first pass's group table.
-// For i = R * c + k, bitrev(i) = bitrev_R(k) * (n / R) + group_bitrev[c] / R.
-template <typename T, typename Index>
-constexpr auto bitrev_permute(std::complex<T>* data, const Index* group_bitrev, std::size_t n, unsigned radix) noexcept
+constexpr auto bitrev_permute(std::complex<T>* data, const Index* first_dest, std::size_t n, unsigned radix) noexcept
     -> void
 {
   const std::size_t groups = n / radix;
-  for (std::size_t i = 0; i < n; ++i)
+  std::array<std::size_t, 8> leg_offset{};
+  for (std::size_t k = 0; k < radix; ++k)
   {
-    const std::size_t r =
-        leg_residue(i % radix, radix) * groups + static_cast<std::size_t>(group_bitrev[i / radix]) / radix;
-    if (i < r)
+    leg_offset[k] = leg_residue(k, radix) * groups;
+  }
+  for (std::size_t c = 0; c < groups; ++c)
+  {
+    const std::size_t base = static_cast<std::size_t>(first_dest[c]) / radix;
+    for (std::size_t k = 0; k < radix; ++k)
     {
-      const auto tmp = data[i];
-      data[i] = data[r];
-      data[r] = tmp;
+      const std::size_t i = c * radix + k;
+      const std::size_t r = leg_offset[k] + base;
+      if (i < r)
+      {
+        const auto tmp = data[i];
+        data[i] = data[r];
+        data[r] = tmp;
+      }
     }
   }
 }
@@ -414,9 +515,10 @@ constexpr auto dit_stage(
     for (std::size_t j = j_begin; j < sub_len; ++j)
     {
       x[0] = p[j];
-      for (std::size_t r = 1; r < R; ++r)
+      for (std::size_t q = 1; q < R; ++q)
       {
-        x[r] = tw_mul(p[leg_residue(r, R) * sub_len + j], twiddle(tw, R, j, r), inverse);
+        const std::size_t r = leg_residue(q, R);
+        x[r] = tw_mul(p[q * sub_len + j], twiddle(tw, R, j, r), inverse);
       }
       dft<R>(x.data(), inverse);
       for (std::size_t q = 0; q < R; ++q)
@@ -436,40 +538,57 @@ constexpr auto dit_stage(
     unsigned radix,
     bool inverse) noexcept -> void
 {
-  if (radix == 2)
+  switch (radix)
   {
+  case 2:
     dit_stage<2>(data, tw, n, sub_len, inverse);
-  }
-  else if (radix == 4)
-  {
+    return;
+  case 3:
+    dit_stage<3>(data, tw, n, sub_len, inverse);
+    return;
+  case 4:
     dit_stage<4>(data, tw, n, sub_len, inverse);
-  }
-  else
-  {
+    return;
+  case 5:
+    dit_stage<5>(data, tw, n, sub_len, inverse);
+    return;
+  case 7:
+    dit_stage<7>(data, tw, n, sub_len, inverse);
+    return;
+  case 8:
     dit_stage<8>(data, tw, n, sub_len, inverse);
+    return;
+  case 11:
+    dit_stage<11>(data, tw, n, sub_len, inverse);
+    return;
+  case 13:
+    dit_stage<13>(data, tw, n, sub_len, inverse);
+    return;
+  default:
+    return;
   }
 }
 
 // The kernels `execute` runs when no vector target does: double precision,
 // constant evaluation, and the scalar target. A vector target supplies the
-// same three entry points (src/simd/fft_pow2_simd.hpp).
+// same three entry points (src/simd/fft_dit_simd.hpp).
 struct portable_kernels
 {
   template <unsigned R, typename T, typename Index>
   static constexpr auto first(
       const std::complex<T>* in,
       std::complex<T>* out,
-      const Index* group_bitrev,
+      const Index* first_dest,
       std::size_t n,
       bool inverse) noexcept -> void
   {
-    fft_pow2::first_pass<R>(in, out, group_bitrev, n, inverse);
+    fft_dit::first_pass<R>(in, out, first_dest, n, inverse);
   }
 
   template <typename T>
   static constexpr auto first4_inplace(std::complex<T>* data, std::size_t n, bool inverse) noexcept -> void
   {
-    fft_pow2::first4_inplace(data, n, inverse);
+    fft_dit::first4_inplace(data, n, inverse);
   }
 
   template <typename T>
@@ -481,7 +600,7 @@ struct portable_kernels
       std::size_t radix,
       bool inverse) noexcept -> void
   {
-    fft_pow2::dit_stage(data, tw, n, sub_len, static_cast<unsigned>(radix), inverse);
+    fft_dit::dit_stage(data, tw, n, sub_len, static_cast<unsigned>(radix), inverse);
   }
 };
 
@@ -491,20 +610,23 @@ struct portable_kernels
 // in the mid-level cache with its twiddles.
 inline constexpr std::size_t BLOCK_ELEMS = 16384;
 
-// The whole transform of n = 2^lay.bits points: `in` to `data`, unnormalized.
-// `in == data` runs in place; otherwise the two must not overlap. One driver
-// for every caller, so the plan, the static transform, both precisions and
-// every target take the same steps and differ only in `Kernels`.
+// The whole transform of lay.n points: `in` to `data`, unnormalized. `in ==
+// data` runs in place; otherwise the two must not overlap. In place, a length
+// that is not a power of two first copies the input to `scratch` (lay.n
+// elements, unused otherwise). One driver for every caller, so the plan, the
+// static transform, both precisions and every target take the same steps and
+// differ only in `Kernels`.
 template <typename Kernels, typename T, typename Index>
 constexpr auto execute(
     const std::complex<T>* in,
     std::complex<T>* data,
     const layout_t& lay,
-    const Index* group_bitrev,
+    const Index* first_dest,
     const T* tw,
-    bool inverse) noexcept -> void
+    bool inverse,
+    std::complex<T>* scratch = nullptr) noexcept -> void
 {
-  const std::size_t n = std::size_t{1} << lay.bits;
+  const std::size_t n = lay.n;
   if (lay.first_radix == 1)
   {
     data[0] = in[0];
@@ -519,15 +641,24 @@ constexpr auto execute(
     return;
   }
 
+  if (in == data && !lay.pow2)
+  {
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      scratch[i] = data[i];
+    }
+    in = scratch;
+  }
+
   if (in != data)
   {
     if (lay.first_radix == 8)
     {
-      Kernels::template first<8>(in, data, group_bitrev, n, inverse);
+      Kernels::template first<8>(in, data, first_dest, n, inverse);
     }
     else
     {
-      Kernels::template first<4>(in, data, group_bitrev, n, inverse);
+      Kernels::template first<4>(in, data, first_dest, n, inverse);
     }
   }
   else
@@ -535,7 +666,7 @@ constexpr auto execute(
     // In place there is nowhere to scatter to, so permute first and run the
     // radix-4 pass on contiguous groups; a radix-8 layout finishes its first
     // three factors of two with a radix-2 stage.
-    bitrev_permute(data, group_bitrev, n, lay.first_radix);
+    bitrev_permute(data, first_dest, n, lay.first_radix);
     Kernels::first4_inplace(data, n, inverse);
     if (lay.first_radix == 8)
     {
@@ -543,6 +674,8 @@ constexpr auto execute(
     }
   }
 
+  // Stages nest: each one's span (radix times sub-length) is a multiple of the
+  // last, so every stage up to a span of B works within blocks of B.
   std::size_t s = 0;
   if (n > BLOCK_ELEMS)
   {
@@ -553,12 +686,13 @@ constexpr auto execute(
     }
     if (near >= 2)
     {
-      for (std::size_t base = 0; base < n; base += BLOCK_ELEMS)
+      const std::size_t block = lay.stages[near - 1].radix * lay.stages[near - 1].sub_len;
+      for (std::size_t base = 0; base < n; base += block)
       {
         for (std::size_t k = 0; k < near; ++k)
         {
           const auto& st = lay.stages[k];
-          Kernels::stage(data + base, tw + st.tw_offset, BLOCK_ELEMS, st.sub_len, st.radix, inverse);
+          Kernels::stage(data + base, tw + st.tw_offset, block, st.sub_len, st.radix, inverse);
         }
       }
       s = near;
@@ -571,4 +705,4 @@ constexpr auto execute(
   }
 }
 
-} // namespace sig::detail::fft_pow2
+} // namespace sig::detail::fft_dit

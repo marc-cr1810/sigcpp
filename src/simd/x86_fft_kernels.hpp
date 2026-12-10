@@ -5,7 +5,7 @@
 // Internal linkage keeps a wider copy out of narrower code paths.
 
 #include "simd/fft_kernels.hpp"
-#include "simd/fft_pow2_simd.hpp"
+#include "simd/fft_dit_simd.hpp"
 
 #include <immintrin.h>
 
@@ -44,7 +44,7 @@ SIG_ALWAYS_INLINE auto transpose4x4_cf32(
   z3 = _mm256_permute2f128_pd(t1, t3, 0x31);
 }
 
-// Vector operations for the power-of-two FFT kernels (fft_pow2_simd.hpp): four
+// Vector operations for the power-of-two FFT kernels (fft_dit_simd.hpp): four
 // interleaved complex values per register. The AVX-512 target uses these too;
 // target_avx512.cpp says why.
 struct avx2_fft_ops

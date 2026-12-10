@@ -38,9 +38,11 @@ FFT_256.inverse(freq_bins.span(), time_iq.span());
 
 `fft_plan_t<T>` handles **any length $N \ge 1$**, automatically selecting the fastest exact algorithm at `configure(n)`:
 
-1. **Power-of-two ($N = 2^k$)**: a bit-reversing radix-4 or radix-8 first pass, then radix-8 decimation-in-time stages, with one radix-4 stage when $k$ is not a multiple of three (`scratch_size() == 0`). Twiddles are stored pre-duplicated for interleaved complex vectors, and past 16384 points the stages that fit run block by block in cache. On AVX2 a 1024-point forward transform takes ~1.1 µs (~930 MSPS); against FFTW 3.3.10 with `FFTW_MEASURE` it is within 5–8% from 64 to 2048 points and level or faster from 4096 up (11% faster at 65536, ~25% at 262144). The algorithm is in `sig/fft/fft_pow2.hpp`.
-2. **5-smooth composite ($N = 2^a 3^b 5^c$, e.g. `1200`, `1536`, `1920`, `3840` for LTE / 5G NR / 48 kHz audio)**: auto-sorting Stockham mixed-radix `{4, 5, 3, 2}` stages with planar leg twiddles and SIMD `fft_stockham_stage` (~200 MSPS at 1200-pt on AVX2).
-3. **Arbitrary prime / general $N$ (e.g. `97`, `257`, `1009`)**: exact modular-$(2N)$ Bluestein Chirp-Z convolution with SIMD chirp multiplication.
+1. **Decimation in time ($N$ divisible by 4, other prime factors 2, 3, 5, 7, 11, 13 — e.g. `1024`, `1200`, `1536`, `3840` for LTE / 5G NR / 48 kHz audio)**: a digit-reversing radix-4 or radix-8 first pass, the odd-radix stages, then radix-8 stages with one radix-4 stage when the factors of two do not divide into threes. Twiddles are stored pre-duplicated for interleaved complex vectors, and past 16384 points the stages that fit run block by block in cache. Powers of two need no scratch; other lengths need $N$ elements, used only in place. On AVX2 a 1024-point forward transform takes ~1.1 µs (~930 MSPS) and a 1200-point one ~1.6 µs. The algorithm is in `sig/fft/fft_dit.hpp`.
+2. **Other factorable lengths (odd or twice odd, e.g. `1183`, `1890`)**: auto-sorting Stockham mixed-radix stages with planar leg twiddles and SIMD `fft_stockham_stage`.
+3. **Any other length (e.g. primes `97`, `1009`)**: exact modular-$(2N)$ Bluestein chirp-z, a cyclic convolution over the shortest length $M \ge 2N - 1$ that path 1 runs with radices up to 7, with SIMD chirp multiplication.
+
+Against FFTW 3.3.10 (AVX2 build, `FFTW_MEASURE`) on a Core Ultra 7 155H, forward complex float: within 5–10% from 64 to 2048 points and level or faster above for powers of two; 3–80% faster on most mixed-radix lengths that path 1 covers (1200, 1408, 1536, 2016, 3840); 1.3–3.3x faster on primes; about 1.5x slower on odd lengths such as 1183 that fall to Stockham. `tools/bench_ref.cpp` reproduces the comparison.
 
 ```cpp
 // Works for 1024 (pow2), 1200 (LTE/5G Stockham), or 1009 (prime Bluestein):
@@ -55,7 +57,7 @@ plan.inverse(X.span(), x.span()); // Reconstructs x
 
 ### Sharing a `const fft_plan_t` across worker threads
 
-Power-of-two plans need zero scratch (`plan.scratch_size() == 0`), while Stockham and Bluestein plans use scratch storage. To share a single immutable `const fft_plan_t` concurrently across threads without locks, give each worker thread a scratch buffer of length `plan.scratch_size()`:
+Power-of-two plans need zero scratch (`plan.scratch_size() == 0`), while other lengths use scratch storage. To share a single immutable `const fft_plan_t` concurrently across threads without locks, give each worker thread a scratch buffer of length `plan.scratch_size()`:
 
 ```cpp
 const sig::fft_plan_t<float> shared_plan(1200);

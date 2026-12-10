@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "simd/fft_kernels.hpp"
-#include "sig/fft/fft_pow2.hpp"
+#include "sig/fft/fft_dit.hpp"
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
 #include "simd/turbo_batch_kernels.hpp"
@@ -269,16 +269,17 @@ auto scalar_nco_mix_cf32(
   scalar::nco_mix_tail(in_nullable, out, 0, n, phase_inout, phase_inc, sign);
 }
 
-// Power-of-two FFT: the portable kernels of sig/fft/fft_pow2.hpp.
-auto scalar_fft_pow2_cf32(
+// Decimation-in-time FFT: the portable kernels of sig/fft/fft_dit.hpp.
+auto scalar_fft_dit_cf32(
     const std::complex<float>* in,
     std::complex<float>* out,
-    const sig::detail::fft_pow2::layout_t& layout,
-    const uint32_t* group_bitrev,
+    const sig::detail::fft_dit::layout_t& layout,
+    const uint32_t* first_dest,
     const float* tw,
+    std::complex<float>* scratch,
     bool inverse) noexcept -> void
 {
-  sig::detail::fft_pow2::execute<sig::detail::fft_pow2::portable_kernels>(in, out, layout, group_bitrev, tw, inverse);
+  sig::detail::fft_dit::execute<sig::detail::fft_dit::portable_kernels>(in, out, layout, first_dest, tw, inverse, scratch);
 }
 
 auto scalar_fft_stockham_stage_cf32(
@@ -581,7 +582,7 @@ const target_table_t SCALAR_TABLE = {
     scalar_polar_hard_decide_f32,
     scalar_polar_psum_combine_u8,
     scalar_polar_transform_u8,
-    scalar_fft_pow2_cf32,
+    scalar_fft_dit_cf32,
     scalar_fft_stockham_l1_cf32,
     scalar_polar_batch_hard_u8,
     scalar_polar_batch_llr_sum_f32,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "simd/fft_kernels.hpp"
-#include "simd/fft_pow2_simd.hpp"
+#include "simd/fft_dit_simd.hpp"
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
 #include "simd/turbo_batch_kernels.hpp"
@@ -517,7 +517,7 @@ auto neon64_nco_mix_cf32(
   phase_inout = p;
 }
 
-// Vector operations for the power-of-two FFT kernels (fft_pow2_simd.hpp): two
+// Vector operations for the power-of-two FFT kernels (fft_dit_simd.hpp): two
 // interleaved complex values per register.
 struct neon64_fft_ops
 {
@@ -587,18 +587,19 @@ struct neon64_fft_ops
   }
 };
 
-// Power-of-two FFT: the shared kernels of fft_pow2_simd.hpp on this target.
-using neon64_pow2 = fft_pow2_simd<neon64_fft_ops>;
+// Decimation-in-time FFT: the shared kernels of fft_dit_simd.hpp on this target.
+using neon64_dit = fft_dit_simd<neon64_fft_ops>;
 
-auto neon64_fft_pow2_cf32(
+auto neon64_fft_dit_cf32(
     const std::complex<float>* in,
     std::complex<float>* out,
-    const sig::detail::fft_pow2::layout_t& layout,
-    const uint32_t* group_bitrev,
+    const sig::detail::fft_dit::layout_t& layout,
+    const uint32_t* first_dest,
     const float* tw,
+    std::complex<float>* scratch,
     bool inverse) noexcept -> void
 {
-  sig::detail::fft_pow2::execute<neon64_pow2>(in, out, layout, group_bitrev, tw, inverse);
+  sig::detail::fft_dit::execute<neon64_dit>(in, out, layout, first_dest, tw, inverse, scratch);
 }
 
 auto neon64_fft_stockham_stage_cf32(
@@ -970,7 +971,7 @@ const target_table_t NEON64_TABLE = {
     neon64_polar_hard_decide_f32,
     neon64_polar_psum_combine_u8,
     neon64_polar_transform_u8,
-    neon64_fft_pow2_cf32,
+    neon64_fft_dit_cf32,
     neon64_fft_stockham_l1_cf32,
     neon64_polar_batch_hard_u8,
     neon64_polar_batch_llr_sum_f32,

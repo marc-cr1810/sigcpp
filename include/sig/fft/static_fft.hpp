@@ -12,7 +12,7 @@
 #include "sig/core/error.hpp"
 #include "sig/core/math.hpp"
 #include "sig/core/types.hpp"
-#include "sig/fft/fft_pow2.hpp"
+#include "sig/fft/fft_dit.hpp"
 #include "sig/fft/fft_util.hpp"
 #include "sig/simd/kernels.hpp"
 
@@ -22,7 +22,7 @@ namespace sig
 // Freestanding, zero-heap, constexpr-capable power-of-two complex FFT.
 //
 // The same algorithm and tables as the power-of-two `fft_plan_t`
-// (sig/fft/fft_pow2.hpp), built at compile time: as
+// (sig/fft/fft_dit.hpp), built at compile time: as
 // `constexpr static_fft_t<float, 1024> FFT_1K;` the first-pass destinations and
 // every stage's twiddles sit in `.rodata` with no run-time initialization. At
 // run time float transforms run the active SIMD target's kernels; double and
@@ -33,7 +33,7 @@ class static_fft_t
 {
   static_assert(is_power_of_two(N), "static_fft_t<T, N> requires N to be a power of two >= 1");
 
-  static constexpr detail::fft_pow2::layout_t LAYOUT = detail::fft_pow2::make_layout(N);
+  static constexpr detail::fft_dit::layout_t LAYOUT = detail::fft_dit::make_layout(N);
   static constexpr std::size_t GROUPS = (N >= 4) ? N / LAYOUT.first_radix : 1;
   static constexpr std::size_t TW_SIZE = (LAYOUT.tw_size > 0) ? LAYOUT.tw_size : 1;
 
@@ -42,8 +42,8 @@ public:
   {
     if constexpr (N >= 4)
     {
-      detail::fft_pow2::fill_group_bitrev(m_group_bitrev.data(), N, LAYOUT.first_radix);
-      detail::fft_pow2::fill_twiddles(m_twiddles.data(), LAYOUT);
+      detail::fft_dit::fill_first_dest(m_first_dest.data(), LAYOUT);
+      detail::fft_dit::fill_twiddles(m_twiddles.data(), LAYOUT);
     }
   }
 
@@ -92,12 +92,12 @@ private:
     {
       if (!std::is_constant_evaluated())
       {
-        simd::fft_pow2(in, data, LAYOUT, m_group_bitrev.data(), m_twiddles.data(), is_inverse);
+        simd::fft_dit(in, data, LAYOUT, m_first_dest.data(), m_twiddles.data(), nullptr, is_inverse);
         return;
       }
     }
-    detail::fft_pow2::execute<detail::fft_pow2::portable_kernels>(
-        in, data, LAYOUT, m_group_bitrev.data(), m_twiddles.data(), is_inverse);
+    detail::fft_dit::execute<detail::fft_dit::portable_kernels>(
+        in, data, LAYOUT, m_first_dest.data(), m_twiddles.data(), is_inverse);
   }
 
   static constexpr auto apply_scale(std::span<std::complex<T>> data, T scale) noexcept -> void
@@ -121,7 +121,7 @@ private:
   }
 
   alignas(SIMD_ALIGN_BYTES) std::array<T, TW_SIZE> m_twiddles{};
-  std::array<uint32_t, GROUPS> m_group_bitrev{};
+  std::array<uint32_t, GROUPS> m_first_dest{};
 };
 
 } // namespace sig

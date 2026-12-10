@@ -537,23 +537,24 @@ auto avx512_nco_mix_cf32(
   phase_inout = p;
 }
 
-// Power-of-two FFT: the shared kernels of fft_pow2_simd.hpp, with 256-bit
+// Decimation-in-time FFT: the shared kernels of fft_dit_simd.hpp, with 256-bit
 // vectors. The twiddle table is laid out in groups of four columns -- one
 // 256-bit vector of interleaved complex floats -- and a 512-bit vector would
 // straddle two groups and need a gather or a second table layout. The 256-bit
 // kernels run at full speed on AVX-512 hardware, so this target uses them
 // rather than carry a layout of its own.
-using avx512_pow2 = fft_pow2_simd<avx2_fft_ops>;
+using avx512_dit = fft_dit_simd<avx2_fft_ops>;
 
-auto avx512_fft_pow2_cf32(
+auto avx512_fft_dit_cf32(
     const std::complex<float>* in,
     std::complex<float>* out,
-    const sig::detail::fft_pow2::layout_t& layout,
-    const uint32_t* group_bitrev,
+    const sig::detail::fft_dit::layout_t& layout,
+    const uint32_t* first_dest,
     const float* tw,
+    std::complex<float>* scratch,
     bool inverse) noexcept -> void
 {
-  sig::detail::fft_pow2::execute<avx512_pow2>(in, out, layout, group_bitrev, tw, inverse);
+  sig::detail::fft_dit::execute<avx512_dit>(in, out, layout, first_dest, tw, inverse, scratch);
 }
 
 // Vectorized odd-radix Stockham stage, k-major. See the AVX2 copy in
@@ -1158,7 +1159,7 @@ const target_table_t AVX512_TABLE = {
     avx512_polar_hard_decide_f32,
     avx512_polar_psum_combine_u8,
     avx512_polar_transform_u8,
-    avx512_fft_pow2_cf32,
+    avx512_fft_dit_cf32,
     avx512_fft_stockham_l1_cf32,
     avx512_polar_batch_hard_u8,
     avx512_polar_batch_llr_sum_f32,

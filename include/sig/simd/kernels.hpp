@@ -9,10 +9,10 @@
 #include "sig/core/types.hpp"
 #include "sig/simd/dispatch.hpp"
 
-namespace sig::detail::fft_pow2
+namespace sig::detail::fft_dit
 {
 struct layout_t;
-} // namespace sig::detail::fft_pow2
+} // namespace sig::detail::fft_dit
 
 namespace sig::simd
 {
@@ -118,17 +118,19 @@ auto nco_mix_or_generate(
     uint64_t phase_inc,
     float sign) noexcept -> void;
 
-// The whole power-of-two transform, unnormalized, on the active target's
-// vectors: sig::detail::fft_pow2::execute with that target's kernels. `layout`,
-// `group_bitrev` and `tw` are the tables fft_pow2.hpp builds for it; `tw` must
-// be aligned to SIMD_ALIGN_BYTES. `in == out` runs in place; otherwise they
-// must not overlap.
-auto fft_pow2(
+// The whole decimation-in-time transform (sig/fft/fft_dit.hpp), unnormalized,
+// on the active target's vectors: fft_dit::execute with that target's kernels.
+// `layout`, `first_dest` and `tw` are the tables fft_dit.hpp builds for it;
+// `tw` must be aligned to SIMD_ALIGN_BYTES. `in == out` runs in place, which
+// for a length that is not a power of two needs `scratch` of layout.n
+// elements; otherwise `in` and `out` must not overlap and `scratch` is unused.
+auto fft_dit(
     const std::complex<float>* in,
     std::complex<float>* out,
-    const sig::detail::fft_pow2::layout_t& layout,
-    const uint32_t* group_bitrev,
+    const sig::detail::fft_dit::layout_t& layout,
+    const uint32_t* first_dest,
     const float* tw,
+    std::complex<float>* scratch,
     bool inverse) noexcept -> void;
 
 // Vectorized out-of-place Stockham auto-sort butterfly pass for radix r in {2, 3, 4, 5}.

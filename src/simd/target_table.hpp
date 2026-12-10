@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include "sig/fft/fft_pow2.hpp"
+#include "sig/fft/fft_dit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -84,7 +84,7 @@ struct target_table_t
   uint32_t (*polar_hard_decide_f32)(const float* llr, uint8_t* psum, float* mag, std::size_t len) noexcept;
   void (*polar_psum_combine_u8)(const uint8_t* child, uint8_t* parent, std::size_t half, std::size_t count) noexcept;
   void (*polar_transform_u8)(uint8_t* bits, std::size_t n) noexcept;
-  void (*fft_pow2_cf32)(const std::complex<float>* in, std::complex<float>* out, const sig::detail::fft_pow2::layout_t& layout, const uint32_t* group_bitrev, const float* tw, bool inverse) noexcept;
+  void (*fft_dit_cf32)(const std::complex<float>* in, std::complex<float>* out, const sig::detail::fft_dit::layout_t& layout, const uint32_t* first_dest, const float* tw, std::complex<float>* scratch, bool inverse) noexcept;
   void (*fft_stockham_l1_cf32)(const std::complex<float>* src, std::complex<float>* dst, std::size_t radix, std::size_t next_stride, bool inverse) noexcept;
   void (*polar_batch_hard_u8)(const float* llr, uint8_t* psum, std::size_t count) noexcept;
   void (*polar_batch_llr_sum_f32)(const float* llr, std::size_t len, std::size_t batch, float* sums) noexcept;

@@ -113,30 +113,28 @@ inline constexpr std::array<std::size_t, 6> FFT_STAGE_RADICES{2, 3, 5, 7, 11, 13
 // Pick Bluestein's cyclic-convolution length M >= min_m (= 2N - 1).
 //
 // Any M >= 2N - 1 is valid -- the chirp kernel's wraparound only needs
-// M - k >= N for k < N -- so two candidates are worth weighing: the next power
-// of two, which runs on the in-place radix-4 ladder, and the smallest 5-smooth
-// length, which runs on the Stockham path. Per stage-and-point the two paths
-// measure within a few percent of each other, so the smaller M normally wins.
-// The exception is small M: while the whole transform is L1-resident the
-// power-of-two path's fused bit-reversal first pass puts it ahead, and above
-// that its in-place strides cost more than Stockham's unit-stride passes.
-//
-// Measured, AVX2, forward transform, microseconds:
-//   N = 1009: M = 2048 -> 13.9, M = 2025 -> 16.6   (power of two wins)
-//   N = 4032: M = 8192 -> 83.1, M = 8100 -> 59.2   (5-smooth wins at equal M)
-//   N = 2240: M = 8192 -> 84.9, M = 4500 -> 25.7   (5-smooth much smaller)
+// M - k >= N for k < N -- so M is the smallest length the decimation-in-time
+// path covers with its cheaper stages: divisible by four, with no prime factor
+// above 7. Per point those lengths run within a few percent of a power of two
+// (1536 points: 1.84 us against 2.4 us for 2048, AVX2), so the shortest wins,
+// and they are dense enough that M stays within a few percent of 2N - 1.
 [[nodiscard]] constexpr auto bluestein_conv_size(std::size_t min_m) noexcept -> std::size_t
 {
-  const std::size_t pow2 = next_power_of_two(min_m);
-  const std::size_t smooth = next_fast_fft_size(min_m);
-
-  // 4096 complex<float> is 32 KB, still L1-resident on the cores this was
-  // measured on; `pow2 * 20 <= smooth * 21` is "no more than 5% larger".
-  if (pow2 <= 4096 && pow2 * 20 <= smooth * 21)
+  for (std::size_t m = (min_m + 3) / 4 * 4;; m += 4)
   {
-    return pow2;
+    std::size_t rest = m / 4;
+    for (const std::size_t p : {2U, 3U, 5U, 7U})
+    {
+      while (rest % p == 0)
+      {
+        rest /= p;
+      }
+    }
+    if (rest == 1)
+    {
+      return m;
+    }
   }
-  return smooth;
 }
 
 // In-place zero-frequency centering: moves DC from bin 0 to bin floor(N/2).
