@@ -85,7 +85,8 @@ struct x86_caps_t
     caps.avx2_fma = true;
   }
   const bool zmm_os = (xcr0 & 0xE6ULL) == 0xE6ULL;
-  const uint32_t avx512_need = (1U << 16) | (1U << 17) | (1U << 30) | (1U << 31); // F | DQ | BW | VL
+  // F | DQ | BW | VL, and AVX2: the AVX-512 target also runs the 256-bit FFT kernels.
+  const uint32_t avx512_need = (1U << 5) | (1U << 16) | (1U << 17) | (1U << 30) | (1U << 31);
   if (zmm_os && fma && pclmul_sse42 && ((ebx7 & avx512_need) == avx512_need))
   {
     caps.avx512 = true;
@@ -121,7 +122,7 @@ struct x86_caps_t
       caps.avx2_fma = true;
     }
     const bool zmm_os = (xcr0 & 0xE6ULL) == 0xE6ULL;
-    const uint32_t avx512_need = (1U << 16) | (1U << 17) | (1U << 30) | (1U << 31);
+    const uint32_t avx512_need = (1U << 5) | (1U << 16) | (1U << 17) | (1U << 30) | (1U << 31);
     if (zmm_os && fma && pclmul_sse42 && ((ebx7 & avx512_need) == avx512_need))
     {
       caps.avx512 = true;
@@ -494,59 +495,17 @@ auto nco_mix_or_generate(
   }
 }
 
-auto fft_radix4_first_pass(
-    std::complex<float>* data,
-    std::size_t n,
+auto fft_pow2(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    const sig::detail::fft_pow2::layout_t& layout,
+    const uint32_t* group_bitrev,
+    const float* tw,
     bool inverse) noexcept -> void
 {
-  if (n >= 4 && data != nullptr)
+  if (in != nullptr && out != nullptr && (layout.first_radix < 4 || (group_bitrev != nullptr && tw != nullptr)))
   {
-    active_table().fft_radix4_first_cf32(data, n, inverse);
-  }
-}
-
-auto fft_radix2_stage(
-    std::complex<float>* data,
-    const std::complex<float>* twiddles,
-    std::size_t n,
-    std::size_t half_m,
-    bool inverse) noexcept -> void
-{
-  if (n >= 2 * half_m && half_m > 0 && data != nullptr && twiddles != nullptr)
-  {
-    active_table().fft_radix2_stage_cf32(data, twiddles, n, half_m, inverse);
-  }
-}
-
-auto fft_radix8_preferred() noexcept -> bool
-{
-  return active_table().fft_radix8_preferred;
-}
-
-auto fft_radix8_stage(
-    std::complex<float>* data,
-    const std::complex<float>* tw8,
-    std::size_t n,
-    std::size_t eighth_m,
-    bool inverse) noexcept -> void
-{
-  if (n >= 8 * eighth_m && eighth_m > 0 && data != nullptr && tw8 != nullptr)
-  {
-    active_table().fft_radix8_stage_cf32(data, tw8, n, eighth_m, inverse);
-  }
-}
-
-auto fft_radix4_stage(
-    std::complex<float>* data,
-    const std::complex<float>* tw1,
-    const std::complex<float>* tw2,
-    std::size_t n,
-    std::size_t quarter_m,
-    bool inverse) noexcept -> void
-{
-  if (n >= 4 * quarter_m && quarter_m > 0 && data != nullptr && tw1 != nullptr && tw2 != nullptr)
-  {
-    active_table().fft_radix4_stage_cf32(data, tw1, tw2, n, quarter_m, inverse);
+    active_table().fft_pow2_cf32(in, out, layout, group_bitrev, tw, inverse);
   }
 }
 
@@ -779,19 +738,6 @@ auto polar_batch_transform(uint8_t* bits, std::size_t n, std::size_t batch) noex
   if (n > 1 && batch > 0)
   {
     active_table().polar_batch_transform_u8(bits, n, batch);
-  }
-}
-
-auto fft_bitrev_radix4(
-    const std::complex<float>* in,
-    std::complex<float>* out,
-    const uint32_t* bitrev4,
-    std::size_t n,
-    bool inverse) noexcept -> void
-{
-  if (n >= 4)
-  {
-    active_table().fft_bitrev_radix4_cf32(in, out, bitrev4, n, inverse);
   }
 }
 

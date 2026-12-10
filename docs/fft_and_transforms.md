@@ -16,12 +16,12 @@ All FFT classes accept an optional `sig::fft_norm_e` parameter:
 
 ## Compile-time fixed-size FFT (`sig::static_fft_t<T, N>`)
 
-For power-of-two sizes known at compile time, `static_fft_t<T, N>` requires **zero heap memory** and can even execute inside `constexpr` expressions:
+For power-of-two sizes known at compile time, `static_fft_t<T, N>` requires **zero heap memory** and can even execute inside `constexpr` expressions. It runs the same algorithm, tables and SIMD kernels as a power-of-two `fft_plan_t`, so the two give the same results:
 
 ```cpp
 #include <sig/fft.hpp>
 
-// Bit-reversal and contiguous stage twiddles live in .rodata:
+// First-pass destinations and stage twiddles live in .rodata:
 constexpr sig::static_fft_t<float, 256> FFT_256;
 
 sig::static_buffer_t<std::complex<float>, 256> time_iq;
@@ -38,7 +38,7 @@ FFT_256.inverse(freq_bins.span(), time_iq.span());
 
 `fft_plan_t<T>` handles **any length $N \ge 1$**, automatically selecting the fastest exact algorithm at `configure(n)`:
 
-1. **Power-of-two ($N = 2^k$)**: fused SIMD radix-4 initial pass + register-fused SIMD `fft_radix4_stage` pairs + trailing `fft_radix2_stage` (`scratch_size() == 0`, ~434 MSPS at 1024-pt on AVX2).
+1. **Power-of-two ($N = 2^k$)**: a bit-reversing radix-4 or radix-8 first pass, then radix-8 decimation-in-time stages, with one radix-4 stage when $k$ is not a multiple of three (`scratch_size() == 0`). Twiddles are stored pre-duplicated for interleaved complex vectors, and past 16384 points the stages that fit run block by block in cache. On AVX2 a 1024-point forward transform takes ~1.1 µs (~930 MSPS); against FFTW 3.3.10 with `FFTW_MEASURE` it is within 5–8% from 64 to 2048 points and level or faster from 4096 up (11% faster at 65536, ~25% at 262144). The algorithm is in `sig/fft/fft_pow2.hpp`.
 2. **5-smooth composite ($N = 2^a 3^b 5^c$, e.g. `1200`, `1536`, `1920`, `3840` for LTE / 5G NR / 48 kHz audio)**: auto-sorting Stockham mixed-radix `{4, 5, 3, 2}` stages with planar leg twiddles and SIMD `fft_stockham_stage` (~200 MSPS at 1200-pt on AVX2).
 3. **Arbitrary prime / general $N$ (e.g. `97`, `257`, `1009`)**: exact modular-$(2N)$ Bluestein Chirp-Z convolution with SIMD chirp multiplication.
 

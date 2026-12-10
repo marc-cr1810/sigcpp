@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "simd/fft_kernels.hpp"
+#include "sig/fft/fft_pow2.hpp"
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
 #include "simd/turbo_batch_kernels.hpp"
@@ -268,55 +269,16 @@ auto scalar_nco_mix_cf32(
   scalar::nco_mix_tail(in_nullable, out, 0, n, phase_inout, phase_inc, sign);
 }
 
-auto scalar_fft_radix4_first_cf32(
-    std::complex<float>* data,
-    std::size_t n,
+// Power-of-two FFT: the portable kernels of sig/fft/fft_pow2.hpp.
+auto scalar_fft_pow2_cf32(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    const sig::detail::fft_pow2::layout_t& layout,
+    const uint32_t* group_bitrev,
+    const float* tw,
     bool inverse) noexcept -> void
 {
-  scalar::fft_radix4_first_scalar(data, n, inverse);
-}
-
-auto scalar_fft_radix2_stage_cf32(
-    std::complex<float>* data,
-    const std::complex<float>* twiddles,
-    std::size_t n,
-    std::size_t half_m,
-    bool inverse) noexcept -> void
-{
-  const std::size_t m = 2 * half_m;
-  for (std::size_t base = 0; base + m <= n; base += m)
-  {
-    scalar::fft_radix2_group_tail(data + base, data + base + half_m, twiddles, 0, half_m, inverse);
-  }
-}
-
-auto scalar_fft_radix4_stage_cf32(
-    std::complex<float>* data,
-    const std::complex<float>* tw1,
-    const std::complex<float>* tw2,
-    std::size_t n,
-    std::size_t quarter_m,
-    bool inverse) noexcept -> void
-{
-  const std::size_t step = 4 * quarter_m;
-  for (std::size_t base = 0; base + step <= n; base += step)
-  {
-    scalar::fft_radix4_group_tail(data + base, tw1, tw2, 0, quarter_m, inverse);
-  }
-}
-
-auto scalar_fft_radix8_stage_cf32(
-    std::complex<float>* data,
-    const std::complex<float>* tw8,
-    std::size_t n,
-    std::size_t eighth_m,
-    bool inverse) noexcept -> void
-{
-  const std::size_t step = 8 * eighth_m;
-  for (std::size_t base = 0; base + step <= n; base += step)
-  {
-    scalar::fft_radix8_group_tail(data + base, tw8, 0, eighth_m, inverse);
-  }
+  sig::detail::fft_pow2::execute<sig::detail::fft_pow2::portable_kernels>(in, out, layout, group_bitrev, tw, inverse);
 }
 
 auto scalar_fft_stockham_stage_cf32(
@@ -437,16 +399,6 @@ auto scalar_polar_transform_u8(uint8_t* bits, std::size_t n) noexcept -> void
   polar_transform_bytes_generic(bits, n);
 }
 
-
-auto scalar_fft_bitrev_radix4_cf32(
-    const std::complex<float>* in,
-    std::complex<float>* out,
-    const uint32_t* bitrev4,
-    std::size_t n,
-    bool inverse) noexcept -> void
-{
-  fft_bitrev_radix4_generic(in, out, bitrev4, n, inverse);
-}
 
 auto scalar_fft_stockham_l1_cf32(
     const std::complex<float>* src,
@@ -617,10 +569,6 @@ const target_table_t SCALAR_TABLE = {
     scalar_quantize_llr8_f32,
     scalar_llr8_sat_add,
     scalar_nco_mix_cf32,
-    scalar_fft_radix4_first_cf32,
-    scalar_fft_radix2_stage_cf32,
-    scalar_fft_radix4_stage_cf32,
-    scalar_fft_radix8_stage_cf32,
     scalar_fft_stockham_stage_cf32,
     scalar_viterbi_acs_i16,
     scalar_crc32_ieee,
@@ -633,7 +581,7 @@ const target_table_t SCALAR_TABLE = {
     scalar_polar_hard_decide_f32,
     scalar_polar_psum_combine_u8,
     scalar_polar_transform_u8,
-    scalar_fft_bitrev_radix4_cf32,
+    scalar_fft_pow2_cf32,
     scalar_fft_stockham_l1_cf32,
     scalar_polar_batch_hard_u8,
     scalar_polar_batch_llr_sum_f32,
@@ -647,7 +595,6 @@ const target_table_t SCALAR_TABLE = {
     scalar_fir_block_gather_cf32,
     scalar_fir_block_f32,
     scalar_resamp_arb_block_cf32,
-    false,
 };
 
 } // namespace

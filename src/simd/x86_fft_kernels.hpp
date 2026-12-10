@@ -5,6 +5,7 @@
 // Internal linkage keeps a wider copy out of narrower code paths.
 
 #include "simd/fft_kernels.hpp"
+#include "simd/fft_pow2_simd.hpp"
 
 #include <immintrin.h>
 
@@ -43,68 +44,81 @@ SIG_ALWAYS_INLINE auto transpose4x4_cf32(
   z3 = _mm256_permute2f128_pd(t1, t3, 0x31);
 }
 
-inline auto fft_bitrev_radix4_avx2(
-    const std::complex<float>* in,
-    std::complex<float>* out,
-    const uint32_t* bitrev4,
-    std::size_t n,
-    bool inverse) noexcept -> void
+// Vector operations for the power-of-two FFT kernels (fft_pow2_simd.hpp): four
+// interleaved complex values per register. The AVX-512 target uses these too;
+// target_avx512.cpp says why.
+struct avx2_fft_ops
 {
-  const std::size_t q = n / 4;
-  const __m256 rot = inverse
-                         ? _mm256_setr_ps(-0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f)
-                         : _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
+  using v = __m256;
+  static constexpr std::size_t K = 4;
 
-  std::size_t c = 0;
-  for (; c + 4 <= q; c += 4)
+  SIG_ALWAYS_INLINE static auto load(const std::complex<float>* p) noexcept -> v
   {
-    const __m256 x0 = _mm256_loadu_ps(reinterpret_cast<const float*>(in + c));
-    const __m256 x1 = _mm256_loadu_ps(reinterpret_cast<const float*>(in + c + 2 * q));
-    const __m256 x2 = _mm256_loadu_ps(reinterpret_cast<const float*>(in + c + q));
-    const __m256 x3 = _mm256_loadu_ps(reinterpret_cast<const float*>(in + c + 3 * q));
-
-    const __m256 a0 = _mm256_add_ps(x0, x1);
-    const __m256 a1 = _mm256_sub_ps(x0, x1);
-    const __m256 a2 = _mm256_add_ps(x2, x3);
-    const __m256 a3 = _mm256_sub_ps(x2, x3);
-    const __m256 t3 = _mm256_xor_ps(_mm256_permute_ps(a3, 0xB1), rot);
-
+    return _mm256_loadu_ps(reinterpret_cast<const float*>(p));
+  }
+  SIG_ALWAYS_INLINE static auto store(std::complex<float>* p, v x) noexcept -> void
+  {
+    _mm256_storeu_ps(reinterpret_cast<float*>(p), x);
+  }
+  SIG_ALWAYS_INLINE static auto load_tw(const float* p) noexcept -> v
+  {
+    return _mm256_load_ps(p);
+  }
+  SIG_ALWAYS_INLINE static auto add(v a, v b) noexcept -> v
+  {
+    return _mm256_add_ps(a, b);
+  }
+  SIG_ALWAYS_INLINE static auto sub(v a, v b) noexcept -> v
+  {
+    return _mm256_sub_ps(a, b);
+  }
+  SIG_ALWAYS_INLINE static auto scale(v a, float s) noexcept -> v
+  {
+    return _mm256_mul_ps(a, _mm256_set1_ps(s));
+  }
+  SIG_ALWAYS_INLINE static auto swap_ri(v x) noexcept -> v
+  {
+    return _mm256_permute_ps(x, 0xB1);
+  }
+  // wr and wi arrive duplicated over each (re, im) pair, so the product needs
+  // one shuffle of the data rather than three.
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto tw_mul(v x, v wr, v wi) noexcept -> v
+  {
+    const v c = _mm256_mul_ps(swap_ri(x), wi);
+    return Inv ? _mm256_fmsubadd_ps(x, wr, c) : _mm256_fmaddsub_ps(x, wr, c);
+  }
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto rot(v x) noexcept -> v
+  {
+    const v sign = Inv ? _mm256_setr_ps(-0.0F, 0.0F, -0.0F, 0.0F, -0.0F, 0.0F, -0.0F, 0.0F)
+                       : _mm256_setr_ps(0.0F, -0.0F, 0.0F, -0.0F, 0.0F, -0.0F, 0.0F, -0.0F);
+    return _mm256_xor_ps(swap_ri(x), sign);
+  }
+  // a + i b is addsub(a, swap b); a - i b is fmsubadd(1, a, swap b). Two
+  // instructions for the pair where an explicit rotation would take three.
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto pm_rot(v a, v b, v& p, v& m) noexcept -> void
+  {
+    const v s = swap_ri(b);
+    const v plus_i = _mm256_addsub_ps(a, s);
+    const v minus_i = _mm256_fmsubadd_ps(_mm256_set1_ps(1.0F), a, s);
+    p = Inv ? plus_i : minus_i;
+    m = Inv ? minus_i : plus_i;
+  }
+  SIG_ALWAYS_INLINE static auto transpose(const v* in, v* out) noexcept -> void
+  {
     __m256d z0;
     __m256d z1;
     __m256d z2;
     __m256d z3;
-    transpose4x4_cf32(
-        _mm256_add_ps(a0, a2),
-        _mm256_add_ps(a1, t3),
-        _mm256_sub_ps(a0, a2),
-        _mm256_sub_ps(a1, t3),
-        z0, z1, z2, z3);
-
-    _mm256_storeu_pd(reinterpret_cast<double*>(out + bitrev4[c + 0]), z0);
-    _mm256_storeu_pd(reinterpret_cast<double*>(out + bitrev4[c + 1]), z1);
-    _mm256_storeu_pd(reinterpret_cast<double*>(out + bitrev4[c + 2]), z2);
-    _mm256_storeu_pd(reinterpret_cast<double*>(out + bitrev4[c + 3]), z3);
+    transpose4x4_cf32(in[0], in[1], in[2], in[3], z0, z1, z2, z3);
+    out[0] = _mm256_castpd_ps(z0);
+    out[1] = _mm256_castpd_ps(z1);
+    out[2] = _mm256_castpd_ps(z2);
+    out[3] = _mm256_castpd_ps(z3);
   }
-
-  const float sgn = inverse ? 1.0f : -1.0f;
-  for (; c < q; ++c)
-  {
-    const auto x0 = in[c];
-    const auto x1 = in[c + 2 * q];
-    const auto x2 = in[c + q];
-    const auto x3 = in[c + 3 * q];
-    const auto a0 = x0 + x1;
-    const auto a1 = x0 - x1;
-    const auto a2 = x2 + x3;
-    const auto a3 = x2 - x3;
-    const std::complex<float> t3{-sgn * a3.imag(), sgn * a3.real()};
-    std::complex<float>* d = out + bitrev4[c];
-    d[0] = a0 + a2;
-    d[1] = a1 + t3;
-    d[2] = a0 - a2;
-    d[3] = a1 - t3;
-  }
-}
+};
 
 // `sub_len == 1` Stockham radix-4 stage: four unit-stride loads over `q`, one
 // transpose, and a contiguous 16-complex store per vector of groups.

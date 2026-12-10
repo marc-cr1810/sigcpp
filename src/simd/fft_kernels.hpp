@@ -20,47 +20,6 @@ namespace sig::simd::detail
 namespace
 {
 
-// Fused bit-reversal permutation and twiddle-free radix-4 first pass.
-//
-// Writing `out[i] = in[bitrev(i)]` as its own pass costs a scalar gather over
-// the whole transform before any vector work starts. Iterating the *destination*
-// group index in bit-reversed order instead makes every read sequential:
-// for `i = 4b + j` and `Q = N / 4`, `bitrev(4b + j) = bitrev2(j) * Q + c` with
-// `c = bitrev(b)`, so group `b` reads `in[c]`, `in[c + 2Q]`, `in[c + Q]`,
-// `in[c + 3Q]` - four unit-stride streams - and writes four contiguous outputs.
-//
-// `bitrev4[c]` holds the output element index `4 * bitrev(c)` for `c < N / 4`.
-// `in` and `out` must not alias.
-inline auto fft_bitrev_radix4_generic(
-    const std::complex<float>* in,
-    std::complex<float>* out,
-    const uint32_t* bitrev4,
-    std::size_t n,
-    bool inverse) noexcept -> void
-{
-  const std::size_t q = n / 4;
-  const float sgn = inverse ? 1.0f : -1.0f;
-  for (std::size_t c = 0; c < q; ++c)
-  {
-    const auto x0 = in[c];
-    const auto x1 = in[c + 2 * q];
-    const auto x2 = in[c + q];
-    const auto x3 = in[c + 3 * q];
-
-    const auto a0 = x0 + x1;
-    const auto a1 = x0 - x1;
-    const auto a2 = x2 + x3;
-    const auto a3 = x2 - x3;
-    const std::complex<float> t3{-sgn * a3.imag(), sgn * a3.real()};
-
-    std::complex<float>* d = out + bitrev4[c];
-    d[0] = a0 + a2;
-    d[1] = a1 + t3;
-    d[2] = a0 - a2;
-    d[3] = a1 - t3;
-  }
-}
-
 // `sub_len == 1` stage for an odd radix: unity twiddles, contiguous outputs.
 // Out of line for the same reason as `fft_stockham_odd_tail`.
 template <std::size_t P>

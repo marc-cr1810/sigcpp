@@ -129,11 +129,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i[3-6]86)$")
       list(APPEND SIGCPP_TARGET_DEFS SIG_HAVE_AVX2=1)
     endif()
 
-    check_cxx_compiler_flag("-mavx512f -mavx512bw -mavx512dq -mavx512vl -msse4.2 -mpclmul" SIG_COMPILER_HAS_AVX512)
+    check_cxx_compiler_flag("-mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma -msse4.2 -mpclmul" SIG_COMPILER_HAS_AVX512)
     if(SIG_COMPILER_HAS_AVX512)
       list(APPEND SIGCPP_SOURCES src/simd/target_avx512.cpp)
       set_source_files_properties(src/simd/target_avx512.cpp PROPERTIES
-        COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-msse4.2;-mpclmul")
+        COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mfma;-msse4.2;-mpclmul")
       list(APPEND SIGCPP_TARGET_DEFS SIG_HAVE_AVX512=1)
     endif()
   endif()

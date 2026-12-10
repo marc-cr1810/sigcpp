@@ -16,6 +16,7 @@
 #include "sig/core/error.hpp"
 #include "sig/core/math.hpp"
 #include "sig/core/types.hpp"
+#include "sig/fft/fft_pow2.hpp"
 #include "sig/fft/fft_util.hpp"
 #include "sig/simd/kernels.hpp"
 
@@ -27,9 +28,10 @@ namespace sig
 // Arbitrary-length complex FFT plan without global state or planner locks.
 //
 // Three specialized execution strategies are selected automatically at construction:
-// 1. Power-of-two (N = 2^k): fused radix-4 initial pass + SIMD contiguous-twiddle
-//    radix-2 stages. Requires 0 scratch elements, so even `const fft_plan_t<T>`
-//    runs concurrently across threads with no external workspace.
+// 1. Power-of-two (N = 2^k): a bit-reversing radix-4 or radix-8 first pass,
+//    then radix-8 decimation-in-time stages (sig/fft/fft_pow2.hpp). Requires 0
+//    scratch elements, so even `const fft_plan_t<T>` runs concurrently across
+//    threads with no external workspace.
 // 2. 5-smooth composite (N = 2^a * 3^b * 5^c, e.g. 1200, 1536, 1920, 3840):
 //    auto-sorting Stockham mixed-radix {4, 2, 3, 5} stages with unit-stride inner
 //    loops and zero irregular scatter.
@@ -225,9 +227,6 @@ public:
   }
 
 private:
-  // Block size for block-major staging: large enough that several radix-4 stages
-  // fit inside it, small enough to stay in the mid-level cache.
-  static constexpr std::size_t BLOCK_ELEMS = 16384;
 
   enum class mode_e : uint8_t
   {
@@ -252,93 +251,20 @@ private:
   {
     m_mode = mode_e::pow2;
     m_scratch_needed = 0;
-    if (!m_bitrev.resize(n) || !m_twiddles.resize(n - 1) || !m_bitrev4.resize(std::max<std::size_t>(1, n / 4)))
+    // The first pass's destination table is 32-bit: every entry is below n.
+    if (static_cast<uint64_t>(n) > (uint64_t{1} << 32))
+    {
+      return std::unexpected(error_e::invalid_size);
+    }
+    m_pow2 = detail::fft_pow2::make_layout(n);
+    const std::size_t groups = n / m_pow2.first_radix;
+    if (!m_group_bitrev.resize(std::max<std::size_t>(1, groups)) ||
+        !m_tw_pow2.resize(std::max<std::size_t>(1, m_pow2.tw_size)))
     {
       return std::unexpected(error_e::out_of_memory);
     }
-
-    unsigned bits = 0;
-    while ((std::size_t{1} << bits) < n)
-    {
-      ++bits;
-    }
-    for (std::size_t i = 0; i < n; ++i)
-    {
-      std::size_t x = i;
-      std::size_t r = 0;
-      for (unsigned b = 0; b < bits; ++b)
-      {
-        r = (r << 1) | (x & 1U);
-        x >>= 1;
-      }
-      m_bitrev[i] = static_cast<uint32_t>(r);
-    }
-
-    // Destination-group table for the fused bit-reversal / radix-4 first pass:
-    // group `c` of the permuted input lands at output element `4 * bitrev(c)`,
-    // and `bitrev_{bits}(4c) == bitrev_{bits - 2}(c)`.
-    for (std::size_t c = 0; c < n / 4; ++c)
-    {
-      m_bitrev4[c] = 4 * m_bitrev[4 * c];
-    }
-
-    std::size_t offset = 0;
-    for (std::size_t half_m = 1; half_m < n; half_m <<= 1)
-    {
-      const double step = -PI<double> / static_cast<double>(half_m);
-      for (std::size_t j = 0; j < half_m; ++j)
-      {
-        const auto sc = cx::sincos_double(step * static_cast<double>(j));
-        m_twiddles[offset + j] = {static_cast<T>(sc.cos), static_cast<T>(sc.sin)};
-      }
-      offset += half_m;
-    }
-
-    // A length whose log2 is odd used to finish with a radix-2 stage: a full
-    // sweep of the array for only a factor of two, which is why N = 512 cost
-    // 3.1x N = 256 for twice the work. Build a radix-8 table so the last three
-    // factors of two become one pass instead of two.
-    //
-    // Below 32 there is nothing to fold -- the fused first pass already
-    // produces length-4 sub-transforms, so N = 8 has only the one factor of two
-    // left -- and those lengths keep the radix-2 tail.
-    // Asked once here, not per transform: the query is a cross-translation-unit
-    // call through the dispatch table, and at N = 32 paying it on every
-    // forward() cost more than the stage saves -- it showed up as a 7 to 9%
-    // loss across every affected length. Changing the active arch after
-    // configure therefore keeps this choice, which is safe because both stage
-    // chains are correct and only their speed differs.
-    m_radix8_len = 0;
-    if ((bits % 2U) == 1U && n >= 32 && simd::fft_radix8_preferred())
-    {
-      const std::size_t eighth = n / 8;
-      if (!m_tw8.resize(7 * eighth))
-      {
-        return std::unexpected(error_e::out_of_memory);
-      }
-      // The seven rows are the twiddles three successive radix-2 stages at
-      // half_m = L, 2L and 4L would use, with w = exp(-2*pi*i/n) and L = n/8:
-      // w^(4j); w^(2j) and w^(2L+2j); w^j, w^(L+j), w^(2L+j) and w^(3L+j).
-      // See fft_radix8_group_tail for why these and not w^(k*j).
-      const std::array<std::size_t, 7> row_mul{4, 2, 2, 1, 1, 1, 1};
-      const std::array<std::size_t, 7> row_add{0, 0, 2 * eighth, 0, eighth, 2 * eighth, 3 * eighth};
-      for (std::size_t row = 0; row < 7; ++row)
-      {
-        for (std::size_t j = 0; j < eighth; ++j)
-        {
-          // Reduced modulo n so the phase argument stays small, the same reason
-          // the Bluestein chirp reduces k^2 modulo 2N.
-          const uint64_t e = (static_cast<uint64_t>(row_mul[row]) * static_cast<uint64_t>(j) +
-                              static_cast<uint64_t>(row_add[row])) %
-                             static_cast<uint64_t>(n);
-          const double angle = -2.0 * PI<double> * static_cast<double>(e) / static_cast<double>(n);
-          const auto sc = cx::sincos_double(angle);
-          m_tw8[row * eighth + j] = {static_cast<T>(sc.cos), static_cast<T>(sc.sin)};
-        }
-      }
-      m_radix8_len = eighth;
-    }
-
+    detail::fft_pow2::fill_group_bitrev(m_group_bitrev.data(), n, m_pow2.first_radix);
+    detail::fft_pow2::fill_twiddles(m_tw_pow2.data(), m_pow2);
     m_valid = true;
     return {};
   }
@@ -608,153 +534,12 @@ private:
   {
     if constexpr (std::is_same_v<T, float>)
     {
-      // Out-of-place: fuse the reorder into the twiddle-free radix-4 pass so no
-      // scalar gather pass runs over the transform at all.
-      if (m_n >= 4 && in.data() != out.data())
-      {
-        simd::fft_bitrev_radix4(in.data(), out.data(), m_bitrev4.data(), m_n, is_inverse);
-        exec_pow2_stages(out, is_inverse);
-        return;
-      }
-    }
-
-    if (in.data() == out.data())
-    {
-      for (std::size_t i = 0; i < m_n; ++i)
-      {
-        const std::size_t r = m_bitrev[i];
-        if (i < r)
-        {
-          std::swap(out[i], out[r]);
-        }
-      }
+      simd::fft_pow2(in.data(), out.data(), m_pow2, m_group_bitrev.data(), m_tw_pow2.data(), is_inverse);
     }
     else
     {
-      for (std::size_t i = 0; i < m_n; ++i)
-      {
-        out[i] = in[m_bitrev[i]];
-      }
-    }
-
-    if constexpr (std::is_same_v<T, float>)
-    {
-      if (m_n >= 4)
-      {
-        simd::fft_radix4_first_pass(out.data(), m_n, is_inverse);
-        exec_pow2_stages(out, is_inverse);
-        return;
-      }
-    }
-
-    std::size_t offset = 0;
-    for (std::size_t half_m = 1; half_m < m_n; half_m <<= 1)
-    {
-      const std::size_t m = half_m << 1;
-      for (std::size_t base = 0; base < m_n; base += m)
-      {
-        for (std::size_t j = 0; j < half_m; ++j)
-        {
-          const auto u = out[base + j];
-          const auto v = out[base + half_m + j];
-          const auto w = m_twiddles[offset + j];
-          const std::complex<T> t = !is_inverse
-                                        ? std::complex<T>{v.real() * w.real() - v.imag() * w.imag(),
-                                                          v.real() * w.imag() + v.imag() * w.real()}
-                                        : std::complex<T>{v.real() * w.real() + v.imag() * w.imag(),
-                                                          v.imag() * w.real() - v.real() * w.imag()};
-          out[base + j] = u + t;
-          out[base + half_m + j] = u - t;
-        }
-      }
-      offset += half_m;
-    }
-  }
-
-  // Radix-4 (plus a trailing radix-2 when log2(N) is odd) stages after the first
-  // twiddle-free pass has already placed the data in natural order.
-  //
-  // Every stage whose butterfly groups fit inside one cache-resident block is run
-  // block-major: a block is loaded once and pushed through all of them, instead of
-  // streaming the whole transform once per stage. Past L1 that is what the flat
-  // ladder is limited by - it reads and writes N complex per stage - so folding
-  // the near stages into a single pass cuts total traffic by close to half on
-  // multi-megabyte transforms. The twiddle slices depend only on the stage, not
-  // on the block, so no extra tables are needed.
-  auto exec_pow2_stages(std::span<std::complex<T>> out, bool is_inverse) const noexcept -> void
-  {
-    std::size_t offset = 3;
-    std::size_t half_m = 4;
-
-    const std::size_t block = std::min(m_n, BLOCK_ELEMS);
-    if (block < m_n && 16 * 4 <= block)
-    {
-      for (std::size_t base = 0; base < m_n; base += block)
-      {
-        std::size_t off = offset;
-        std::size_t hm = half_m;
-        while (4 * hm <= block)
-        {
-          simd::fft_radix4_stage(
-              out.data() + base,
-              m_twiddles.data() + off,
-              m_twiddles.data() + off + hm,
-              block,
-              hm,
-              is_inverse);
-          off += 3 * hm;
-          hm <<= 2;
-        }
-      }
-      while (4 * half_m <= block)
-      {
-        offset += 3 * half_m;
-        half_m <<= 2;
-      }
-    }
-
-    // With a radix-8 final stage the ladder stops one factor of 4 short, so the
-    // last factor of 8 is a single pass rather than a radix-4 plus a radix-2.
-    const std::size_t radix4_limit = m_radix8_len != 0 ? m_n / 8 : m_n;
-    while (4 * half_m <= radix4_limit)
-    {
-      simd::fft_radix4_stage(
-          out.data(),
-          m_twiddles.data() + offset,
-          m_twiddles.data() + offset + half_m,
-          m_n,
-          half_m,
-          is_inverse);
-      offset += 3 * half_m;
-      half_m <<= 2;
-    }
-    // The radix-8 stage is taken only when the ladder actually landed on n/8.
-    // Checking rather than assuming means an unexpected stage chain -- from the
-    // block-major staging above, say -- falls back to the radix-2 tail and
-    // stays correct instead of transforming the wrong length.
-    if (m_radix8_len == half_m && 8 * half_m == m_n)
-    {
-      simd::fft_radix8_stage(out.data(), m_tw8.data(), m_n, half_m, is_inverse);
-    }
-    else if (half_m < m_n)
-    {
-      // Measured opportunity, not yet taken: this trailing radix-2 stage is a
-      // full pass over the array that buys only a factor of two, and it is why
-      // every length with an odd log2 sits below its neighbours.
-      //
-      //   N        256     512    1024    2048    4096
-      //   passes     4       5       5       6       6
-      //   ns/point 1.263   1.961   1.463   1.648   2.071
-      //
-      // N = 512 spends five passes on 512 points where N = 1024 spends five on
-      // 1024, so it costs 3.1x N = 256 for 2x the work. The stage itself is not
-      // the problem -- it is fully vectorized on every ISA -- the position is: a
-      // radix-8 final stage would fold this and the preceding radix-4 into one
-      // pass, taking N = 512 from five passes to four, worth about 1.25x on
-      // half of all power-of-two lengths. That needs a new kernel in each of
-      // the five target files and a seven-table twiddle layout, so it is
-      // deliberately left here rather than half-done.
-      simd::fft_radix2_stage(out.data(), m_twiddles.data() + offset, m_n, half_m, is_inverse);
+      detail::fft_pow2::execute<detail::fft_pow2::portable_kernels>(
+          in.data(), out.data(), m_pow2, m_group_bitrev.data(), m_tw_pow2.data(), is_inverse);
     }
   }
 
@@ -1097,13 +882,15 @@ private:
   mode_e m_mode = mode_e::trivial;
   bool m_valid = false;
 
-  aligned_buffer_t<uint32_t> m_bitrev;
-  aligned_buffer_t<uint32_t> m_bitrev4;
+  // Power-of-two plan: stage layout, first-pass destinations, stage twiddles.
+  detail::fft_pow2::layout_t m_pow2{};
+  aligned_buffer_t<uint32_t> m_group_bitrev;
+  aligned_buffer_t<T> m_tw_pow2;
+
+  // Stockham plan.
   aligned_buffer_t<std::complex<T>> m_twiddles;
 
   std::array<stockham_stage_t, 32> m_stages{};
-  aligned_buffer_t<std::complex<T>> m_tw8;
-  std::size_t m_radix8_len = 0;
   std::size_t m_stage_count = 0;
 
   std::size_t m_bluestein_m = 0;

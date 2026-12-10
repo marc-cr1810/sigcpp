@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "sig/fft/fft_pow2.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -51,10 +53,6 @@ struct target_table_t
   void (*llr8_sat_add)(const llr8_t* a, const llr8_t* b, llr8_t* out, std::size_t n) noexcept;
 
   void (*nco_mix_cf32)(const std::complex<float>* in_nullable, std::complex<float>* out, std::size_t n, uint64_t& phase_inout, uint64_t phase_inc, float sign) noexcept;
-  void (*fft_radix4_first_cf32)(std::complex<float>* data, std::size_t n, bool inverse) noexcept;
-  void (*fft_radix2_stage_cf32)(std::complex<float>* data, const std::complex<float>* twiddles, std::size_t n, std::size_t half_m, bool inverse) noexcept;
-  void (*fft_radix4_stage_cf32)(std::complex<float>* data, const std::complex<float>* tw1, const std::complex<float>* tw2, std::size_t n, std::size_t quarter_m, bool inverse) noexcept;
-  void (*fft_radix8_stage_cf32)(std::complex<float>* data, const std::complex<float>* tw8, std::size_t n, std::size_t eighth_m, bool inverse) noexcept;
   void (*fft_stockham_stage_cf32)(const std::complex<float>* src, std::complex<float>* dst, const std::complex<float>* twiddles, std::size_t radix, std::size_t sub_len, std::size_t next_stride, bool inverse) noexcept;
   void (*viterbi_acs_i16)(
       const int16_t* prev_metrics,
@@ -86,7 +84,7 @@ struct target_table_t
   uint32_t (*polar_hard_decide_f32)(const float* llr, uint8_t* psum, float* mag, std::size_t len) noexcept;
   void (*polar_psum_combine_u8)(const uint8_t* child, uint8_t* parent, std::size_t half, std::size_t count) noexcept;
   void (*polar_transform_u8)(uint8_t* bits, std::size_t n) noexcept;
-  void (*fft_bitrev_radix4_cf32)(const std::complex<float>* in, std::complex<float>* out, const uint32_t* bitrev4, std::size_t n, bool inverse) noexcept;
+  void (*fft_pow2_cf32)(const std::complex<float>* in, std::complex<float>* out, const sig::detail::fft_pow2::layout_t& layout, const uint32_t* group_bitrev, const float* tw, bool inverse) noexcept;
   void (*fft_stockham_l1_cf32)(const std::complex<float>* src, std::complex<float>* dst, std::size_t radix, std::size_t next_stride, bool inverse) noexcept;
   void (*polar_batch_hard_u8)(const float* llr, uint8_t* psum, std::size_t count) noexcept;
   void (*polar_batch_llr_sum_f32)(const float* llr, std::size_t len, std::size_t batch, float* sums) noexcept;
@@ -103,24 +101,6 @@ struct target_table_t
 
   void (*resamp_arb_block_cf32)(const std::complex<float>* in, const float* bank_rev, const float* diff_rev, const uint32_t* pos, const uint32_t* arm, const float* frac, std::size_t count, std::size_t taps, bool interpolated, std::complex<float>* out) noexcept;
 
-  // Whether this target's radix-8 stage beats the radix-4 plus radix-2 pair it
-  // would replace. Measured, not assumed, and it does not go the same way
-  // everywhere: folding three factors of two into one pass saves a sweep of the
-  // array but needs eight live complex values and seven twiddle rows, which a
-  // vector target absorbs and a scalar one does not.
-  //
-  //   N              32     128     512    2048
-  //   scalar       0.82x   0.85x   0.89x   0.91x   -> radix-2 tail kept
-  //   sse41        1.13x   1.04x   1.02x   1.01x
-  //   avx2         1.33x   1.12x   1.07x   1.04x
-  //
-  // Both stage chains are correct and produce identical results, so this only
-  // selects the faster one and may differ per target or change at runtime with
-  // the active arch. neon64 has no vectorized radix-8 yet and so keeps its
-  // vectorized radix-2 tail rather than falling back to the scalar butterfly,
-  // which would be a regression; writing that kernel is what flipping its flag
-  // waits on.
-  bool fft_radix8_preferred;
 };
 
 auto get_scalar_table() noexcept -> const target_table_t&;
@@ -210,69 +190,6 @@ SIG_ALWAYS_INLINE auto nco_mix_tail(
   }
 }
 
-SIG_ALWAYS_INLINE auto fft_radix4_first_scalar(
-    std::complex<float>* data,
-    std::size_t n,
-    bool inverse) noexcept -> void
-{
-  const float sgn = inverse ? 1.0f : -1.0f;
-  for (std::size_t base = 0; base + 4 <= n; base += 4)
-  {
-    const auto x0 = data[base + 0];
-    const auto x1 = data[base + 1];
-    const auto x2 = data[base + 2];
-    const auto x3 = data[base + 3];
-
-    const auto a0 = x0 + x1;
-    const auto a1 = x0 - x1;
-    const auto a2 = x2 + x3;
-    const auto a3 = x2 - x3;
-    // t3 = a3 * exp(sgn * j * pi/2): (-j)*a3 = {im, -re}; (+j)*a3 = {-im, +re}.
-    const std::complex<float> t3{-sgn * a3.imag(), sgn * a3.real()};
-
-    data[base + 0] = a0 + a2;
-    data[base + 1] = a1 + t3;
-    data[base + 2] = a0 - a2;
-    data[base + 3] = a1 - t3;
-  }
-}
-
-SIG_ALWAYS_INLINE auto fft_radix2_group_tail(
-    std::complex<float>* u_ptr,
-    std::complex<float>* v_ptr,
-    const std::complex<float>* tw_ptr,
-    std::size_t start,
-    std::size_t half_m,
-    bool inverse) noexcept -> void
-{
-  if (!inverse)
-  {
-    for (std::size_t j = start; j < half_m; ++j)
-    {
-      const auto u = u_ptr[j];
-      const auto v = v_ptr[j];
-      const auto w = tw_ptr[j];
-      const std::complex<float> t{v.real() * w.real() - v.imag() * w.imag(),
-                                  v.real() * w.imag() + v.imag() * w.real()};
-      u_ptr[j] = u + t;
-      v_ptr[j] = u - t;
-    }
-  }
-  else
-  {
-    for (std::size_t j = start; j < half_m; ++j)
-    {
-      const auto u = u_ptr[j];
-      const auto v = v_ptr[j];
-      const auto w = tw_ptr[j];
-      const std::complex<float> t{v.real() * w.real() + v.imag() * w.imag(),
-                                  v.imag() * w.real() - v.real() * w.imag()};
-      u_ptr[j] = u + t;
-      v_ptr[j] = u - t;
-    }
-  }
-}
-
 SIG_ALWAYS_INLINE constexpr auto sat_add_i16(int16_t a, int16_t b) noexcept -> int16_t
 {
   const int32_t s = static_cast<int32_t>(a) + static_cast<int32_t>(b);
@@ -353,146 +270,6 @@ SIG_ALWAYS_INLINE auto tw_mul_cf32(std::complex<float> v, std::complex<float> w,
     return {v.real() * w.real() - v.imag() * w.imag(), v.real() * w.imag() + v.imag() * w.real()};
   }
   return {v.real() * w.real() + v.imag() * w.imag(), v.imag() * w.real() - v.real() * w.imag()};
-}
-
-SIG_ALWAYS_INLINE auto fft_radix4_group_tail(
-    std::complex<float>* base_ptr,
-    const std::complex<float>* tw1,
-    const std::complex<float>* tw2,
-    std::size_t start,
-    std::size_t quarter_m,
-    bool inverse) noexcept -> void
-{
-  auto* p0 = base_ptr;
-  auto* p1 = base_ptr + quarter_m;
-  auto* p2 = base_ptr + 2 * quarter_m;
-  auto* p3 = base_ptr + 3 * quarter_m;
-  const auto* tw2_b = tw2 + quarter_m;
-
-  for (std::size_t j = start; j < quarter_m; ++j)
-  {
-    const auto x0 = p0[j];
-    const auto x1 = p1[j];
-    const auto x2 = p2[j];
-    const auto x3 = p3[j];
-    const auto w1 = tw1[j];
-
-    const auto t0 = tw_mul_cf32(x1, w1, inverse);
-    const auto t1 = tw_mul_cf32(x3, w1, inverse);
-
-    const auto u0 = x0 + t0;
-    const auto u1 = x0 - t0;
-    const auto u2 = x2 + t1;
-    const auto u3 = x2 - t1;
-
-    const auto t2 = tw_mul_cf32(u2, tw2[j], inverse);
-    const auto t3 = tw_mul_cf32(u3, tw2_b[j], inverse);
-
-    p0[j] = u0 + t2;
-    p2[j] = u0 - t2;
-    p1[j] = u1 + t3;
-    p3[j] = u1 - t3;
-  }
-}
-
-// Radix-8 stage butterfly: three fused radix-2 levels.
-//
-// This exists to remove a memory pass, not to save arithmetic. A length whose
-// log2 is odd used to finish with a radix-2 stage -- a full sweep of the array
-// that buys only a factor of two, which is why N = 512 cost 3.1x N = 256 for
-// twice the work. Folding that factor of two into the preceding radix-4 makes
-// one radix-8 pass where there were two.
-//
-// The structure follows `fft_radix4_group_tail`, which is itself two radix-2
-// levels fused: the data is in bit-reversed order, so the legs are not a
-// natural-order 8-point DFT and cannot be treated as one. Levels combine legs
-// at distance 1, then 2, then 4, with exactly the twiddles three successive
-// `fft_radix2_stage` calls at half_m = L, 2L and 4L would use -- which is what
-// makes this a fusion of known-correct steps rather than a new derivation.
-//
-// `tw8` holds seven contiguous rows of `eighth_m` entries, with w =
-// exp(-2*pi*i/(8 * eighth_m)) and L = eighth_m:
-//
-//   row 0: w^(4j)       level 1, every pair
-//   row 1: w^(2j)       level 2, legs 0-2 and 4-6
-//   row 2: w^(2L + 2j)  level 2, legs 1-3 and 5-7
-//   row 3: w^j          level 3, legs 0-4
-//   row 4: w^(L + j)    level 3, legs 1-5
-//   row 5: w^(2L + j)   level 3, legs 2-6
-//   row 6: w^(3L + j)   level 3, legs 3-7
-SIG_ALWAYS_INLINE auto fft_radix8_group_tail(
-    std::complex<float>* base_ptr,
-    const std::complex<float>* tw8,
-    std::size_t start,
-    std::size_t eighth_m,
-    bool inverse) noexcept -> void
-{
-  const std::size_t l = eighth_m;
-  const auto* w_l1 = tw8;
-  const auto* w_l2a = tw8 + l;
-  const auto* w_l2b = tw8 + 2 * l;
-  const auto* w_l3a = tw8 + 3 * l;
-  const auto* w_l3b = tw8 + 4 * l;
-  const auto* w_l3c = tw8 + 5 * l;
-  const auto* w_l3d = tw8 + 6 * l;
-
-  for (std::size_t j = start; j < l; ++j)
-  {
-    const auto x0 = base_ptr[j];
-    const auto x1 = base_ptr[l + j];
-    const auto x2 = base_ptr[2 * l + j];
-    const auto x3 = base_ptr[3 * l + j];
-    const auto x4 = base_ptr[4 * l + j];
-    const auto x5 = base_ptr[5 * l + j];
-    const auto x6 = base_ptr[6 * l + j];
-    const auto x7 = base_ptr[7 * l + j];
-
-    // Level 1: distance 1, one twiddle row shared by all four pairs.
-    const auto t1 = w_l1[j];
-    const auto p1 = tw_mul_cf32(x1, t1, inverse);
-    const auto p3 = tw_mul_cf32(x3, t1, inverse);
-    const auto p5 = tw_mul_cf32(x5, t1, inverse);
-    const auto p7 = tw_mul_cf32(x7, t1, inverse);
-    const auto a0 = x0 + p1;
-    const auto a1 = x0 - p1;
-    const auto a2 = x2 + p3;
-    const auto a3 = x2 - p3;
-    const auto a4 = x4 + p5;
-    const auto a5 = x4 - p5;
-    const auto a6 = x6 + p7;
-    const auto a7 = x6 - p7;
-
-    // Level 2: distance 2.
-    const auto t2a = w_l2a[j];
-    const auto t2b = w_l2b[j];
-    const auto q2 = tw_mul_cf32(a2, t2a, inverse);
-    const auto q3 = tw_mul_cf32(a3, t2b, inverse);
-    const auto q6 = tw_mul_cf32(a6, t2a, inverse);
-    const auto q7 = tw_mul_cf32(a7, t2b, inverse);
-    const auto b0 = a0 + q2;
-    const auto b2 = a0 - q2;
-    const auto b1 = a1 + q3;
-    const auto b3 = a1 - q3;
-    const auto b4 = a4 + q6;
-    const auto b6 = a4 - q6;
-    const auto b5 = a5 + q7;
-    const auto b7 = a5 - q7;
-
-    // Level 3: distance 4.
-    const auto r4 = tw_mul_cf32(b4, w_l3a[j], inverse);
-    const auto r5 = tw_mul_cf32(b5, w_l3b[j], inverse);
-    const auto r6 = tw_mul_cf32(b6, w_l3c[j], inverse);
-    const auto r7 = tw_mul_cf32(b7, w_l3d[j], inverse);
-
-    base_ptr[j] = b0 + r4;
-    base_ptr[l + j] = b1 + r5;
-    base_ptr[2 * l + j] = b2 + r6;
-    base_ptr[3 * l + j] = b3 + r7;
-    base_ptr[4 * l + j] = b0 - r4;
-    base_ptr[5 * l + j] = b1 - r5;
-    base_ptr[6 * l + j] = b2 - r6;
-    base_ptr[7 * l + j] = b3 - r7;
-  }
 }
 
 // Cos/sin of 2*pi*m/P for m = 1 .. (P-1)/2, the only trig an odd-radix

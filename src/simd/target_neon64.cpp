@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "simd/fft_kernels.hpp"
+#include "simd/fft_pow2_simd.hpp"
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
 #include "simd/turbo_batch_kernels.hpp"
@@ -516,87 +517,88 @@ auto neon64_nco_mix_cf32(
   phase_inout = p;
 }
 
-auto neon64_fft_radix4_first_cf32(
-    std::complex<float>* data,
-    std::size_t n,
-    bool inverse) noexcept -> void
+// Vector operations for the power-of-two FFT kernels (fft_pow2_simd.hpp): two
+// interleaved complex values per register.
+struct neon64_fft_ops
 {
-  scalar::fft_radix4_first_scalar(data, n, inverse);
-}
+  using v = float32x4_t;
+  static constexpr std::size_t K = 2;
 
-auto neon64_fft_radix2_stage_cf32(
-    std::complex<float>* data,
-    const std::complex<float>* twiddles,
-    std::size_t n,
-    std::size_t half_m,
-    bool inverse) noexcept -> void
-{
-  const std::size_t m = 2 * half_m;
-  const auto* pw = reinterpret_cast<const float*>(twiddles);
-  for (std::size_t base = 0; base + m <= n; base += m)
+  SIG_ALWAYS_INLINE static auto load(const std::complex<float>* p) noexcept -> v
   {
-    auto* u_ptr = data + base;
-    auto* v_ptr = data + base + half_m;
-    auto* pu = reinterpret_cast<float*>(u_ptr);
-    auto* pv = reinterpret_cast<float*>(v_ptr);
-    std::size_t j = 0;
-    for (; j + 4 <= half_m; j += 4)
-    {
-      const float32x4x2_t vu = vld2q_f32(pu + 2 * j);
-      const float32x4x2_t vv = vld2q_f32(pv + 2 * j);
-      const float32x4x2_t vw = vld2q_f32(pw + 2 * j);
-      float32x4_t tr;
-      float32x4_t ti;
-      if (!inverse)
-      {
-        tr = vfmsq_f32(vmulq_f32(vv.val[0], vw.val[0]), vv.val[1], vw.val[1]);
-        ti = vfmaq_f32(vmulq_f32(vv.val[0], vw.val[1]), vv.val[1], vw.val[0]);
-      }
-      else
-      {
-        tr = vfmaq_f32(vmulq_f32(vv.val[0], vw.val[0]), vv.val[1], vw.val[1]);
-        ti = vfmsq_f32(vmulq_f32(vv.val[1], vw.val[0]), vv.val[0], vw.val[1]);
-      }
-      float32x4x2_t out_u;
-      float32x4x2_t out_v;
-      out_u.val[0] = vaddq_f32(vu.val[0], tr);
-      out_u.val[1] = vaddq_f32(vu.val[1], ti);
-      out_v.val[0] = vsubq_f32(vu.val[0], tr);
-      out_v.val[1] = vsubq_f32(vu.val[1], ti);
-      vst2q_f32(pu + 2 * j, out_u);
-      vst2q_f32(pv + 2 * j, out_v);
-    }
-    scalar::fft_radix2_group_tail(u_ptr, v_ptr, twiddles, j, half_m, inverse);
+    return vld1q_f32(reinterpret_cast<const float*>(p));
   }
-}
+  SIG_ALWAYS_INLINE static auto store(std::complex<float>* p, v x) noexcept -> void
+  {
+    vst1q_f32(reinterpret_cast<float*>(p), x);
+  }
+  SIG_ALWAYS_INLINE static auto load_tw(const float* p) noexcept -> v
+  {
+    return vld1q_f32(p);
+  }
+  SIG_ALWAYS_INLINE static auto add(v a, v b) noexcept -> v
+  {
+    return vaddq_f32(a, b);
+  }
+  SIG_ALWAYS_INLINE static auto sub(v a, v b) noexcept -> v
+  {
+    return vsubq_f32(a, b);
+  }
+  SIG_ALWAYS_INLINE static auto scale(v a, float s) noexcept -> v
+  {
+    return vmulq_n_f32(a, s);
+  }
+  SIG_ALWAYS_INLINE static auto swap_ri(v x) noexcept -> v
+  {
+    return vrev64q_f32(x);
+  }
+  // Sign flip of the real (even) or imaginary (odd) lanes.
+  SIG_ALWAYS_INLINE static auto flip_re(v x) noexcept -> v
+  {
+    return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(x), vreinterpretq_u32_u64(vdupq_n_u64(0x80000000ULL))));
+  }
+  SIG_ALWAYS_INLINE static auto flip_im(v x) noexcept -> v
+  {
+    return vreinterpretq_f32_u32(
+        veorq_u32(vreinterpretq_u32_f32(x), vreinterpretq_u32_u64(vdupq_n_u64(0x8000000000000000ULL))));
+  }
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto tw_mul(v x, v wr, v wi) noexcept -> v
+  {
+    const v c = vmulq_f32(swap_ri(x), wi);
+    return vfmaq_f32(Inv ? flip_im(c) : flip_re(c), x, wr);
+  }
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto rot(v x) noexcept -> v
+  {
+    return Inv ? flip_re(swap_ri(x)) : flip_im(swap_ri(x));
+  }
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto pm_rot(v a, v b, v& p, v& m) noexcept -> void
+  {
+    const v r = rot<Inv>(b);
+    p = vaddq_f32(a, r);
+    m = vsubq_f32(a, r);
+  }
+  SIG_ALWAYS_INLINE static auto transpose(const v* in, v* out) noexcept -> void
+  {
+    out[0] = vcombine_f32(vget_low_f32(in[0]), vget_low_f32(in[1]));
+    out[1] = vcombine_f32(vget_high_f32(in[0]), vget_high_f32(in[1]));
+  }
+};
 
-auto neon64_fft_radix8_stage_cf32(
-    std::complex<float>* data,
-    const std::complex<float>* tw8,
-    std::size_t n,
-    std::size_t eighth_m,
-    bool inverse) noexcept -> void
-{
-  const std::size_t step = 8 * eighth_m;
-  for (std::size_t base = 0; base + step <= n; base += step)
-  {
-    scalar::fft_radix8_group_tail(data + base, tw8, 0, eighth_m, inverse);
-  }
-}
+// Power-of-two FFT: the shared kernels of fft_pow2_simd.hpp on this target.
+using neon64_pow2 = fft_pow2_simd<neon64_fft_ops>;
 
-auto neon64_fft_radix4_stage_cf32(
-    std::complex<float>* data,
-    const std::complex<float>* tw1,
-    const std::complex<float>* tw2,
-    std::size_t n,
-    std::size_t quarter_m,
+auto neon64_fft_pow2_cf32(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    const sig::detail::fft_pow2::layout_t& layout,
+    const uint32_t* group_bitrev,
+    const float* tw,
     bool inverse) noexcept -> void
 {
-  const std::size_t step = 4 * quarter_m;
-  for (std::size_t base = 0; base + step <= n; base += step)
-  {
-    scalar::fft_radix4_group_tail(data + base, tw1, tw2, 0, quarter_m, inverse);
-  }
+  sig::detail::fft_pow2::execute<neon64_pow2>(in, out, layout, group_bitrev, tw, inverse);
 }
 
 auto neon64_fft_stockham_stage_cf32(
@@ -787,16 +789,6 @@ auto neon64_polar_transform_u8(uint8_t* bits, std::size_t n) noexcept -> void
 }
 
 
-auto neon64_fft_bitrev_radix4_cf32(
-    const std::complex<float>* in,
-    std::complex<float>* out,
-    const uint32_t* bitrev4,
-    std::size_t n,
-    bool inverse) noexcept -> void
-{
-  fft_bitrev_radix4_generic(in, out, bitrev4, n, inverse);
-}
-
 auto neon64_fft_stockham_l1_cf32(
     const std::complex<float>* src,
     std::complex<float>* dst,
@@ -966,10 +958,6 @@ const target_table_t NEON64_TABLE = {
     neon64_quantize_llr8_f32,
     neon64_llr8_sat_add,
     neon64_nco_mix_cf32,
-    neon64_fft_radix4_first_cf32,
-    neon64_fft_radix2_stage_cf32,
-    neon64_fft_radix4_stage_cf32,
-    neon64_fft_radix8_stage_cf32,
     neon64_fft_stockham_stage_cf32,
     neon64_viterbi_acs_i16,
     neon64_crc32_ieee,
@@ -982,7 +970,7 @@ const target_table_t NEON64_TABLE = {
     neon64_polar_hard_decide_f32,
     neon64_polar_psum_combine_u8,
     neon64_polar_transform_u8,
-    neon64_fft_bitrev_radix4_cf32,
+    neon64_fft_pow2_cf32,
     neon64_fft_stockham_l1_cf32,
     neon64_polar_batch_hard_u8,
     neon64_polar_batch_llr_sum_f32,
@@ -996,7 +984,6 @@ const target_table_t NEON64_TABLE = {
     neon64_fir_block_gather_cf32,
     neon64_fir_block_f32,
     neon64_resamp_arb_block_cf32,
-    false,
 };
 
 } // namespace

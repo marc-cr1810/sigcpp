@@ -9,6 +9,11 @@
 #include "sig/core/types.hpp"
 #include "sig/simd/dispatch.hpp"
 
+namespace sig::detail::fft_pow2
+{
+struct layout_t;
+} // namespace sig::detail::fft_pow2
+
 namespace sig::simd
 {
 
@@ -113,49 +118,17 @@ auto nco_mix_or_generate(
     uint64_t phase_inc,
     float sign) noexcept -> void;
 
-// Fused stages 0 & 1 (radix-4 twiddle-free pass) on bit-reversed data (n divisible by 4).
-auto fft_radix4_first_pass(
-    std::complex<float>* data,
-    std::size_t n,
-    bool inverse) noexcept -> void;
-
-// Contiguous-twiddle radix-2 DIT butterfly stage for m = 2 * half_m.
-// `twiddles` holds `half_m` forward twiddles exp(-j * 2 * pi * k / m); when
-// `inverse` is true, conjugate multiplication applies exp(+j * 2 * pi * k / m)
-// without requiring a second twiddle table.
-auto fft_radix2_stage(
-    std::complex<float>* data,
-    const std::complex<float>* twiddles,
-    std::size_t n,
-    std::size_t half_m,
-    bool inverse) noexcept -> void;
-
-// Fused radix-4 DIF/DIT stage pairing two consecutive radix-2 DIT stages (`quarter_m`, `2 * quarter_m`)
-// in one register pass using existing radix-2 twiddle slices `tw1` (length `quarter_m`) and
-// `tw2` (length `2 * quarter_m`). Cuts FFT memory traffic in half for sizes divisible by `4 * quarter_m`.
-// Whether the active target's radix-8 stage is faster than the radix-4 plus
-// radix-2 pair it replaces. Both chains are correct, so this only picks the
-// quicker one; it is measured per target and can change with the active arch.
-auto fft_radix8_preferred() noexcept -> bool;
-
-// Radix-8 decimation-in-time stage, used as the final stage when a length's
-// log2 is odd. It replaces a radix-4 followed by a radix-2 with a single pass
-// over the array, which is the point: the radix-2 tail was a whole sweep for
-// only a factor of two. `tw8` holds seven contiguous rows of `eighth_m`
-// twiddles, row k - 1 being w^(k*j) with w = exp(-2*pi*i/(8 * eighth_m)).
-auto fft_radix8_stage(
-    std::complex<float>* data,
-    const std::complex<float>* tw8,
-    std::size_t n,
-    std::size_t eighth_m,
-    bool inverse) noexcept -> void;
-
-auto fft_radix4_stage(
-    std::complex<float>* data,
-    const std::complex<float>* tw1,
-    const std::complex<float>* tw2,
-    std::size_t n,
-    std::size_t quarter_m,
+// The whole power-of-two transform, unnormalized, on the active target's
+// vectors: sig::detail::fft_pow2::execute with that target's kernels. `layout`,
+// `group_bitrev` and `tw` are the tables fft_pow2.hpp builds for it; `tw` must
+// be aligned to SIMD_ALIGN_BYTES. `in == out` runs in place; otherwise they
+// must not overlap.
+auto fft_pow2(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    const sig::detail::fft_pow2::layout_t& layout,
+    const uint32_t* group_bitrev,
+    const float* tw,
     bool inverse) noexcept -> void;
 
 // Vectorized out-of-place Stockham auto-sort butterfly pass for radix r in {2, 3, 4, 5}.
@@ -167,18 +140,6 @@ auto fft_stockham_stage(
     std::size_t radix,
     std::size_t sub_len,
     std::size_t next_stride,
-    bool inverse) noexcept -> void;
-
-// Fused bit-reversal permutation and twiddle-free radix-4 first pass for a
-// power-of-two transform. Iterating destination groups in bit-reversed order
-// turns the usual scalar `out[i] = in[bitrev(i)]` gather into four unit-stride
-// input streams and contiguous 4-element stores. `bitrev4[c]` must hold
-// `4 * bitrev(c)` for `c < n / 4`; `in` and `out` must not alias.
-auto fft_bitrev_radix4(
-    const std::complex<float>* in,
-    std::complex<float>* out,
-    const uint32_t* bitrev4,
-    std::size_t n,
     bool inverse) noexcept -> void;
 
 // Stockham auto-sort stage with `sub_len == 1`, where every twiddle is unity.

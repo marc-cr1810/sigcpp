@@ -594,298 +594,18 @@ auto avx2_nco_mix_cf32(
   phase_inout = p;
 }
 
-auto avx2_fft_radix4_first_cf32(
-    std::complex<float>* data,
-    std::size_t n,
+// Power-of-two FFT: the shared kernels of fft_pow2_simd.hpp on this target.
+using avx2_pow2 = fft_pow2_simd<avx2_fft_ops>;
+
+auto avx2_fft_pow2_cf32(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    const sig::detail::fft_pow2::layout_t& layout,
+    const uint32_t* group_bitrev,
+    const float* tw,
     bool inverse) noexcept -> void
 {
-  auto* pd = reinterpret_cast<double*>(data);
-  // After swapping real/imag of A3 -> [im, re], XORing with rot_sign yields
-  // forward (-j)*A3 = [+im, -re] or inverse (+j)*A3 = [-im, +re].
-  const __m128 rot_sign = inverse ? _mm_setr_ps(-0.0f, 0.0f, -0.0f, 0.0f)
-                                  : _mm_setr_ps(0.0f, -0.0f, 0.0f, -0.0f);
-  std::size_t base = 0;
-  for (; base + 8 <= n; base += 8)
-  {
-    const __m256d g0 = _mm256_loadu_pd(pd + base);
-    const __m256d g1 = _mm256_loadu_pd(pd + base + 4);
-    const __m256 even = _mm256_castpd_ps(_mm256_unpacklo_pd(g0, g1));
-    const __m256 odd = _mm256_castpd_ps(_mm256_unpackhi_pd(g0, g1));
-
-    const __m256 sum = _mm256_add_ps(even, odd); // [A0_x, A0_y | A2_x, A2_y]
-    const __m256 dif = _mm256_sub_ps(even, odd); // [A1_x, A1_y | A3_x, A3_y]
-
-    const __m128 a0 = _mm256_castps256_ps128(sum);
-    const __m128 a2 = _mm256_extractf128_ps(sum, 1);
-    const __m128 a1 = _mm256_castps256_ps128(dif);
-    const __m128 a3 = _mm256_extractf128_ps(dif, 1);
-    const __m128 t3 = _mm_xor_ps(_mm_permute_ps(a3, 0xB1), rot_sign);
-
-    const __m128d out0 = _mm_castps_pd(_mm_add_ps(a0, a2));
-    const __m128d out1 = _mm_castps_pd(_mm_add_ps(a1, t3));
-    const __m128d out2 = _mm_castps_pd(_mm_sub_ps(a0, a2));
-    const __m128d out3 = _mm_castps_pd(_mm_sub_ps(a1, t3));
-
-    const __m128d x01 = _mm_unpacklo_pd(out0, out1);
-    const __m128d x23 = _mm_unpacklo_pd(out2, out3);
-    const __m128d y01 = _mm_unpackhi_pd(out0, out1);
-    const __m128d y23 = _mm_unpackhi_pd(out2, out3);
-
-    _mm256_storeu_pd(pd + base, _mm256_insertf128_pd(_mm256_castpd128_pd256(x01), x23, 1));
-    _mm256_storeu_pd(pd + base + 4, _mm256_insertf128_pd(_mm256_castpd128_pd256(y01), y23, 1));
-  }
-  if (base < n)
-  {
-    scalar::fft_radix4_first_scalar(data + base, n - base, inverse);
-  }
-}
-
-auto avx2_fft_radix2_stage_cf32(
-    std::complex<float>* data,
-    const std::complex<float>* twiddles,
-    std::size_t n,
-    std::size_t half_m,
-    bool inverse) noexcept -> void
-{
-  const std::size_t m = 2 * half_m;
-  const auto* pw = reinterpret_cast<const float*>(twiddles);
-  for (std::size_t base = 0; base + m <= n; base += m)
-  {
-    auto* u_ptr = data + base;
-    auto* v_ptr = data + base + half_m;
-    auto* pu = reinterpret_cast<float*>(u_ptr);
-    auto* pv = reinterpret_cast<float*>(v_ptr);
-    std::size_t j = 0;
-    if (!inverse)
-    {
-      for (; j + 8 <= half_m; j += 8)
-      {
-        const __m256 u0 = _mm256_loadu_ps(pu + 2 * j);
-        const __m256 u1 = _mm256_loadu_ps(pu + 2 * j + 8);
-        const __m256 t0 = cmul_avx2(_mm256_loadu_ps(pv + 2 * j), _mm256_loadu_ps(pw + 2 * j));
-        const __m256 t1 = cmul_avx2(_mm256_loadu_ps(pv + 2 * j + 8), _mm256_loadu_ps(pw + 2 * j + 8));
-        _mm256_storeu_ps(pu + 2 * j, _mm256_add_ps(u0, t0));
-        _mm256_storeu_ps(pv + 2 * j, _mm256_sub_ps(u0, t0));
-        _mm256_storeu_ps(pu + 2 * j + 8, _mm256_add_ps(u1, t1));
-        _mm256_storeu_ps(pv + 2 * j + 8, _mm256_sub_ps(u1, t1));
-      }
-      for (; j + 4 <= half_m; j += 4)
-      {
-        const __m256 u0 = _mm256_loadu_ps(pu + 2 * j);
-        const __m256 t0 = cmul_avx2(_mm256_loadu_ps(pv + 2 * j), _mm256_loadu_ps(pw + 2 * j));
-        _mm256_storeu_ps(pu + 2 * j, _mm256_add_ps(u0, t0));
-        _mm256_storeu_ps(pv + 2 * j, _mm256_sub_ps(u0, t0));
-      }
-    }
-    else
-    {
-      for (; j + 8 <= half_m; j += 8)
-      {
-        const __m256 u0 = _mm256_loadu_ps(pu + 2 * j);
-        const __m256 u1 = _mm256_loadu_ps(pu + 2 * j + 8);
-        const __m256 t0 = cconj_mul_avx2(_mm256_loadu_ps(pv + 2 * j), _mm256_loadu_ps(pw + 2 * j));
-        const __m256 t1 = cconj_mul_avx2(_mm256_loadu_ps(pv + 2 * j + 8), _mm256_loadu_ps(pw + 2 * j + 8));
-        _mm256_storeu_ps(pu + 2 * j, _mm256_add_ps(u0, t0));
-        _mm256_storeu_ps(pv + 2 * j, _mm256_sub_ps(u0, t0));
-        _mm256_storeu_ps(pu + 2 * j + 8, _mm256_add_ps(u1, t1));
-        _mm256_storeu_ps(pv + 2 * j + 8, _mm256_sub_ps(u1, t1));
-      }
-      for (; j + 4 <= half_m; j += 4)
-      {
-        const __m256 u0 = _mm256_loadu_ps(pu + 2 * j);
-        const __m256 t0 = cconj_mul_avx2(_mm256_loadu_ps(pv + 2 * j), _mm256_loadu_ps(pw + 2 * j));
-        _mm256_storeu_ps(pu + 2 * j, _mm256_add_ps(u0, t0));
-        _mm256_storeu_ps(pv + 2 * j, _mm256_sub_ps(u0, t0));
-      }
-    }
-    scalar::fft_radix2_group_tail(u_ptr, v_ptr, twiddles, j, half_m, inverse);
-  }
-}
-
-// Three fused radix-2 levels, four complex lanes at a time. See
-// scalar::fft_radix8_group_tail for the twiddle row layout and why the legs are
-// combined at distance 1, 2 and 4 rather than as a natural-order 8-point DFT.
-//
-// Templated on the direction so the inner loop carries no branch; eight live
-// vectors per level is close to the sixteen ymm registers, so the levels are
-// written to let each set die before the next is built.
-template <bool Inverse>
-SIG_NOINLINE auto avx2_fft_radix8_body(
-    std::complex<float>* data,
-    const std::complex<float>* tw8,
-    std::size_t n,
-    std::size_t l) noexcept -> void
-{
-  const auto tmul = [](__m256 a, __m256 b) noexcept -> __m256
-  { return Inverse ? cconj_mul_avx2(a, b) : cmul_avx2(a, b); };
-
-  const auto* w1 = reinterpret_cast<const float*>(tw8);
-  const auto* w2a = reinterpret_cast<const float*>(tw8 + l);
-  const auto* w2b = reinterpret_cast<const float*>(tw8 + 2 * l);
-  const auto* w3a = reinterpret_cast<const float*>(tw8 + 3 * l);
-  const auto* w3b = reinterpret_cast<const float*>(tw8 + 4 * l);
-  const auto* w3c = reinterpret_cast<const float*>(tw8 + 5 * l);
-  const auto* w3d = reinterpret_cast<const float*>(tw8 + 6 * l);
-
-  const std::size_t step = 8 * l;
-  for (std::size_t base = 0; base + step <= n; base += step)
-  {
-    auto* p = reinterpret_cast<float*>(data + base);
-    std::size_t j = 0;
-    for (; j + 4 <= l; j += 4)
-    {
-      const __m256 t1 = _mm256_loadu_ps(w1 + 2 * j);
-      const __m256 q1 = tmul(_mm256_loadu_ps(p + 2 * (l + j)), t1);
-      const __m256 q3 = tmul(_mm256_loadu_ps(p + 2 * (3 * l + j)), t1);
-      const __m256 q5 = tmul(_mm256_loadu_ps(p + 2 * (5 * l + j)), t1);
-      const __m256 q7 = tmul(_mm256_loadu_ps(p + 2 * (7 * l + j)), t1);
-
-      const __m256 x0 = _mm256_loadu_ps(p + 2 * j);
-      const __m256 x2 = _mm256_loadu_ps(p + 2 * (2 * l + j));
-      const __m256 x4 = _mm256_loadu_ps(p + 2 * (4 * l + j));
-      const __m256 x6 = _mm256_loadu_ps(p + 2 * (6 * l + j));
-
-      const __m256 a0 = _mm256_add_ps(x0, q1);
-      const __m256 a1 = _mm256_sub_ps(x0, q1);
-      const __m256 a2 = _mm256_add_ps(x2, q3);
-      const __m256 a3 = _mm256_sub_ps(x2, q3);
-      const __m256 a4 = _mm256_add_ps(x4, q5);
-      const __m256 a5 = _mm256_sub_ps(x4, q5);
-      const __m256 a6 = _mm256_add_ps(x6, q7);
-      const __m256 a7 = _mm256_sub_ps(x6, q7);
-
-      const __m256 t2a = _mm256_loadu_ps(w2a + 2 * j);
-      const __m256 t2b = _mm256_loadu_ps(w2b + 2 * j);
-      const __m256 r2 = tmul(a2, t2a);
-      const __m256 r3 = tmul(a3, t2b);
-      const __m256 r6 = tmul(a6, t2a);
-      const __m256 r7 = tmul(a7, t2b);
-
-      const __m256 b0 = _mm256_add_ps(a0, r2);
-      const __m256 b2 = _mm256_sub_ps(a0, r2);
-      const __m256 b1 = _mm256_add_ps(a1, r3);
-      const __m256 b3 = _mm256_sub_ps(a1, r3);
-      const __m256 b4 = _mm256_add_ps(a4, r6);
-      const __m256 b6 = _mm256_sub_ps(a4, r6);
-      const __m256 b5 = _mm256_add_ps(a5, r7);
-      const __m256 b7 = _mm256_sub_ps(a5, r7);
-
-      const __m256 s4 = tmul(b4, _mm256_loadu_ps(w3a + 2 * j));
-      const __m256 s5 = tmul(b5, _mm256_loadu_ps(w3b + 2 * j));
-      const __m256 s6 = tmul(b6, _mm256_loadu_ps(w3c + 2 * j));
-      const __m256 s7 = tmul(b7, _mm256_loadu_ps(w3d + 2 * j));
-
-      _mm256_storeu_ps(p + 2 * j, _mm256_add_ps(b0, s4));
-      _mm256_storeu_ps(p + 2 * (l + j), _mm256_add_ps(b1, s5));
-      _mm256_storeu_ps(p + 2 * (2 * l + j), _mm256_add_ps(b2, s6));
-      _mm256_storeu_ps(p + 2 * (3 * l + j), _mm256_add_ps(b3, s7));
-      _mm256_storeu_ps(p + 2 * (4 * l + j), _mm256_sub_ps(b0, s4));
-      _mm256_storeu_ps(p + 2 * (5 * l + j), _mm256_sub_ps(b1, s5));
-      _mm256_storeu_ps(p + 2 * (6 * l + j), _mm256_sub_ps(b2, s6));
-      _mm256_storeu_ps(p + 2 * (7 * l + j), _mm256_sub_ps(b3, s7));
-    }
-    if (j < l)
-    {
-      scalar::fft_radix8_group_tail(data + base, tw8, j, l, Inverse);
-    }
-  }
-}
-
-auto avx2_fft_radix8_stage_cf32(
-    std::complex<float>* data,
-    const std::complex<float>* tw8,
-    std::size_t n,
-    std::size_t eighth_m,
-    bool inverse) noexcept -> void
-{
-  if (inverse)
-  {
-    avx2_fft_radix8_body<true>(data, tw8, n, eighth_m);
-  }
-  else
-  {
-    avx2_fft_radix8_body<false>(data, tw8, n, eighth_m);
-  }
-}
-
-auto avx2_fft_radix4_stage_cf32(
-    std::complex<float>* data,
-    const std::complex<float>* tw1,
-    const std::complex<float>* tw2,
-    std::size_t n,
-    std::size_t quarter_m,
-    bool inverse) noexcept -> void
-{
-  const std::size_t step = 4 * quarter_m;
-  const float* pw1 = reinterpret_cast<const float*>(tw1);
-  const float* pw2_a = reinterpret_cast<const float*>(tw2);
-  const float* pw2_b = reinterpret_cast<const float*>(tw2 + quarter_m);
-
-  for (std::size_t base = 0; base + step <= n; base += step)
-  {
-    auto* base_ptr = data + base;
-    auto* p0 = reinterpret_cast<float*>(base_ptr);
-    auto* p1 = reinterpret_cast<float*>(base_ptr + quarter_m);
-    auto* p2 = reinterpret_cast<float*>(base_ptr + 2 * quarter_m);
-    auto* p3 = reinterpret_cast<float*>(base_ptr + 3 * quarter_m);
-
-    std::size_t j = 0;
-    if (!inverse)
-    {
-      for (; j + 4 <= quarter_m; j += 4)
-      {
-        const __m256 x0 = _mm256_loadu_ps(p0 + 2 * j);
-        const __m256 x1 = _mm256_loadu_ps(p1 + 2 * j);
-        const __m256 x2 = _mm256_loadu_ps(p2 + 2 * j);
-        const __m256 x3 = _mm256_loadu_ps(p3 + 2 * j);
-        const __m256 w1 = _mm256_loadu_ps(pw1 + 2 * j);
-        const __m256 w2a = _mm256_loadu_ps(pw2_a + 2 * j);
-        const __m256 w2b = _mm256_loadu_ps(pw2_b + 2 * j);
-
-        const __m256 t0 = cmul_avx2(x1, w1);
-        const __m256 t1 = cmul_avx2(x3, w1);
-        const __m256 u0 = _mm256_add_ps(x0, t0);
-        const __m256 u1 = _mm256_sub_ps(x0, t0);
-        const __m256 u2 = _mm256_add_ps(x2, t1);
-        const __m256 u3 = _mm256_sub_ps(x2, t1);
-
-        const __m256 t2 = cmul_avx2(u2, w2a);
-        const __m256 t3 = cmul_avx2(u3, w2b);
-        _mm256_storeu_ps(p0 + 2 * j, _mm256_add_ps(u0, t2));
-        _mm256_storeu_ps(p2 + 2 * j, _mm256_sub_ps(u0, t2));
-        _mm256_storeu_ps(p1 + 2 * j, _mm256_add_ps(u1, t3));
-        _mm256_storeu_ps(p3 + 2 * j, _mm256_sub_ps(u1, t3));
-      }
-    }
-    else
-    {
-      for (; j + 4 <= quarter_m; j += 4)
-      {
-        const __m256 x0 = _mm256_loadu_ps(p0 + 2 * j);
-        const __m256 x1 = _mm256_loadu_ps(p1 + 2 * j);
-        const __m256 x2 = _mm256_loadu_ps(p2 + 2 * j);
-        const __m256 x3 = _mm256_loadu_ps(p3 + 2 * j);
-        const __m256 w1 = _mm256_loadu_ps(pw1 + 2 * j);
-        const __m256 w2a = _mm256_loadu_ps(pw2_a + 2 * j);
-        const __m256 w2b = _mm256_loadu_ps(pw2_b + 2 * j);
-
-        const __m256 t0 = cconj_mul_avx2(x1, w1);
-        const __m256 t1 = cconj_mul_avx2(x3, w1);
-        const __m256 u0 = _mm256_add_ps(x0, t0);
-        const __m256 u1 = _mm256_sub_ps(x0, t0);
-        const __m256 u2 = _mm256_add_ps(x2, t1);
-        const __m256 u3 = _mm256_sub_ps(x2, t1);
-
-        const __m256 t2 = cconj_mul_avx2(u2, w2a);
-        const __m256 t3 = cconj_mul_avx2(u3, w2b);
-        _mm256_storeu_ps(p0 + 2 * j, _mm256_add_ps(u0, t2));
-        _mm256_storeu_ps(p2 + 2 * j, _mm256_sub_ps(u0, t2));
-        _mm256_storeu_ps(p1 + 2 * j, _mm256_add_ps(u1, t3));
-        _mm256_storeu_ps(p3 + 2 * j, _mm256_sub_ps(u1, t3));
-      }
-    }
-    scalar::fft_radix4_group_tail(base_ptr, tw1, tw2, j, quarter_m, inverse);
-  }
+  sig::detail::fft_pow2::execute<avx2_pow2>(in, out, layout, group_bitrev, tw, inverse);
 }
 
 // Vectorized odd-radix Stockham stage, k-major.
@@ -1430,16 +1150,6 @@ auto avx2_polar_transform_u8(uint8_t* bits, std::size_t n) noexcept -> void
 }
 
 
-auto avx2_fft_bitrev_radix4_cf32(
-    const std::complex<float>* in,
-    std::complex<float>* out,
-    const uint32_t* bitrev4,
-    std::size_t n,
-    bool inverse) noexcept -> void
-{
-  fft_bitrev_radix4_avx2(in, out, bitrev4, n, inverse);
-}
-
 auto avx2_fft_stockham_l1_cf32(
     const std::complex<float>* src,
     std::complex<float>* dst,
@@ -1616,10 +1326,6 @@ const target_table_t AVX2_TABLE = {
     avx2_quantize_llr8_f32,
     avx2_llr8_sat_add,
     avx2_nco_mix_cf32,
-    avx2_fft_radix4_first_cf32,
-    avx2_fft_radix2_stage_cf32,
-    avx2_fft_radix4_stage_cf32,
-    avx2_fft_radix8_stage_cf32,
     avx2_fft_stockham_stage_cf32,
     avx2_viterbi_acs_i16,
     avx2_crc32_ieee,
@@ -1632,7 +1338,7 @@ const target_table_t AVX2_TABLE = {
     avx2_polar_hard_decide_f32,
     avx2_polar_psum_combine_u8,
     avx2_polar_transform_u8,
-    avx2_fft_bitrev_radix4_cf32,
+    avx2_fft_pow2_cf32,
     avx2_fft_stockham_l1_cf32,
     avx2_polar_batch_hard_u8,
     avx2_polar_batch_llr_sum_f32,
@@ -1646,7 +1352,6 @@ const target_table_t AVX2_TABLE = {
     avx2_fir_block_gather_cf32,
     avx2_fir_block_f32,
     avx2_resamp_arb_block_cf32,
-    true,
 };
 
 } // namespace

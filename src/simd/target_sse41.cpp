@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "simd/fft_kernels.hpp"
+#include "simd/fft_pow2_simd.hpp"
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
 #include "simd/x86_fec_kernels.hpp"
@@ -541,204 +542,90 @@ auto sse41_nco_mix_cf32(
   phase_inout = p;
 }
 
-auto sse41_fft_radix4_first_cf32(
-    std::complex<float>* data,
-    std::size_t n,
+// Vector operations for the power-of-two FFT kernels (fft_pow2_simd.hpp): two
+// interleaved complex values per register. No FMA here, so the multiplies are
+// mul + addsub.
+struct sse41_fft_ops
+{
+  using v = __m128;
+  static constexpr std::size_t K = 2;
+
+  SIG_ALWAYS_INLINE static auto load(const std::complex<float>* p) noexcept -> v
+  {
+    return _mm_loadu_ps(reinterpret_cast<const float*>(p));
+  }
+  SIG_ALWAYS_INLINE static auto store(std::complex<float>* p, v x) noexcept -> void
+  {
+    _mm_storeu_ps(reinterpret_cast<float*>(p), x);
+  }
+  SIG_ALWAYS_INLINE static auto load_tw(const float* p) noexcept -> v
+  {
+    return _mm_load_ps(p);
+  }
+  SIG_ALWAYS_INLINE static auto add(v a, v b) noexcept -> v
+  {
+    return _mm_add_ps(a, b);
+  }
+  SIG_ALWAYS_INLINE static auto sub(v a, v b) noexcept -> v
+  {
+    return _mm_sub_ps(a, b);
+  }
+  SIG_ALWAYS_INLINE static auto scale(v a, float s) noexcept -> v
+  {
+    return _mm_mul_ps(a, _mm_set1_ps(s));
+  }
+  SIG_ALWAYS_INLINE static auto swap_ri(v x) noexcept -> v
+  {
+    return _mm_shuffle_ps(x, x, 0xB1);
+  }
+  SIG_ALWAYS_INLINE static auto negate(v x) noexcept -> v
+  {
+    return _mm_xor_ps(x, _mm_set1_ps(-0.0F));
+  }
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto tw_mul(v x, v wr, v wi) noexcept -> v
+  {
+    const v r = _mm_mul_ps(x, wr);
+    const v c = _mm_mul_ps(swap_ri(x), wi);
+    return Inv ? _mm_addsub_ps(r, negate(c)) : _mm_addsub_ps(r, c);
+  }
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto rot(v x) noexcept -> v
+  {
+    const v sign = Inv ? _mm_setr_ps(-0.0F, 0.0F, -0.0F, 0.0F) : _mm_setr_ps(0.0F, -0.0F, 0.0F, -0.0F);
+    return _mm_xor_ps(swap_ri(x), sign);
+  }
+  // a + i b is addsub(a, swap b), a - i b is addsub(a, -swap b).
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto pm_rot(v a, v b, v& p, v& m) noexcept -> void
+  {
+    const v s = swap_ri(b);
+    const v plus_i = _mm_addsub_ps(a, s);
+    const v minus_i = _mm_addsub_ps(a, negate(s));
+    p = Inv ? plus_i : minus_i;
+    m = Inv ? minus_i : plus_i;
+  }
+  SIG_ALWAYS_INLINE static auto transpose(const v* in, v* out) noexcept -> void
+  {
+    const __m128d d0 = _mm_castps_pd(in[0]);
+    const __m128d d1 = _mm_castps_pd(in[1]);
+    out[0] = _mm_castpd_ps(_mm_unpacklo_pd(d0, d1));
+    out[1] = _mm_castpd_ps(_mm_unpackhi_pd(d0, d1));
+  }
+};
+
+// Power-of-two FFT: the shared kernels of fft_pow2_simd.hpp on this target.
+using sse41_pow2 = fft_pow2_simd<sse41_fft_ops>;
+
+auto sse41_fft_pow2_cf32(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    const sig::detail::fft_pow2::layout_t& layout,
+    const uint32_t* group_bitrev,
+    const float* tw,
     bool inverse) noexcept -> void
 {
-  scalar::fft_radix4_first_scalar(data, n, inverse);
-}
-
-auto sse41_fft_radix2_stage_cf32(
-    std::complex<float>* data,
-    const std::complex<float>* twiddles,
-    std::size_t n,
-    std::size_t half_m,
-    bool inverse) noexcept -> void
-{
-  const std::size_t m = 2 * half_m;
-  const auto* pw = reinterpret_cast<const float*>(twiddles);
-  for (std::size_t base = 0; base + m <= n; base += m)
-  {
-    auto* u_ptr = data + base;
-    auto* v_ptr = data + base + half_m;
-    auto* pu = reinterpret_cast<float*>(u_ptr);
-    auto* pv = reinterpret_cast<float*>(v_ptr);
-    std::size_t j = 0;
-    if (!inverse)
-    {
-      for (; j + 2 <= half_m; j += 2)
-      {
-        const __m128 u = _mm_loadu_ps(pu + 2 * j);
-        const __m128 t = cmul_sse(_mm_loadu_ps(pv + 2 * j), _mm_loadu_ps(pw + 2 * j));
-        _mm_storeu_ps(pu + 2 * j, _mm_add_ps(u, t));
-        _mm_storeu_ps(pv + 2 * j, _mm_sub_ps(u, t));
-      }
-    }
-    else
-    {
-      for (; j + 2 <= half_m; j += 2)
-      {
-        const __m128 u = _mm_loadu_ps(pu + 2 * j);
-        const __m128 t = cconj_mul_sse(_mm_loadu_ps(pv + 2 * j), _mm_loadu_ps(pw + 2 * j));
-        _mm_storeu_ps(pu + 2 * j, _mm_add_ps(u, t));
-        _mm_storeu_ps(pv + 2 * j, _mm_sub_ps(u, t));
-      }
-    }
-    scalar::fft_radix2_group_tail(u_ptr, v_ptr, twiddles, j, half_m, inverse);
-  }
-}
-
-// Three fused radix-2 levels, 2 complex lanes at a time. See
-// scalar::fft_radix8_group_tail for the twiddle row layout and why the legs are
-// combined at distance 1, 2 and 4 rather than as a natural-order 8-point DFT.
-template <bool Inverse>
-SIG_NOINLINE auto sse41_fft_radix8_body(
-    std::complex<float>* data,
-    const std::complex<float>* tw8,
-    std::size_t n,
-    std::size_t l) noexcept -> void
-{
-  const auto tmul = [](__m128 a, __m128 b) noexcept -> __m128
-  { return Inverse ? cconj_mul_sse(a, b) : cmul_sse(a, b); };
-
-  const auto* w1 = reinterpret_cast<const float*>(tw8);
-  const auto* w2a = reinterpret_cast<const float*>(tw8 + l);
-  const auto* w2b = reinterpret_cast<const float*>(tw8 + 2 * l);
-  const auto* w3a = reinterpret_cast<const float*>(tw8 + 3 * l);
-  const auto* w3b = reinterpret_cast<const float*>(tw8 + 4 * l);
-  const auto* w3c = reinterpret_cast<const float*>(tw8 + 5 * l);
-  const auto* w3d = reinterpret_cast<const float*>(tw8 + 6 * l);
-
-  const std::size_t step = 8 * l;
-  for (std::size_t base = 0; base + step <= n; base += step)
-  {
-    auto* p = reinterpret_cast<float*>(data + base);
-    std::size_t j = 0;
-    for (; j + 2 <= l; j += 2)
-    {
-      const __m128 t1 = _mm_loadu_ps(w1 + 2 * j);
-      const __m128 q1 = tmul(_mm_loadu_ps(p + 2 * (l + j)), t1);
-      const __m128 q3 = tmul(_mm_loadu_ps(p + 2 * (3 * l + j)), t1);
-      const __m128 q5 = tmul(_mm_loadu_ps(p + 2 * (5 * l + j)), t1);
-      const __m128 q7 = tmul(_mm_loadu_ps(p + 2 * (7 * l + j)), t1);
-
-      const __m128 x0 = _mm_loadu_ps(p + 2 * j);
-      const __m128 x2 = _mm_loadu_ps(p + 2 * (2 * l + j));
-      const __m128 x4 = _mm_loadu_ps(p + 2 * (4 * l + j));
-      const __m128 x6 = _mm_loadu_ps(p + 2 * (6 * l + j));
-
-      const __m128 a0 = _mm_add_ps(x0, q1);
-      const __m128 a1 = _mm_sub_ps(x0, q1);
-      const __m128 a2 = _mm_add_ps(x2, q3);
-      const __m128 a3 = _mm_sub_ps(x2, q3);
-      const __m128 a4 = _mm_add_ps(x4, q5);
-      const __m128 a5 = _mm_sub_ps(x4, q5);
-      const __m128 a6 = _mm_add_ps(x6, q7);
-      const __m128 a7 = _mm_sub_ps(x6, q7);
-
-      const __m128 t2a = _mm_loadu_ps(w2a + 2 * j);
-      const __m128 t2b = _mm_loadu_ps(w2b + 2 * j);
-      const __m128 r2 = tmul(a2, t2a);
-      const __m128 r3 = tmul(a3, t2b);
-      const __m128 r6 = tmul(a6, t2a);
-      const __m128 r7 = tmul(a7, t2b);
-
-      const __m128 b0 = _mm_add_ps(a0, r2);
-      const __m128 b2 = _mm_sub_ps(a0, r2);
-      const __m128 b1 = _mm_add_ps(a1, r3);
-      const __m128 b3 = _mm_sub_ps(a1, r3);
-      const __m128 b4 = _mm_add_ps(a4, r6);
-      const __m128 b6 = _mm_sub_ps(a4, r6);
-      const __m128 b5 = _mm_add_ps(a5, r7);
-      const __m128 b7 = _mm_sub_ps(a5, r7);
-
-      const __m128 s4 = tmul(b4, _mm_loadu_ps(w3a + 2 * j));
-      const __m128 s5 = tmul(b5, _mm_loadu_ps(w3b + 2 * j));
-      const __m128 s6 = tmul(b6, _mm_loadu_ps(w3c + 2 * j));
-      const __m128 s7 = tmul(b7, _mm_loadu_ps(w3d + 2 * j));
-
-      _mm_storeu_ps(p + 2 * j, _mm_add_ps(b0, s4));
-      _mm_storeu_ps(p + 2 * (l + j), _mm_add_ps(b1, s5));
-      _mm_storeu_ps(p + 2 * (2 * l + j), _mm_add_ps(b2, s6));
-      _mm_storeu_ps(p + 2 * (3 * l + j), _mm_add_ps(b3, s7));
-      _mm_storeu_ps(p + 2 * (4 * l + j), _mm_sub_ps(b0, s4));
-      _mm_storeu_ps(p + 2 * (5 * l + j), _mm_sub_ps(b1, s5));
-      _mm_storeu_ps(p + 2 * (6 * l + j), _mm_sub_ps(b2, s6));
-      _mm_storeu_ps(p + 2 * (7 * l + j), _mm_sub_ps(b3, s7));
-    }
-    if (j < l)
-    {
-      scalar::fft_radix8_group_tail(data + base, tw8, j, l, Inverse);
-    }
-  }
-}
-
-auto sse41_fft_radix8_stage_cf32(
-    std::complex<float>* data,
-    const std::complex<float>* tw8,
-    std::size_t n,
-    std::size_t eighth_m,
-    bool inverse) noexcept -> void
-{
-  if (inverse)
-  {
-    sse41_fft_radix8_body<true>(data, tw8, n, eighth_m);
-  }
-  else
-  {
-    sse41_fft_radix8_body<false>(data, tw8, n, eighth_m);
-  }
-}
-
-auto sse41_fft_radix4_stage_cf32(
-    std::complex<float>* data,
-    const std::complex<float>* tw1,
-    const std::complex<float>* tw2,
-    std::size_t n,
-    std::size_t quarter_m,
-    bool inverse) noexcept -> void
-{
-  const std::size_t step = 4 * quarter_m;
-  const float* pw1 = reinterpret_cast<const float*>(tw1);
-  const float* pw2_a = reinterpret_cast<const float*>(tw2);
-  const float* pw2_b = reinterpret_cast<const float*>(tw2 + quarter_m);
-
-  for (std::size_t base = 0; base + step <= n; base += step)
-  {
-    auto* base_ptr = data + base;
-    auto* p0 = reinterpret_cast<float*>(base_ptr);
-    auto* p1 = reinterpret_cast<float*>(base_ptr + quarter_m);
-    auto* p2 = reinterpret_cast<float*>(base_ptr + 2 * quarter_m);
-    auto* p3 = reinterpret_cast<float*>(base_ptr + 3 * quarter_m);
-
-    std::size_t j = 0;
-    for (; j + 2 <= quarter_m; j += 2)
-    {
-      const __m128 x0 = _mm_loadu_ps(p0 + 2 * j);
-      const __m128 x1 = _mm_loadu_ps(p1 + 2 * j);
-      const __m128 x2 = _mm_loadu_ps(p2 + 2 * j);
-      const __m128 x3 = _mm_loadu_ps(p3 + 2 * j);
-      const __m128 w1 = _mm_loadu_ps(pw1 + 2 * j);
-      const __m128 w2a = _mm_loadu_ps(pw2_a + 2 * j);
-      const __m128 w2b = _mm_loadu_ps(pw2_b + 2 * j);
-
-      const __m128 t0 = inverse ? cconj_mul_sse(x1, w1) : cmul_sse(x1, w1);
-      const __m128 t1 = inverse ? cconj_mul_sse(x3, w1) : cmul_sse(x3, w1);
-      const __m128 u0 = _mm_add_ps(x0, t0);
-      const __m128 u1 = _mm_sub_ps(x0, t0);
-      const __m128 u2 = _mm_add_ps(x2, t1);
-      const __m128 u3 = _mm_sub_ps(x2, t1);
-
-      const __m128 t2 = inverse ? cconj_mul_sse(u2, w2a) : cmul_sse(u2, w2a);
-      const __m128 t3 = inverse ? cconj_mul_sse(u3, w2b) : cmul_sse(u3, w2b);
-      _mm_storeu_ps(p0 + 2 * j, _mm_add_ps(u0, t2));
-      _mm_storeu_ps(p2 + 2 * j, _mm_sub_ps(u0, t2));
-      _mm_storeu_ps(p1 + 2 * j, _mm_add_ps(u1, t3));
-      _mm_storeu_ps(p3 + 2 * j, _mm_sub_ps(u1, t3));
-    }
-    scalar::fft_radix4_group_tail(base_ptr, tw1, tw2, j, quarter_m, inverse);
-  }
+  sig::detail::fft_pow2::execute<sse41_pow2>(in, out, layout, group_bitrev, tw, inverse);
 }
 
 // SSE4.1 has no FMA; these keep the odd-radix stage below readable and let the
@@ -1155,16 +1042,6 @@ auto sse41_polar_transform_u8(uint8_t* bits, std::size_t n) noexcept -> void
 }
 
 
-auto sse41_fft_bitrev_radix4_cf32(
-    const std::complex<float>* in,
-    std::complex<float>* out,
-    const uint32_t* bitrev4,
-    std::size_t n,
-    bool inverse) noexcept -> void
-{
-  fft_bitrev_radix4_generic(in, out, bitrev4, n, inverse);
-}
-
 auto sse41_fft_stockham_l1_cf32(
     const std::complex<float>* src,
     std::complex<float>* dst,
@@ -1334,10 +1211,6 @@ const target_table_t SSE41_TABLE = {
     sse41_quantize_llr8_f32,
     sse41_llr8_sat_add,
     sse41_nco_mix_cf32,
-    sse41_fft_radix4_first_cf32,
-    sse41_fft_radix2_stage_cf32,
-    sse41_fft_radix4_stage_cf32,
-    sse41_fft_radix8_stage_cf32,
     sse41_fft_stockham_stage_cf32,
     sse41_viterbi_acs_i16,
     sse41_crc32_ieee,
@@ -1350,7 +1223,7 @@ const target_table_t SSE41_TABLE = {
     sse41_polar_hard_decide_f32,
     sse41_polar_psum_combine_u8,
     sse41_polar_transform_u8,
-    sse41_fft_bitrev_radix4_cf32,
+    sse41_fft_pow2_cf32,
     sse41_fft_stockham_l1_cf32,
     sse41_polar_batch_hard_u8,
     sse41_polar_batch_llr_sum_f32,
@@ -1364,7 +1237,6 @@ const target_table_t SSE41_TABLE = {
     sse41_fir_block_gather_cf32,
     sse41_fir_block_f32,
     sse41_resamp_arb_block_cf32,
-    true,
 };
 
 } // namespace

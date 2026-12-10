@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <complex>
+#include <numbers>
 #include <random>
 #include <thread>
 #include <vector>
@@ -43,6 +44,35 @@ constexpr auto test_constexpr_static_fft() noexcept -> bool
   return cx::abs(rec[0].real() - 1.0) < 1e-12 && cx::abs(rec[3].real()) < 1e-12;
 }
 
+// A delayed impulse, transformed at compile time in place: x[d] = 1 has
+// X[k] = exp(-2 pi i k d / N), so every bin has unit magnitude and the phase
+// pins down where each output landed. Covers each first-pass radix and the
+// radix-4 stage (N = 16: 4 + r4, 32: 4 + r8, 64: 8 + r8, 128: 4 + r4 + r8).
+template <std::size_t N>
+constexpr auto constexpr_static_fft_delay() noexcept -> bool
+{
+  constexpr static_fft_t<double, N> fft;
+  std::array<std::complex<double>, N> x{};
+  x[3 % N] = {1.0, 0.0};
+  if (!fft.forward(x, x))
+  {
+    return false;
+  }
+  // X[k] = X[1]^k.
+  std::complex<double> w{1.0, 0.0};
+  for (std::size_t k = 0; k < N; ++k)
+  {
+    if (cx::abs(x[k].real() - w.real()) > 1e-9 || cx::abs(x[k].imag() - w.imag()) > 1e-9)
+    {
+      return false;
+    }
+    // By components: libstdc++'s operator*= is not constant-evaluable under Clang.
+    const auto z = x[1 % N];
+    w = {w.real() * z.real() - w.imag() * z.imag(), w.real() * z.imag() + w.imag() * z.real()};
+  }
+  return true;
+}
+
 // Direct O(N^2) double-precision DFT oracle for verifying arbitrary lengths.
 auto naive_dft(std::span<const std::complex<float>> in, bool inverse) -> std::vector<std::complex<double>>
 {
@@ -67,11 +97,67 @@ auto naive_dft(std::span<const std::complex<float>> in, bool inverse) -> std::ve
   return out;
 }
 
+// Textbook iterative radix-2 FFT in double: no code or tables shared with the
+// library. Unnormalized in both directions.
+auto ref_fft_pow2(const std::vector<std::complex<double>>& in, bool inverse) -> std::vector<std::complex<double>>
+{
+  const std::size_t n = in.size();
+  std::vector<std::complex<double>> a(in);
+  for (std::size_t i = 1, j = 0; i < n; ++i)
+  {
+    std::size_t bit = n >> 1;
+    for (; (j & bit) != 0; bit >>= 1)
+    {
+      j ^= bit;
+    }
+    j ^= bit;
+    if (i < j)
+    {
+      std::swap(a[i], a[j]);
+    }
+  }
+  const double sgn = inverse ? 1.0 : -1.0;
+  for (std::size_t len = 2; len <= n; len <<= 1)
+  {
+    for (std::size_t k = 0; k < len / 2; ++k)
+    {
+      const std::complex<double> w = std::polar(1.0, sgn * 2.0 * std::numbers::pi * static_cast<double>(k) / static_cast<double>(len));
+      for (std::size_t base = 0; base < n; base += len)
+      {
+        const auto u = a[base + k];
+        const auto v = a[base + k + len / 2] * w;
+        a[base + k] = u + v;
+        a[base + k + len / 2] = u - v;
+      }
+    }
+  }
+  return a;
+}
+
+template <typename T>
+auto rel_rms_error(const std::complex<T>* got, const std::vector<std::complex<double>>& want) -> double
+{
+  double err = 0.0;
+  double ref = 0.0;
+  for (std::size_t i = 0; i < want.size(); ++i)
+  {
+    const std::complex<double> g{static_cast<double>(got[i].real()), static_cast<double>(got[i].imag())};
+    err += std::norm(g - want[i]);
+    ref += std::norm(want[i]);
+  }
+  return ref > 0.0 ? std::sqrt(err / ref) : std::sqrt(err);
+}
+
 } // namespace
 
 TEST_CASE("static_fft_t executes at compile time and across all SIMD targets with zero allocations", "[fft][static_fft]")
 {
   STATIC_REQUIRE(test_constexpr_static_fft());
+  STATIC_REQUIRE(constexpr_static_fft_delay<4>());
+  STATIC_REQUIRE(constexpr_static_fft_delay<16>());
+  STATIC_REQUIRE(constexpr_static_fft_delay<32>());
+  STATIC_REQUIRE(constexpr_static_fft_delay<64>());
+  STATIC_REQUIRE(constexpr_static_fft_delay<128>());
 
   static_fft_t<float, 64> fft64;
   static_buffer_t<std::complex<float>, 64> in;
@@ -105,6 +191,59 @@ TEST_CASE("static_fft_t executes at compile time and across all SIMD targets wit
     }
   }
   (void)simd::reset_arch();
+}
+
+TEST_CASE("static_fft_t gives the power-of-two plan's results at every layout", "[fft][static_fft]")
+{
+  const auto check = []<std::size_t N>(std::integral_constant<std::size_t, N>)
+  {
+    static const static_fft_t<float, N> sfft;
+    fft_plan_t<float> plan(N);
+    REQUIRE(plan.valid());
+    std::mt19937 rng(static_cast<unsigned>(N));
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::array<std::complex<float>, N> in{};
+    for (auto& x : in)
+    {
+      x = {dist(rng), dist(rng)};
+    }
+    for (const auto arch : simd::supported_archs())
+    {
+      INFO("N=" << N << " arch=" << simd::to_string(arch));
+      REQUIRE(simd::select_arch(arch));
+      for (const bool inverse : {false, true})
+      {
+        std::array<std::complex<float>, N> want{};
+        std::array<std::complex<float>, N> got{};
+        std::array<std::complex<float>, N> inplace = in;
+        REQUIRE((inverse ? plan.inverse(in, want) : plan.forward(in, want)));
+        REQUIRE((inverse ? sfft.inverse(in, got) : sfft.forward(in, got)));
+        REQUIRE((inverse ? sfft.inverse(inplace, inplace) : sfft.forward(inplace, inplace)));
+        // Bins grow as sqrt(N); in place takes the radix-4 + radix-2 route
+        // where out of place may take radix 8, so the rounding differs.
+        const float tol = 1e-5f * std::sqrt(static_cast<float>(N));
+        for (std::size_t k = 0; k < N; ++k)
+        {
+          REQUIRE_THAT(got[k].real(), WithinAbs(want[k].real(), 1e-5f));
+          REQUIRE_THAT(got[k].imag(), WithinAbs(want[k].imag(), 1e-5f));
+          REQUIRE_THAT(inplace[k].real(), WithinAbs(want[k].real(), tol));
+          REQUIRE_THAT(inplace[k].imag(), WithinAbs(want[k].imag(), tol));
+        }
+      }
+    }
+    (void)simd::reset_arch();
+  };
+  check(std::integral_constant<std::size_t, 1>{});
+  check(std::integral_constant<std::size_t, 2>{});
+  check(std::integral_constant<std::size_t, 4>{});
+  check(std::integral_constant<std::size_t, 8>{});
+  check(std::integral_constant<std::size_t, 16>{});
+  check(std::integral_constant<std::size_t, 32>{});
+  check(std::integral_constant<std::size_t, 64>{});
+  check(std::integral_constant<std::size_t, 128>{});
+  check(std::integral_constant<std::size_t, 512>{});
+  check(std::integral_constant<std::size_t, 1024>{});
+  check(std::integral_constant<std::size_t, 4096>{});
 }
 
 TEST_CASE("fft_plan_t matches naive DFT oracle across power-of-2, Stockham 2-3-5, and Bluestein prime sizes", "[fft][plan]")
@@ -565,81 +704,60 @@ TEST_CASE("Many-transform execution matches a loop over single transforms", "[ff
   }
 }
 
-TEST_CASE("Radix-8 stage is exactly the three radix-2 stages it fuses", "[fft][radix8]")
+TEST_CASE("Power-of-two plans match an independent radix-2 reference at every size, in and out of place", "[fft][pow2]")
 {
-  // The radix-8 stage's whole justification is that it does what a radix-2
-  // stage at half_m = L, then 2L, then 4L does, in one pass instead of three.
-  // That is a checkable claim, and checking it is what validates the seven
-  // twiddle rows: a wrong row, or a wrong leg pairing, still produces a
-  // self-consistent transform of something, and the end-to-end oracle test
-  // only says the whole plan is wrong without saying where.
-  for (const std::size_t l : {1u, 2u, 3u, 4u, 5u, 8u, 13u, 16u, 64u})
+  // Every layout the planner makes (first pass of radix 4 or 8, with and
+  // without the radix-4 stage), the block-major path past BLOCK_ELEMS, the
+  // in-place path, both precisions and every target. The reference is a
+  // textbook radix-2 transform in double, sharing no code or tables with the
+  // library.
+  std::mt19937 rng(0x9022u);
+  std::uniform_real_distribution<double> dist(-1.0, 1.0);
+
+  for (unsigned bits = 0; bits <= 20; ++bits)
   {
-    const std::size_t n = 8 * l;
-
-    std::mt19937 rng(0x5238u + static_cast<unsigned>(l));
-    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    aligned_buffer_t<std::complex<float>> seed(n);
-    for (std::size_t i = 0; i < n; ++i)
+    const std::size_t n = std::size_t{1} << bits;
+    std::vector<std::complex<double>> src(n);
+    for (auto& x : src)
     {
-      seed[i] = {dist(rng), dist(rng)};
+      x = {dist(rng), dist(rng)};
     }
 
-    // Radix-2 twiddles for a stage at half_m = h: exp(-2*pi*i*j/(2h)).
-    const auto radix2_twiddles = [](std::size_t h)
+    for (const bool inverse : {false, true})
     {
-      aligned_buffer_t<std::complex<float>> tw(h);
-      for (std::size_t j = 0; j < h; ++j)
+      const auto ref = ref_fft_pow2(src, inverse);
+
+      aligned_buffer_t<std::complex<double>> in_d(n);
+      aligned_buffer_t<std::complex<double>> out_d(n);
+      std::copy_n(src.data(), n, in_d.data());
+      fft_plan_t<double> plan_d(n);
+      REQUIRE(plan_d.valid());
+      REQUIRE(plan_d.scratch_size() == 0u);
+      const auto norm = fft_norm_e::none;
+      REQUIRE((inverse ? plan_d.inverse(in_d.span(), out_d.span(), norm) : plan_d.forward(in_d.span(), out_d.span(), norm)));
+      INFO("n=" << n << " inverse=" << inverse);
+      REQUIRE(rel_rms_error(out_d.data(), ref) < 1e-14);
+      REQUIRE((inverse ? plan_d.inverse(in_d.span(), in_d.span(), norm) : plan_d.forward(in_d.span(), in_d.span(), norm)));
+      REQUIRE(rel_rms_error(in_d.data(), ref) < 1e-14);
+
+      aligned_buffer_t<std::complex<float>> in_f(n);
+      aligned_buffer_t<std::complex<float>> out_f(n);
+      fft_plan_t<float> plan_f(n);
+      REQUIRE(plan_f.valid());
+      for (const auto arch : simd::supported_archs())
       {
-        const double a = -2.0 * M_PI * static_cast<double>(j) / static_cast<double>(2 * h);
-        tw[j] = {static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a))};
-      }
-      return tw;
-    };
-
-    // The seven rows, as fft_radix8_group_tail documents them.
-    aligned_buffer_t<std::complex<float>> tw8(7 * l);
-    {
-      const std::array<std::size_t, 7> mul{4, 2, 2, 1, 1, 1, 1};
-      const std::array<std::size_t, 7> add{0, 0, 2 * l, 0, l, 2 * l, 3 * l};
-      for (std::size_t row = 0; row < 7; ++row)
-      {
-        for (std::size_t j = 0; j < l; ++j)
-        {
-          const std::size_t e = (mul[row] * j + add[row]) % n;
-          const double a = -2.0 * M_PI * static_cast<double>(e) / static_cast<double>(n);
-          tw8[row * l + j] = {static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a))};
-        }
-      }
-    }
-
-    const auto tw_l = radix2_twiddles(l);
-    const auto tw_2l = radix2_twiddles(2 * l);
-    const auto tw_4l = radix2_twiddles(4 * l);
-
-    for (const auto arch : simd::supported_archs())
-    {
-      (void)simd::select_arch(arch);
-      for (const bool inverse : {false, true})
-      {
-        aligned_buffer_t<std::complex<float>> three(n);
-        std::copy_n(seed.data(), n, three.data());
-        simd::fft_radix2_stage(three.data(), tw_l.data(), n, l, inverse);
-        simd::fft_radix2_stage(three.data(), tw_2l.data(), n, 2 * l, inverse);
-        simd::fft_radix2_stage(three.data(), tw_4l.data(), n, 4 * l, inverse);
-
-        aligned_buffer_t<std::complex<float>> fused(n);
-        std::copy_n(seed.data(), n, fused.data());
-        simd::fft_radix8_stage(fused.data(), tw8.data(), n, l, inverse);
-
+        INFO("arch=" << simd::to_string(arch));
+        REQUIRE(simd::select_arch(arch));
         for (std::size_t i = 0; i < n; ++i)
         {
-          INFO("l=" << l << " arch=" << simd::to_string(arch) << " inverse=" << inverse << " i=" << i);
-          REQUIRE_THAT(fused[i].real(), WithinAbs(three[i].real(), 2e-4f));
-          REQUIRE_THAT(fused[i].imag(), WithinAbs(three[i].imag(), 2e-4f));
+          in_f[i] = {static_cast<float>(src[i].real()), static_cast<float>(src[i].imag())};
         }
+        REQUIRE((inverse ? plan_f.inverse(in_f.span(), out_f.span(), norm) : plan_f.forward(in_f.span(), out_f.span(), norm)));
+        REQUIRE(rel_rms_error(out_f.data(), ref) < 2e-6);
+        REQUIRE((inverse ? plan_f.inverse(in_f.span(), in_f.span(), norm) : plan_f.forward(in_f.span(), in_f.span(), norm)));
+        REQUIRE(rel_rms_error(in_f.data(), ref) < 2e-6);
       }
+      (void)simd::reset_arch();
     }
-    (void)simd::reset_arch();
   }
 }

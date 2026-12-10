@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+// Vector kernels for the power-of-two FFT in sig/fft/fft_pow2.hpp: the
+// `Kernels` its `execute` driver runs on a vector target.
+//
+// Written once against a small operations struct, so SSE4.1, AVX2, AVX-512
+// and NEON run the same algorithm on the same tables and differ only in how a
+// vector of K interleaved complex values is loaded, multiplied and transposed.
+// Each target's translation unit instantiates it with its own `Ops` under its
+// own compiler flags; nothing here names an instruction.
+//
+// `Ops` provides, for `v` holding K = Ops::K complex<float> values:
+//   load / store                 unaligned, K complex
+//   load_tw(p)                   one twiddle row slice: 2K floats, aligned to 4K bytes
+//   add / sub / scale(v, float)
+//   tw_mul<Inv>(x, wr, wi)       x * w, or x * conj(w) when Inv, from duplicated rows
+//   rot<Inv>(x)                  -i * x, or +i * x when Inv
+//   pm_rot<Inv>(a, b, p, m)      p = a + rot(b), m = a - rot(b)
+//   transpose(in, out)           K x K complex transpose, registers <-> lanes
+
+#include "sig/fft/fft_pow2.hpp"
+
+#include <complex>
+#include <cstddef>
+#include <cstdint>
+
+namespace sig::simd::detail
+{
+
+namespace
+{
+
+template <class Ops>
+struct fft_pow2_simd
+{
+  using v = typename Ops::v;
+  static constexpr std::size_t K = Ops::K;
+  static constexpr std::size_t ROW = sig::detail::fft_pow2::TW_ROW;
+  static constexpr std::size_t GROUP = sig::detail::fft_pow2::TW_GROUP;
+  static_assert(GROUP % K == 0, "a vector must not straddle a twiddle group");
+
+  // Lane-wise natural-order DFT of four vectors.
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto dft4(v& y0, v& y1, v& y2, v& y3) noexcept -> void
+  {
+    const v a0 = Ops::add(y0, y2);
+    const v a1 = Ops::sub(y0, y2);
+    const v b0 = Ops::add(y1, y3);
+    const v b1 = Ops::sub(y1, y3);
+    y0 = Ops::add(a0, b0);
+    y2 = Ops::sub(a0, b0);
+    Ops::template pm_rot<Inv>(a1, b1, y1, y3);
+  }
+
+  // Lane-wise natural-order DFT of eight vectors, x[0..7] in and out.
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto dft8(v* x) noexcept -> void
+  {
+    v e0 = x[0];
+    v e1 = x[2];
+    v e2 = x[4];
+    v e3 = x[6];
+    v o0 = x[1];
+    v o1 = x[3];
+    v o2 = x[5];
+    v o3 = x[7];
+    dft4<Inv>(e0, e1, e2, e3);
+    dft4<Inv>(o0, o1, o2, o3);
+    // w_8^1 o = (o + rot o) / sqrt 2, w_8^3 o = (rot o - o) / sqrt 2; w_8^2 is
+    // folded into the pm_rot below.
+    constexpr float S = 0.70710678118654752440F;
+    o1 = Ops::scale(Ops::add(o1, Ops::template rot<Inv>(o1)), S);
+    o3 = Ops::scale(Ops::sub(Ops::template rot<Inv>(o3), o3), S);
+    x[0] = Ops::add(e0, o0);
+    x[4] = Ops::sub(e0, o0);
+    x[1] = Ops::add(e1, o1);
+    x[5] = Ops::sub(e1, o1);
+    Ops::template pm_rot<Inv>(e2, o2, x[2], x[6]);
+    x[3] = Ops::add(e3, o3);
+    x[7] = Ops::sub(e3, o3);
+  }
+
+  // Twiddle multiply of leg r at column j of a radix-R stage.
+  template <bool Inv, unsigned R>
+  SIG_ALWAYS_INLINE static auto leg(const std::complex<float>* p, const float* group, std::size_t jj, std::size_t r)
+      noexcept -> v
+  {
+    const float* row = group + (r - 1) * 2 * ROW + 2 * jj;
+    return Ops::template tw_mul<Inv>(Ops::load(p), Ops::load_tw(row), Ops::load_tw(row + ROW));
+  }
+
+  template <bool Inv>
+  static auto stage2(std::complex<float>* data, const float* tw, std::size_t n, std::size_t l) noexcept -> void
+  {
+    for (std::size_t base = 0; base < n; base += 2 * l)
+    {
+      std::complex<float>* p = data + base;
+      for (std::size_t j = 0; j < l; j += K)
+      {
+        const float* group = tw + (j / GROUP) * 2 * ROW;
+        const v x0 = Ops::load(p + j);
+        const v x1 = leg<Inv, 2>(p + l + j, group, j % GROUP, 1);
+        Ops::store(p + j, Ops::add(x0, x1));
+        Ops::store(p + l + j, Ops::sub(x0, x1));
+      }
+    }
+  }
+
+  template <bool Inv>
+  static auto stage4(std::complex<float>* data, const float* tw, std::size_t n, std::size_t l) noexcept -> void
+  {
+    for (std::size_t base = 0; base < n; base += 4 * l)
+    {
+      std::complex<float>* p = data + base;
+      for (std::size_t j = 0; j < l; j += K)
+      {
+        const float* group = tw + (j / GROUP) * 3 * 2 * ROW;
+        const std::size_t jj = j % GROUP;
+        // Leg p holds residue bitrev_4(p): 0, 2, 1, 3.
+        v x0 = Ops::load(p + j);
+        v x1 = leg<Inv, 4>(p + 2 * l + j, group, jj, 1);
+        v x2 = leg<Inv, 4>(p + l + j, group, jj, 2);
+        v x3 = leg<Inv, 4>(p + 3 * l + j, group, jj, 3);
+        dft4<Inv>(x0, x1, x2, x3);
+        Ops::store(p + j, x0);
+        Ops::store(p + l + j, x1);
+        Ops::store(p + 2 * l + j, x2);
+        Ops::store(p + 3 * l + j, x3);
+      }
+    }
+  }
+
+  template <bool Inv>
+  static auto stage8(std::complex<float>* data, const float* tw, std::size_t n, std::size_t l) noexcept -> void
+  {
+    for (std::size_t base = 0; base < n; base += 8 * l)
+    {
+      std::complex<float>* p = data + base;
+      for (std::size_t j = 0; j < l; j += K)
+      {
+        const float* group = tw + (j / GROUP) * 7 * 2 * ROW;
+        const std::size_t jj = j % GROUP;
+        // Leg p holds residue bitrev_8(p): 0, 4, 2, 6, 1, 5, 3, 7.
+        v x[8];
+        x[0] = Ops::load(p + j);
+        x[4] = leg<Inv, 8>(p + l + j, group, jj, 4);
+        x[2] = leg<Inv, 8>(p + 2 * l + j, group, jj, 2);
+        x[6] = leg<Inv, 8>(p + 3 * l + j, group, jj, 6);
+        x[1] = leg<Inv, 8>(p + 4 * l + j, group, jj, 1);
+        x[5] = leg<Inv, 8>(p + 5 * l + j, group, jj, 5);
+        x[3] = leg<Inv, 8>(p + 6 * l + j, group, jj, 3);
+        x[7] = leg<Inv, 8>(p + 7 * l + j, group, jj, 7);
+        dft8<Inv>(x);
+        for (std::size_t q = 0; q < 8; ++q)
+        {
+          Ops::store(p + q * l + j, x[q]);
+        }
+      }
+    }
+  }
+
+  // Out-of-place bit-reversing first pass, K groups per vector.
+  //
+  // The blocks of K consecutive groups are visited in a scrambled order (an odd
+  // multiplier modulo the block count, which is a power of two), not in
+  // sequence. In sequence, consecutive iterations store to bit-reversed
+  // addresses: power-of-two strides that land in the same cache sets, which
+  // measured 2.5x slower than the same stores in random order -- the
+  // scattered write pattern, not the scattering, is what costs. Scrambling
+  // the block order breaks the stride and took the N = 65536 first pass from
+  // 68 us to 46 us on AVX2. The loads stay unit-stride within each vector.
+  template <bool Inv, unsigned R>
+  static auto first_vec(
+      const std::complex<float>* in,
+      std::complex<float>* out,
+      const uint32_t* group_bitrev,
+      std::size_t n) noexcept -> void
+  {
+    const std::size_t groups = n / R;
+    const std::size_t blocks = groups / K;
+    const std::size_t mask = blocks - 1;
+    for (std::size_t b = 0; b < blocks; ++b)
+    {
+      const std::size_t c = K * ((b * std::size_t{0x9E3779B1U}) & mask);
+      v x[R];
+      for (std::size_t t = 0; t < R; ++t)
+      {
+        x[t] = Ops::load(in + c + t * groups);
+      }
+      if constexpr (R == 4)
+      {
+        dft4<Inv>(x[0], x[1], x[2], x[3]);
+      }
+      else
+      {
+        dft8<Inv>(x);
+      }
+      // x[k] holds output k of K groups; transpose each run of K outputs so a
+      // register holds K consecutive outputs of one group.
+      for (std::size_t k0 = 0; k0 < R; k0 += K)
+      {
+        v y[K];
+        Ops::transpose(x + k0, y);
+        for (std::size_t i = 0; i < K; ++i)
+        {
+          Ops::store(out + group_bitrev[c + i] + k0, y[i]);
+        }
+      }
+    }
+  }
+
+  template <bool Inv>
+  static auto first4_inplace(std::complex<float>* data, std::size_t n) noexcept -> void
+  {
+    // Groups of four are contiguous and already bit-reversed: transpose K
+    // groups into lanes, run the DFT lane-wise, and transpose back.
+    const std::size_t groups = n / 4;
+    std::size_t g = 0;
+    for (; g + K <= groups; g += K)
+    {
+      std::complex<float>* d = data + 4 * g;
+      v rows[4];
+      v cols[4];
+      for (std::size_t k0 = 0; k0 < 4; k0 += K)
+      {
+        v in_rows[K];
+        for (std::size_t i = 0; i < K; ++i)
+        {
+          in_rows[i] = Ops::load(d + 4 * i + k0);
+        }
+        Ops::transpose(in_rows, cols + k0);
+      }
+      // cols[k] holds element k of K groups, in bit-reversed order 0, 2, 1, 3.
+      v y0 = cols[0];
+      v y1 = cols[2];
+      v y2 = cols[1];
+      v y3 = cols[3];
+      dft4<Inv>(y0, y1, y2, y3);
+      const v res[4] = {y0, y1, y2, y3};
+      for (std::size_t k0 = 0; k0 < 4; k0 += K)
+      {
+        Ops::transpose(res + k0, rows);
+        for (std::size_t i = 0; i < K; ++i)
+        {
+          Ops::store(d + 4 * i + k0, rows[i]);
+        }
+      }
+    }
+    sig::detail::fft_pow2::first4_inplace(data, n, Inv, g);
+  }
+
+  static auto stage(
+      std::complex<float>* data,
+      const float* tw,
+      std::size_t n,
+      std::size_t sub_len,
+      std::size_t radix,
+      bool inverse) noexcept -> void
+  {
+    if (sub_len % K != 0)
+    {
+      sig::detail::fft_pow2::dit_stage(data, tw, n, sub_len, static_cast<unsigned>(radix), inverse);
+      return;
+    }
+    switch (radix)
+    {
+    case 2:
+      inverse ? stage2<true>(data, tw, n, sub_len) : stage2<false>(data, tw, n, sub_len);
+      return;
+    case 4:
+      inverse ? stage4<true>(data, tw, n, sub_len) : stage4<false>(data, tw, n, sub_len);
+      return;
+    case 8:
+      inverse ? stage8<true>(data, tw, n, sub_len) : stage8<false>(data, tw, n, sub_len);
+      return;
+    default:
+      return;
+    }
+  }
+
+  template <unsigned R>
+  static auto first(
+      const std::complex<float>* in,
+      std::complex<float>* out,
+      const uint32_t* group_bitrev,
+      std::size_t n,
+      bool inverse) noexcept -> void
+  {
+    if (n / R < K)
+    {
+      sig::detail::fft_pow2::first_pass<R>(in, out, group_bitrev, n, inverse);
+      return;
+    }
+    inverse ? first_vec<true, R>(in, out, group_bitrev, n) : first_vec<false, R>(in, out, group_bitrev, n);
+  }
+
+  static auto first4_inplace(std::complex<float>* data, std::size_t n, bool inverse) noexcept -> void
+  {
+    inverse ? first4_inplace<true>(data, n) : first4_inplace<false>(data, n);
+  }
+};
+
+} // namespace
+
+} // namespace sig::simd::detail

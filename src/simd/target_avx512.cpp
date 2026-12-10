@@ -537,204 +537,23 @@ auto avx512_nco_mix_cf32(
   phase_inout = p;
 }
 
-auto avx512_fft_radix4_first_cf32(
-    std::complex<float>* data,
-    std::size_t n,
+// Power-of-two FFT: the shared kernels of fft_pow2_simd.hpp, with 256-bit
+// vectors. The twiddle table is laid out in groups of four columns -- one
+// 256-bit vector of interleaved complex floats -- and a 512-bit vector would
+// straddle two groups and need a gather or a second table layout. The 256-bit
+// kernels run at full speed on AVX-512 hardware, so this target uses them
+// rather than carry a layout of its own.
+using avx512_pow2 = fft_pow2_simd<avx2_fft_ops>;
+
+auto avx512_fft_pow2_cf32(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    const sig::detail::fft_pow2::layout_t& layout,
+    const uint32_t* group_bitrev,
+    const float* tw,
     bool inverse) noexcept -> void
 {
-  scalar::fft_radix4_first_scalar(data, n, inverse);
-}
-
-auto avx512_fft_radix2_stage_cf32(
-    std::complex<float>* data,
-    const std::complex<float>* twiddles,
-    std::size_t n,
-    std::size_t half_m,
-    bool inverse) noexcept -> void
-{
-  const std::size_t m = 2 * half_m;
-  const auto* pw = reinterpret_cast<const float*>(twiddles);
-  for (std::size_t base = 0; base + m <= n; base += m)
-  {
-    auto* u_ptr = data + base;
-    auto* v_ptr = data + base + half_m;
-    auto* pu = reinterpret_cast<float*>(u_ptr);
-    auto* pv = reinterpret_cast<float*>(v_ptr);
-    std::size_t j = 0;
-    if (!inverse)
-    {
-      for (; j + 8 <= half_m; j += 8)
-      {
-        const __m512 u = _mm512_loadu_ps(pu + 2 * j);
-        const __m512 t = cmul_avx512(_mm512_loadu_ps(pv + 2 * j), _mm512_loadu_ps(pw + 2 * j));
-        _mm512_storeu_ps(pu + 2 * j, _mm512_add_ps(u, t));
-        _mm512_storeu_ps(pv + 2 * j, _mm512_sub_ps(u, t));
-      }
-    }
-    else
-    {
-      for (; j + 8 <= half_m; j += 8)
-      {
-        const __m512 u = _mm512_loadu_ps(pu + 2 * j);
-        const __m512 t = cconj_mul_avx512(_mm512_loadu_ps(pv + 2 * j), _mm512_loadu_ps(pw + 2 * j));
-        _mm512_storeu_ps(pu + 2 * j, _mm512_add_ps(u, t));
-        _mm512_storeu_ps(pv + 2 * j, _mm512_sub_ps(u, t));
-      }
-    }
-    scalar::fft_radix2_group_tail(u_ptr, v_ptr, twiddles, j, half_m, inverse);
-  }
-}
-
-// Three fused radix-2 levels, 8 complex lanes at a time. See
-// scalar::fft_radix8_group_tail for the twiddle row layout and why the legs are
-// combined at distance 1, 2 and 4 rather than as a natural-order 8-point DFT.
-template <bool Inverse>
-SIG_NOINLINE auto avx512_fft_radix8_body(
-    std::complex<float>* data,
-    const std::complex<float>* tw8,
-    std::size_t n,
-    std::size_t l) noexcept -> void
-{
-  const auto tmul = [](__m512 a, __m512 b) noexcept -> __m512
-  { return Inverse ? cconj_mul_avx512(a, b) : cmul_avx512(a, b); };
-
-  const auto* w1 = reinterpret_cast<const float*>(tw8);
-  const auto* w2a = reinterpret_cast<const float*>(tw8 + l);
-  const auto* w2b = reinterpret_cast<const float*>(tw8 + 2 * l);
-  const auto* w3a = reinterpret_cast<const float*>(tw8 + 3 * l);
-  const auto* w3b = reinterpret_cast<const float*>(tw8 + 4 * l);
-  const auto* w3c = reinterpret_cast<const float*>(tw8 + 5 * l);
-  const auto* w3d = reinterpret_cast<const float*>(tw8 + 6 * l);
-
-  const std::size_t step = 8 * l;
-  for (std::size_t base = 0; base + step <= n; base += step)
-  {
-    auto* p = reinterpret_cast<float*>(data + base);
-    std::size_t j = 0;
-    for (; j + 8 <= l; j += 8)
-    {
-      const __m512 t1 = _mm512_loadu_ps(w1 + 2 * j);
-      const __m512 q1 = tmul(_mm512_loadu_ps(p + 2 * (l + j)), t1);
-      const __m512 q3 = tmul(_mm512_loadu_ps(p + 2 * (3 * l + j)), t1);
-      const __m512 q5 = tmul(_mm512_loadu_ps(p + 2 * (5 * l + j)), t1);
-      const __m512 q7 = tmul(_mm512_loadu_ps(p + 2 * (7 * l + j)), t1);
-
-      const __m512 x0 = _mm512_loadu_ps(p + 2 * j);
-      const __m512 x2 = _mm512_loadu_ps(p + 2 * (2 * l + j));
-      const __m512 x4 = _mm512_loadu_ps(p + 2 * (4 * l + j));
-      const __m512 x6 = _mm512_loadu_ps(p + 2 * (6 * l + j));
-
-      const __m512 a0 = _mm512_add_ps(x0, q1);
-      const __m512 a1 = _mm512_sub_ps(x0, q1);
-      const __m512 a2 = _mm512_add_ps(x2, q3);
-      const __m512 a3 = _mm512_sub_ps(x2, q3);
-      const __m512 a4 = _mm512_add_ps(x4, q5);
-      const __m512 a5 = _mm512_sub_ps(x4, q5);
-      const __m512 a6 = _mm512_add_ps(x6, q7);
-      const __m512 a7 = _mm512_sub_ps(x6, q7);
-
-      const __m512 t2a = _mm512_loadu_ps(w2a + 2 * j);
-      const __m512 t2b = _mm512_loadu_ps(w2b + 2 * j);
-      const __m512 r2 = tmul(a2, t2a);
-      const __m512 r3 = tmul(a3, t2b);
-      const __m512 r6 = tmul(a6, t2a);
-      const __m512 r7 = tmul(a7, t2b);
-
-      const __m512 b0 = _mm512_add_ps(a0, r2);
-      const __m512 b2 = _mm512_sub_ps(a0, r2);
-      const __m512 b1 = _mm512_add_ps(a1, r3);
-      const __m512 b3 = _mm512_sub_ps(a1, r3);
-      const __m512 b4 = _mm512_add_ps(a4, r6);
-      const __m512 b6 = _mm512_sub_ps(a4, r6);
-      const __m512 b5 = _mm512_add_ps(a5, r7);
-      const __m512 b7 = _mm512_sub_ps(a5, r7);
-
-      const __m512 s4 = tmul(b4, _mm512_loadu_ps(w3a + 2 * j));
-      const __m512 s5 = tmul(b5, _mm512_loadu_ps(w3b + 2 * j));
-      const __m512 s6 = tmul(b6, _mm512_loadu_ps(w3c + 2 * j));
-      const __m512 s7 = tmul(b7, _mm512_loadu_ps(w3d + 2 * j));
-
-      _mm512_storeu_ps(p + 2 * j, _mm512_add_ps(b0, s4));
-      _mm512_storeu_ps(p + 2 * (l + j), _mm512_add_ps(b1, s5));
-      _mm512_storeu_ps(p + 2 * (2 * l + j), _mm512_add_ps(b2, s6));
-      _mm512_storeu_ps(p + 2 * (3 * l + j), _mm512_add_ps(b3, s7));
-      _mm512_storeu_ps(p + 2 * (4 * l + j), _mm512_sub_ps(b0, s4));
-      _mm512_storeu_ps(p + 2 * (5 * l + j), _mm512_sub_ps(b1, s5));
-      _mm512_storeu_ps(p + 2 * (6 * l + j), _mm512_sub_ps(b2, s6));
-      _mm512_storeu_ps(p + 2 * (7 * l + j), _mm512_sub_ps(b3, s7));
-    }
-    if (j < l)
-    {
-      scalar::fft_radix8_group_tail(data + base, tw8, j, l, Inverse);
-    }
-  }
-}
-
-auto avx512_fft_radix8_stage_cf32(
-    std::complex<float>* data,
-    const std::complex<float>* tw8,
-    std::size_t n,
-    std::size_t eighth_m,
-    bool inverse) noexcept -> void
-{
-  if (inverse)
-  {
-    avx512_fft_radix8_body<true>(data, tw8, n, eighth_m);
-  }
-  else
-  {
-    avx512_fft_radix8_body<false>(data, tw8, n, eighth_m);
-  }
-}
-
-auto avx512_fft_radix4_stage_cf32(
-    std::complex<float>* data,
-    const std::complex<float>* tw1,
-    const std::complex<float>* tw2,
-    std::size_t n,
-    std::size_t quarter_m,
-    bool inverse) noexcept -> void
-{
-  const std::size_t step = 4 * quarter_m;
-  const float* pw1 = reinterpret_cast<const float*>(tw1);
-  const float* pw2_a = reinterpret_cast<const float*>(tw2);
-  const float* pw2_b = reinterpret_cast<const float*>(tw2 + quarter_m);
-
-  for (std::size_t base = 0; base + step <= n; base += step)
-  {
-    auto* base_ptr = data + base;
-    auto* p0 = reinterpret_cast<float*>(base_ptr);
-    auto* p1 = reinterpret_cast<float*>(base_ptr + quarter_m);
-    auto* p2 = reinterpret_cast<float*>(base_ptr + 2 * quarter_m);
-    auto* p3 = reinterpret_cast<float*>(base_ptr + 3 * quarter_m);
-
-    std::size_t j = 0;
-    for (; j + 8 <= quarter_m; j += 8)
-    {
-      const __m512 x0 = _mm512_loadu_ps(p0 + 2 * j);
-      const __m512 x1 = _mm512_loadu_ps(p1 + 2 * j);
-      const __m512 x2 = _mm512_loadu_ps(p2 + 2 * j);
-      const __m512 x3 = _mm512_loadu_ps(p3 + 2 * j);
-      const __m512 w1 = _mm512_loadu_ps(pw1 + 2 * j);
-      const __m512 w2a = _mm512_loadu_ps(pw2_a + 2 * j);
-      const __m512 w2b = _mm512_loadu_ps(pw2_b + 2 * j);
-
-      const __m512 t0 = inverse ? cconj_mul_avx512(x1, w1) : cmul_avx512(x1, w1);
-      const __m512 t1 = inverse ? cconj_mul_avx512(x3, w1) : cmul_avx512(x3, w1);
-      const __m512 u0 = _mm512_add_ps(x0, t0);
-      const __m512 u1 = _mm512_sub_ps(x0, t0);
-      const __m512 u2 = _mm512_add_ps(x2, t1);
-      const __m512 u3 = _mm512_sub_ps(x2, t1);
-
-      const __m512 t2 = inverse ? cconj_mul_avx512(u2, w2a) : cmul_avx512(u2, w2a);
-      const __m512 t3 = inverse ? cconj_mul_avx512(u3, w2b) : cmul_avx512(u3, w2b);
-      _mm512_storeu_ps(p0 + 2 * j, _mm512_add_ps(u0, t2));
-      _mm512_storeu_ps(p2 + 2 * j, _mm512_sub_ps(u0, t2));
-      _mm512_storeu_ps(p1 + 2 * j, _mm512_add_ps(u1, t3));
-      _mm512_storeu_ps(p3 + 2 * j, _mm512_sub_ps(u1, t3));
-    }
-    scalar::fft_radix4_group_tail(base_ptr, tw1, tw2, j, quarter_m, inverse);
-  }
+  sig::detail::fft_pow2::execute<avx512_pow2>(in, out, layout, group_bitrev, tw, inverse);
 }
 
 // Vectorized odd-radix Stockham stage, k-major. See the AVX2 copy in
@@ -1151,16 +970,6 @@ auto avx512_polar_transform_u8(uint8_t* bits, std::size_t n) noexcept -> void
 }
 
 
-auto avx512_fft_bitrev_radix4_cf32(
-    const std::complex<float>* in,
-    std::complex<float>* out,
-    const uint32_t* bitrev4,
-    std::size_t n,
-    bool inverse) noexcept -> void
-{
-  fft_bitrev_radix4_avx2(in, out, bitrev4, n, inverse);
-}
-
 auto avx512_fft_stockham_l1_cf32(
     const std::complex<float>* src,
     std::complex<float>* dst,
@@ -1337,10 +1146,6 @@ const target_table_t AVX512_TABLE = {
     avx512_quantize_llr8_f32,
     avx512_llr8_sat_add,
     avx512_nco_mix_cf32,
-    avx512_fft_radix4_first_cf32,
-    avx512_fft_radix2_stage_cf32,
-    avx512_fft_radix4_stage_cf32,
-    avx512_fft_radix8_stage_cf32,
     avx512_fft_stockham_stage_cf32,
     avx512_viterbi_acs_i16,
     avx512_crc32_ieee,
@@ -1353,7 +1158,7 @@ const target_table_t AVX512_TABLE = {
     avx512_polar_hard_decide_f32,
     avx512_polar_psum_combine_u8,
     avx512_polar_transform_u8,
-    avx512_fft_bitrev_radix4_cf32,
+    avx512_fft_pow2_cf32,
     avx512_fft_stockham_l1_cf32,
     avx512_polar_batch_hard_u8,
     avx512_polar_batch_llr_sum_f32,
@@ -1367,7 +1172,6 @@ const target_table_t AVX512_TABLE = {
     avx512_fir_block_gather_cf32,
     avx512_fir_block_f32,
     avx512_resamp_arb_block_cf32,
-    true,
 };
 
 } // namespace
