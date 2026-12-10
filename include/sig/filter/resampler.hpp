@@ -356,6 +356,19 @@ private:
   bool m_valid = false;
 };
 
+// How `arbitrary_resampler_t` lands between polyphase arms.
+enum class arm_blend_e : uint8_t
+{
+  // Two dot products per output: the arm below the wanted phase, plus the
+  // difference to the arm above scaled by how far between them the phase falls.
+  // The arm count then sets only the interpolation error, not the phase error,
+  // which is what lets `set_rate` move continuously without audible steps.
+  interpolated,
+  // One dot product per output, from the nearest arm. Half the arithmetic, and
+  // the phase resolution is whatever the arm count gives on its own.
+  nearest,
+};
+
 // Continuous arbitrary-rate polyphase resampler (`rate = fs_out / fs_in` > 0).
 //
 // Uses an N_arms-branch (default 64) Kaiser polyphase bank plus derivative
@@ -486,7 +499,31 @@ public:
     std::size_t produced = 0;
   };
 
+  // Select the arm blend. Changeable between calls: it alters cost and accuracy,
+  // not the filter or the streaming state, so a caller can run interpolated
+  // while tracking a drifting clock and nearest once the rate has settled.
+  auto set_arm_blend(arm_blend_e blend) noexcept -> void
+  {
+    m_blend = blend;
+  }
+
+  [[nodiscard]] auto arm_blend() const noexcept -> arm_blend_e
+  {
+    return m_blend;
+  }
+
   auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> resample_count_t
+  {
+    // Chosen once per call, not once per output: the whole point of the nearest
+    // mode is to drop a dot product, which a branch inside the loop would spend
+    // part of again.
+    return m_blend == arm_blend_e::nearest ? process_impl<arm_blend_e::nearest>(in, out)
+                                           : process_impl<arm_blend_e::interpolated>(in, out);
+  }
+
+private:
+  template <arm_blend_e Blend>
+  auto process_impl(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> resample_count_t
   {
     if (!m_valid)
     {
@@ -511,20 +548,44 @@ public:
       }
 
       const double scaled = m_mu * arms_d;
-      auto arm_idx = static_cast<std::size_t>(scaled);
-      if (arm_idx >= m_num_arms)
+      std::size_t arm_idx = 0;
+      TapT frac{};
+      if constexpr (Blend == arm_blend_e::nearest)
       {
-        arm_idx = m_num_arms - 1;
+        // Rounded rather than truncated. The bank already carries a guard arm
+        // at phase 1.0 for the interpolated mode to reach, so index
+        // `m_num_arms` is valid here and rounding halves the worst-case phase
+        // error for the same single dot product.
+        arm_idx = static_cast<std::size_t>(scaled + 0.5);
+        if (arm_idx > m_num_arms)
+        {
+          arm_idx = m_num_arms;
+        }
       }
-      const auto frac = static_cast<TapT>(scaled - static_cast<double>(arm_idx));
+      else
+      {
+        arm_idx = static_cast<std::size_t>(scaled);
+        if (arm_idx >= m_num_arms)
+        {
+          arm_idx = m_num_arms - 1;
+        }
+        frac = static_cast<TapT>(scaled - static_cast<double>(arm_idx));
+      }
 
       const auto win = m_delay.window();
       const auto h0 = m_bank_rev.span().subspan(arm_idx * m_taps_per_arm, m_taps_per_arm);
-      const auto dh = m_diff_rev.span().subspan(arm_idx * m_taps_per_arm, m_taps_per_arm);
 
-      const SampleT y0 = detail::eval_fir_dot<SampleT, TapT>(win, h0);
-      const SampleT dy = detail::eval_fir_dot<SampleT, TapT>(win, dh);
-      out[out_idx++] = y0 + dy * frac;
+      if constexpr (Blend == arm_blend_e::nearest)
+      {
+        out[out_idx++] = detail::eval_fir_dot<SampleT, TapT>(win, h0);
+      }
+      else
+      {
+        const auto dh = m_diff_rev.span().subspan(arm_idx * m_taps_per_arm, m_taps_per_arm);
+        const SampleT y0 = detail::eval_fir_dot<SampleT, TapT>(win, h0);
+        const SampleT dy = detail::eval_fir_dot<SampleT, TapT>(win, dh);
+        out[out_idx++] = y0 + dy * frac;
+      }
 
       m_mu += m_step;
       const auto whole = static_cast<std::size_t>(m_mu);
@@ -535,13 +596,13 @@ public:
     return {in_idx, out_idx};
   }
 
-private:
   aligned_buffer_t<TapT> m_bank_rev;
   aligned_buffer_t<TapT> m_diff_rev;
   mirrored_delay_t<SampleT, std::dynamic_extent> m_delay;
   double m_rate = 1.0;
   double m_step = 1.0;
   double m_mu = 0.0;
+  arm_blend_e m_blend = arm_blend_e::interpolated;
   std::size_t m_num_arms = 64;
   std::size_t m_taps_per_arm = 16;
   std::size_t m_in_needed = 1;

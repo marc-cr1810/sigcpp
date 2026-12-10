@@ -283,9 +283,9 @@ auto bench_resampler() -> void
   // the msresamp column would say sigcpp is slow when what it really shows is
   // that sigcpp has no fixed-ratio path.
   std::printf("\nArbitrary-ratio resampler, complex float, microseconds for 65536 input samples\n");
-  std::printf("%-10s %10s %10s %10s %10s %9s %9s\n", "ratio", "sig-arb", "sig-fixed", "liq-resamp", "liq-msres",
-              "vs resamp", "vs msres");
-  std::printf("%s\n", std::string(76, '-').c_str());
+  std::printf("%-9s %9s %9s %9s %10s %9s %9s\n", "ratio", "sig-arb", "sig-near", "sig-fixed", "liq-resamp",
+              "liq-msres", "arb/liq");
+  std::printf("%s\n", std::string(78, '-').c_str());
 
   constexpr std::size_t IN_LEN = 65536;
   // Each rate carries the L/M it really is, so the fixed-ratio classes can be
@@ -319,7 +319,15 @@ auto bench_resampler() -> void
       std::printf("%-12.4f configure failed\n", static_cast<double>(rate));
       continue;
     }
-    const double t_sig = best_us([&] { (void)rs.process(in.span(), out.span()); }, IN_LEN);
+    const double t_sig = best_us([&] { rs.reset(); (void)rs.process(in.span(), out.span()); }, IN_LEN);
+
+    // The nearest-arm mode: one dot product per output instead of two. Listed
+    // beside the interpolated one because it is not the same output -- it has
+    // the accuracy the arm count alone gives, so this column is a cost/accuracy
+    // choice and not a faster way to compute the same thing.
+    rs.set_arm_blend(arm_blend_e::nearest);
+    const double t_near = best_us([&] { rs.reset(); (void)rs.process(in.span(), out.span()); }, IN_LEN);
+    rs.set_arm_blend(arm_blend_e::interpolated);
 
     std::vector<liquid_float_complex> lin(IN_LEN);
     std::vector<liquid_float_complex> lout(out_cap);
@@ -373,17 +381,20 @@ auto bench_resampler() -> void
 
     // The ratios compare liquid against whichever sigcpp class suits the rate,
     // which is the only comparison that says anything about the libraries.
-    const double best_sig = t_fixed > 0.0 ? t_fixed : t_sig;
+    // liquid's resamp interpolates between arms too -- (1 - mu) * y0 + mu * y1 --
+    // so sig-arb against liq-resamp is the like-for-like ratio. sig-near is not
+    // part of it: it computes a less accurate output.
+    char fixed_cell[16];
     if (t_fixed > 0.0)
     {
-      std::printf("%-10.4f %10.2f %10.2f %10.2f %10.2f %8.2fx %8.2fx\n", static_cast<double>(rate), t_sig, t_fixed,
-                  t_ar, t_liq, t_ar / best_sig, t_liq / best_sig);
+      std::snprintf(fixed_cell, sizeof fixed_cell, "%9.2f", t_fixed);
     }
     else
     {
-      std::printf("%-10.4f %10.2f %10s %10.2f %10.2f %8.2fx %8.2fx\n", static_cast<double>(rate), t_sig, "-", t_ar,
-                  t_liq, t_ar / best_sig, t_liq / best_sig);
+      std::snprintf(fixed_cell, sizeof fixed_cell, "%9s", "-");
     }
+    std::printf("%-9.4f %9.2f %9.2f %s %10.2f %9.2f %8.2fx\n", static_cast<double>(rate), t_sig, t_near, fixed_cell,
+                t_ar, t_liq, t_ar / t_sig);
   }
 #else
   std::printf("\n  (liquid-dsp not found: install libliquid-dev for the resampler comparison)\n");

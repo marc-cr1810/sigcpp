@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <complex>
+#include <numbers>
 #include <random>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
@@ -423,5 +424,151 @@ TEST_CASE("Halfband interpolation equals the general polyphase it specialises", 
     REQUIRE_FALSE(hb.configure(std::span<const float>(bad.span())));
     aligned_buffer_t<float> tiny(3);
     REQUIRE_FALSE(hb.configure(std::span<const float>(tiny.span())));
+  }
+}
+
+TEST_CASE("Nearest-arm resampling is exact on arm-commensurate rates and trades SNR for work elsewhere",
+          "[filter][resampler][nearest]")
+{
+  // The nearest mode drops one of the two dot products per output. Where the
+  // wanted phase lands exactly on an arm there is nothing to interpolate, so
+  // the two modes must agree bit-for-bit -- which is the strongest available
+  // check that the mode selects the right arm and applies the right taps.
+  // Everywhere else it is a deliberate accuracy loss, so the rest of this case
+  // bounds that loss rather than denying it.
+  constexpr std::size_t ARMS = 64;
+  constexpr std::size_t IN_LEN = 4096;
+
+  const auto make_input = [](std::size_t n)
+  {
+    aligned_buffer_t<std::complex<float>> in(n);
+    std::mt19937 rng(0x7E57u);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      in[i] = {dist(rng), dist(rng)};
+    }
+    return in;
+  };
+
+  SECTION("arm-commensurate rates give identical output in both modes")
+  {
+    // mu * ARMS is an integer at every output for these, so frac is always zero.
+    for (const double rate : {1.0, 0.5, 2.0, 0.25, 4.0})
+    {
+      const auto in = make_input(IN_LEN);
+      const std::size_t cap = static_cast<std::size_t>(static_cast<double>(IN_LEN) * rate) + 64;
+
+      aligned_buffer_t<std::complex<float>> a(cap);
+      aligned_buffer_t<std::complex<float>> b(cap);
+      arbitrary_resampler_t<std::complex<float>> ri;
+      arbitrary_resampler_t<std::complex<float>> rn;
+      REQUIRE(ri.configure(rate, 16, ARMS, 60.0));
+      REQUIRE(rn.configure(rate, 16, ARMS, 60.0));
+      REQUIRE(ri.arm_blend() == arm_blend_e::interpolated);
+      rn.set_arm_blend(arm_blend_e::nearest);
+      REQUIRE(rn.arm_blend() == arm_blend_e::nearest);
+
+      const auto ra = ri.process(in.span(), a.span());
+      const auto rb = rn.process(in.span(), b.span());
+      REQUIRE(rb.produced == ra.produced);
+      REQUIRE(rb.consumed == ra.consumed);
+      for (std::size_t i = 0; i < ra.produced; ++i)
+      {
+        INFO("rate=" << rate << " i=" << i);
+        REQUIRE(a[i].real() == b[i].real());
+        REQUIRE(a[i].imag() == b[i].imag());
+      }
+    }
+  }
+
+  // SNR of a resampled tone against the ideal, with the constant gain and delay
+  // fitted out. Arm quantization lands here as a noise floor.
+  const auto tone_snr_db = [](std::size_t arms, arm_blend_e blend, double rate) -> double
+  {
+    constexpr std::size_t N = 1U << 14;
+    const double f0 = 0.0371;  // deliberately not commensurate with any arm count
+    aligned_buffer_t<std::complex<float>> in(N);
+    for (std::size_t i = 0; i < N; ++i)
+    {
+      const double ph = 2.0 * std::numbers::pi * f0 * static_cast<double>(i);
+      in[i] = {static_cast<float>(std::cos(ph)), static_cast<float>(std::sin(ph))};
+    }
+    arbitrary_resampler_t<std::complex<float>> rs;
+    if (!rs.configure(rate, 16, arms, 80.0))
+    {
+      return -1e9;
+    }
+    rs.set_arm_blend(blend);
+    aligned_buffer_t<std::complex<float>> out(static_cast<std::size_t>(static_cast<double>(N) * rate) + 64);
+    const auto r = rs.process(in.span(), out.span());
+    const std::size_t skip = 256;
+    if (r.produced <= skip + 1024)
+    {
+      return -1e9;
+    }
+    const std::size_t n = r.produced - skip;
+    const double fo = f0 / rate;
+    std::complex<double> acc{};
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      const double ph = 2.0 * std::numbers::pi * fo * static_cast<double>(skip + i);
+      acc += std::complex<double>(out[skip + i]) * std::conj(std::complex<double>{std::cos(ph), std::sin(ph)});
+    }
+    const std::complex<double> g = acc / static_cast<double>(n);
+    double err = 0.0;
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      const double ph = 2.0 * std::numbers::pi * fo * static_cast<double>(skip + i);
+      err += std::norm(std::complex<double>(out[skip + i]) - g * std::complex<double>{std::cos(ph), std::sin(ph)});
+    }
+    return err <= 0.0 ? 200.0 : 10.0 * std::log10(std::norm(g) * static_cast<double>(n) / err);
+  };
+
+  SECTION("the accuracy each mode delivers is what the arm count says it should be")
+  {
+    const double rate = 1.2345;
+
+    // Interpolated: the arm count sets only the interpolation error, so the
+    // floor is the prototype's own stopband and more arms change nothing.
+    const double i64 = tone_snr_db(64, arm_blend_e::interpolated, rate);
+    const double i256 = tone_snr_db(256, arm_blend_e::interpolated, rate);
+    INFO("interpolated 64 arms " << i64 << " dB, 256 arms " << i256 << " dB");
+    REQUIRE(i64 > 80.0);
+    REQUIRE(std::abs(i64 - i256) < 3.0);
+
+    // Nearest: the arm count IS the phase resolution, so each doubling buys
+    // about 6 dB. Measured 59.5, 65.5, 71.4, 77.1 at 64, 128, 256 and 512.
+    const double n64 = tone_snr_db(64, arm_blend_e::nearest, rate);
+    const double n256 = tone_snr_db(256, arm_blend_e::nearest, rate);
+    INFO("nearest 64 arms " << n64 << " dB, 256 arms " << n256 << " dB");
+    REQUIRE(n64 > 50.0);
+    REQUIRE(n64 < i64 - 15.0);
+    REQUIRE(n256 > n64 + 8.0);
+    REQUIRE(n256 < n64 + 16.0);
+  }
+
+  SECTION("switching mode mid-stream keeps the filter state")
+  {
+    // The mode changes cost and accuracy, not the filter or the delay line, so
+    // a switch must not restart the stream or drop a sample.
+    const auto in = make_input(IN_LEN);
+    aligned_buffer_t<std::complex<float>> out(IN_LEN * 2);
+    arbitrary_resampler_t<std::complex<float>> rs;
+    REQUIRE(rs.configure(1.2345, 16, ARMS, 60.0));
+
+    std::size_t ci = 0;
+    std::size_t co = 0;
+    for (std::size_t chunk = 0; chunk < 8; ++chunk)
+    {
+      rs.set_arm_blend((chunk % 2 == 0) ? arm_blend_e::interpolated : arm_blend_e::nearest);
+      const std::size_t ni = std::min<std::size_t>(512, IN_LEN - ci);
+      const auto r = rs.process(in.span().subspan(ci, ni), out.span().subspan(co));
+      ci += r.consumed;
+      co += r.produced;
+    }
+    REQUIRE(ci == IN_LEN);
+    // 1.2345 outputs per input, less the samples still in the delay line.
+    REQUIRE(co > static_cast<std::size_t>(1.2f * static_cast<float>(IN_LEN)) - 64);
   }
 }
