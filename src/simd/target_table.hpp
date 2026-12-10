@@ -24,6 +24,9 @@ namespace sig::simd::detail
 
 // Whole-buffer kernel table. The indirect call is paid once per span invocation
 // rather than per sample, keeping inner vector loops free of dispatch overhead.
+// Each target fills this in with designated initializers (`.name = value`),
+// so an entry can neither land in the wrong slot nor be left out without
+// -Wmissing-field-initializers saying so; new kernels go at the end.
 struct target_table_t
 {
   arch_e arch;
@@ -103,6 +106,7 @@ struct target_table_t
   void (*resamp_arb_block_cf32)(const std::complex<float>* in, const float* bank_rev, const float* diff_rev, const uint32_t* pos, const uint32_t* arm, const float* frac, std::size_t count, std::size_t taps, bool interpolated, std::complex<float>* out) noexcept;
   void (*fm_discriminate_cf32)(const std::complex<float>* in, std::complex<float> prev, float gain, float* out, std::size_t n) noexcept;
   void (*fm_modulate_cf32)(const float* in, float scale, uint32_t& phase_inout, std::complex<float>* out, std::size_t n) noexcept;
+  void (*resamp_arb_block_f32)(const float* in, const float* bank_rev, const float* diff_rev, const uint32_t* pos, const uint32_t* arm, const float* frac, std::size_t count, std::size_t taps, bool interpolated, float* out) noexcept;
 
 };
 

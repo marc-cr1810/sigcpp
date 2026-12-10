@@ -92,7 +92,7 @@ The two AGC loops regulate different things. sigcpp's per-sample loop works in t
 | 16-QAM modulate / hard / soft | 99 / 592 / 2273 | 150 / 3038 / 7766 | 1.5× / 5.1× / 3.4× |
 | 64-QAM modulate / hard / soft | 141 / 312 / 4340 | 150 / 3838 / 10000 | 1.07× / 12× / 2.3× |
 | GMSK (h = 0.5, BT 0.3, 4 sps) modulate / demodulate | 1556 / 438 | 1468 / 1237 | **0.94×** / 2.8× |
-| Analog FM (k<sub>f</sub> 0.3) modulate / demodulate, per sample | 199 / 69 | 266 / 985 | 1.3× / 14× |
+| Analog FM (k<sub>f</sub> 0.3) modulate / demodulate, per sample | 200 / 69 | 266 / 988 | 1.3× / 14× |
 
 The two FM implementations make different accuracy trade-offs:
 - **liquid's `freqmod`** looks up a 1024-entry table. Demodulated exactly, its output is off by 3.2e-3 of full scale.
@@ -126,45 +126,49 @@ Every variant receives the input one chunk at a time, and the chunk size is the 
 
 **Receiver.** ci16 → cf32 → mix down → FIR decimate ×4 (65 taps) → AGC (gain updated every 64 samples) → arbitrary resample ×0.7183. Times are in ms per 1M samples in:
 
-| chunk | sig pipe | sig blocks | liquid blocks | liquid fused | sig blocks vs pipe | liquid vs pipe |
+| chunk | sig pipe | sig blocks | liquid blocks | liquid fused | pipe vs sig blocks | liquid vs pipe |
 |---|---:|---:|---:|---:|---:|---:|
-| 256 | 12.5 | 11.9 | 44.0 | 50.2 | 1.05× faster | 3.5× / 4.0× slower |
-| 1024 | 10.1 | 9.0 | 45.8 | 54.6 | 1.12× faster | 4.6× / 5.4× slower |
-| 4096 | 9.95 | 8.09 | 43.9 | 49.8 | 1.23× faster | 4.4× / 5.0× slower |
-| 65536 | 9.92 | 8.04 | 44.2 | 49.9 | 1.23× faster | 4.5× / 5.0× slower |
-| all at once | 9.94 | 8.75 | 44.8 | 54.4 | 1.14× faster | 4.5× / 5.5× slower |
+| 256 | 12.7 | 12.0 | 43.6 | 49.8 | 6% slower | 3.4× / 3.9× slower |
+| 1024 | 9.66 | 8.94 | 44.2 | 50.1 | 8% slower | 4.6× / 5.2× slower |
+| 4096 | 9.50 | 8.47 | 44.5 | 50.1 | 12% slower | 4.7× / 5.3× slower |
+| 65536 | 9.37 | 8.28 | 44.3 | 50.1 | 13% slower | 4.7× / 5.3× slower |
+| all at once | 9.72 | 9.60 | 44.8 | 54.9 | 1% slower | 4.6× / 5.6× slower |
 
-With the AGC updating its gain every sample, the same rate as liquid's, sigcpp takes 21.5–25.8 ms and is 1.7–2.3× faster than liquid.
+With the AGC updating its gain every sample, the same rate as liquid's, sigcpp takes 21.5–26.0 ms and is 1.7–2.4× faster than liquid.
 
 **Transmitter.** QPSK symbols → RRC interpolate ×4 (33 taps) → mix up → scale → ci16. Times are in ms per 1M samples out:
 
 | chunk (output samples) | sig pipe | sig blocks | liquid blocks | liquid fused |
 |---|---:|---:|---:|---:|
-| 256 | 9.31 | 8.93 | 29.6 | 29.4 |
-| 4096 | 7.58 | 6.41 | 29.7 | 29.4 |
-| 65536 | 7.55 | 6.33 | 30.5 | 29.6 |
+| 256 | 9.40 | 8.89 | 29.4 | 29.8 |
+| 4096 | 7.59 | 6.40 | 29.4 | 29.7 |
+| 65536 | 7.57 | 6.32 | 30.4 | 29.8 |
 
-**FM broadcast receiver.** ci16 at 1 MS/s → mix down 200 kHz → FIR decimate ×4 (65 taps) → FM demodulate (75 kHz deviation) → 75 µs de-emphasis → arbitrary resample to 48 kHz. The last two stages run on real float audio. Times are in ms per 1M samples in:
+**FM broadcast receiver.** ci16 at 1 MS/s → mix down 200 kHz → FIR decimate ×4 (65 taps) → FM demodulate (75 kHz deviation) → 75 µs de-emphasis → arbitrary resample to 48 kHz. The last two stages run on real float audio, through the real-float resampler kernel. Times are in ms per 1M samples in:
 
 | chunk | sig pipe | sig blocks | liquid blocks | liquid fused |
 |---|---:|---:|---:|---:|
-| 256 | 10.6 | 10.8 | 32.5 | 35.9 |
-| 1024 | 9.20 | 9.19 | 32.5 | 35.7 |
-| 4096 | 9.10 | 8.79 | 32.4 | 35.7 |
-| 65536 | 9.07 | 8.80 | 32.9 | 35.6 |
-| all at once | 9.07 | 9.87 | 33.2 | 35.7 |
+| 256 | 11.1 | 10.3 | 32.3 | 35.8 |
+| 1024 | 9.14 | 8.46 | 32.4 | 35.7 |
+| 4096 | 8.94 | 7.95 | 32.3 | 35.7 |
+| 65536 | 9.04 | 7.91 | 32.8 | 35.6 |
+| all at once | 9.10 | 8.63 | 33.4 | 35.6 |
 
-Here the pipe is within 3% of block by block, because after the decimator the stages are cheap per sample. The pipe and block-by-block outputs agree to 2.4e-7.
+In every chain the pipe and the block-by-block run agree to rounding (2.5e-7 relative for the receivers; the transmitter's 3.1e-5 is the ci16 quantization step).
 
 What this shows:
 - **sigcpp is 3–5× faster than liquid for a whole chain,** in either of liquid's styles. The gain comes from the blocks themselves.
-- **Fusing a chain into a pipe does not currently beat calling the blocks yourself.** At any chunk of 1024 samples or more, block by block is 10–23% faster.
+- **Fusing a chain into a pipe does not beat calling the blocks yourself on this machine.** At chunks of 1024 or more, the pipe takes 8–20% longer.
 
-The cache footprint the pipe saves does not matter much on this machine: even 8 MB intermediate buffers ("all at once") cost block by block only about 9%. Call overhead matters more. The pipe sizes its tile by the first stage. After a ×4 decimator, every downstream stage gets 128 samples per call, and the AGC and resampler pay their per-call setup on each one. A larger tile closes the gap. This is the receiver pipe with the whole input in one call:
+The cache footprint the pipe saves does not matter much here: even 8 MB intermediate buffers ("all at once") cost block by block only about 10%. Call count matters more. The pipe runs every stage on a 512-sample tile, where block by block runs each stage once per chunk.
+
+That used to be worse after a decimator. The pipe ran each stage on whatever one input tile became, so after a ×4 decimator every later stage was called with 128 samples. The pipe now runs a stage only once its input tile is full, so those stages get 512-sample calls too. On the receiver that took about 5% off; the remaining gap is the 512-sample tile itself. A larger tile closes most of it. This is the receiver pipe with the whole input in one call:
 
 | tile | 64 | 128 | 256 | 512 (default) | 1024 | 2048 | 4096 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| ms | 23.6 | 16.6 | 12.1 | 9.96 | 9.00 | 8.47 | 8.30 |
+| ms | 18.4 | 14.7 | 11.8 | 10.2 | 9.60 | 9.18 | 9.07 |
+
+The default stays at 512 because the tiles live on the stack, one per stage boundary: 2048 would put 64 KB on the stack for this five-stage receiver, too much for the freestanding builds the pipe also serves. `make_pipeline<2048>(...)` picks a larger one where the stack allows it.
 
 The pipe's other advantages are unaffected by this:
 - no intermediate buffers to size or allocate;
@@ -183,3 +187,8 @@ A decimator now stops only at an input that needs an output slot it does not hav
 The FM chain found a second bug. `arbitrary_resampler_t` and `polyphase_resampler_t` run a per-sample prologue until their filter window lies inside the current call's input, then hand over to a SIMD block kernel. That kernel exists only for complex float. For real or double samples, the prologue still stopped at the hand-over point. Each call produced a few outputs, and `consumed` reported the rest of the input as unread.
 
 A caller that loops on `consumed` got the right output slowly. A pipe, or a caller that assumes all input is consumed, lost most of the signal. Types without a block kernel now run per sample to the end of the call. A test in `tests/multirate_test.cpp` resamples whole buffers as float, double and complex double, and holds each to the complex-float result.
+
+The same consistency pass found three more:
+- **Rate changers did not say where to resume.** Decimators and interpolators returned only the outputs they wrote. Given too small an `out`, a decimator stopped partway through its input and the caller could not tell which inputs to offer again. Every block that changes the rate now returns `io_count_t { consumed, produced }`, the same struct the resamplers, timing loops and pipes return. A test resumes each one from `consumed` with output buffers as small as one sample and matches a single large call.
+- **The block-gain AGC depended on how its input was split.** With `set_gain_interval(64)` it updated its gain at the end of every call, even partway through a block. The pipe used to call it in multiples of 64 and hid this; the new full-tile scheduler exposed it as a 4.5% pipe-vs-blocks mismatch. A gain block now carries across calls, and a test runs five chunkings against one call bit for bit.
+- **`agc_t` could not be default-constructed.** Two constructors both accepted no arguments, so `agc_t<...> a;` did not compile. The level is now a required argument of the second.

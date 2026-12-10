@@ -111,12 +111,14 @@ template <sample_c SampleT, sample_c TapT>
          (std::is_same_v<SampleT, std::complex<float>> && std::is_same_v<TapT, float>);
 }
 
-// Whether the arbitrary-ratio resampler's block kernel covers this pair. It is
-// complex-float only, so the other instantiations keep the per-sample path.
+// Whether the resamplers' block kernel covers this pair: float taps on real or
+// complex float samples, the same pairs fir_block_available() covers. Double
+// precision keeps the per-sample path.
 template <sample_c SampleT, sample_c TapT>
 [[nodiscard]] constexpr auto resamp_block_available() noexcept -> bool
 {
-  return std::is_same_v<SampleT, std::complex<float>> && std::is_same_v<TapT, float>;
+  return (std::is_same_v<SampleT, float> || std::is_same_v<SampleT, std::complex<float>>) &&
+         std::is_same_v<TapT, float>;
 }
 
 // Bring the delay line up to date after a block path ran without pushing.
@@ -439,11 +441,11 @@ public:
     return detail::scale_position(out, static_cast<int64_t>(m_factor), 1, -group_delay());
   }
 
-  // Process `in` and write decimated samples to `out`. Returns the number of
-  // output samples written. Every input is consumed up to the first one that
-  // would need an output slot `out` does not have, so an `out` with room for
-  // the outputs `in` yields always takes all of `in`.
-  constexpr auto process(std::span<const SampleT> in, std::span<output_t> out) noexcept -> std::size_t
+  // Process `in` and write decimated samples to `out`. Every input is consumed
+  // up to the first one that would need an output slot `out` does not have, so
+  // an `out` with room for the outputs `in` yields always takes all of `in`;
+  // otherwise `consumed` says where to resume.
+  constexpr auto process(std::span<const SampleT> in, std::span<output_t> out) noexcept -> io_count_t
   {
     const std::size_t nt = Extent;
     std::size_t produced = 0;
@@ -460,7 +462,7 @@ public:
       // taken: stopping on them too dropped them from the stream.
       if (m_phase == 0 && produced >= out.size())
       {
-        return produced;
+        return {i, produced};
       }
       m_delay.push(in[i]);
       if (m_phase == 0)
@@ -503,7 +505,7 @@ public:
       }
       m_phase = (m_phase + 1 == m_factor) ? 0 : (m_phase + 1);
     }
-    return produced;
+    return {i, produced};
   }
 
 private:
@@ -582,7 +584,7 @@ public:
 
   // As for the fixed-length form: every input is consumed up to the first one
   // that would need an output slot `out` does not have.
-  auto process(std::span<const SampleT> in, std::span<output_t> out) noexcept -> std::size_t
+  auto process(std::span<const SampleT> in, std::span<output_t> out) noexcept -> io_count_t
   {
     const std::size_t nt = m_rev_taps.size();
     std::size_t produced = 0;
@@ -599,7 +601,7 @@ public:
       // taken: stopping on them too dropped them from the stream.
       if (m_phase == 0 && produced >= out.size())
       {
-        return produced;
+        return {i, produced};
       }
       m_delay.push(in[i]);
       if (m_phase == 0)
@@ -642,7 +644,7 @@ public:
       }
       m_phase = (m_phase + 1 == m_factor) ? 0 : (m_phase + 1);
     }
-    return produced;
+    return {i, produced};
   }
 
 private:
@@ -753,12 +755,19 @@ public:
     }
   }
 
-  // Process up to `min(in.size(), out.size() / factor())` input samples; returns outputs written.
-  auto process(std::span<const SampleT> in, std::span<output_t> out) noexcept -> std::size_t
+  // At most one output per input per factor(): the pipe sizes buffers by it.
+  [[nodiscard]] auto max_expansion() const noexcept -> std::size_t
+  {
+    return m_factor;
+  }
+
+  // Process up to `min(in.size(), out.size() / factor())` whole input
+  // samples, each producing factor() outputs.
+  auto process(std::span<const SampleT> in, std::span<output_t> out) noexcept -> io_count_t
   {
     if (!m_valid || m_factor == 0)
     {
-      return 0;
+      return {};
     }
     const std::size_t max_in = std::min(in.size(), out.size() / m_factor);
     const std::size_t p = m_taps_per_arm;
@@ -789,7 +798,7 @@ public:
         }
         detail::sync_delay_tail(m_delay, in, i, max_in, p);
         i = max_in;
-        return max_in * m_factor;
+        return {max_in, max_in * m_factor};
       }
     }
 
@@ -797,7 +806,7 @@ public:
     {
       step(in[i], out.subspan(i * m_factor, m_factor));
     }
-    return max_in * m_factor;
+    return {max_in, max_in * m_factor};
   }
 
 private:

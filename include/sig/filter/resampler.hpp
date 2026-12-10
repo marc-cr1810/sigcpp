@@ -177,14 +177,9 @@ public:
                                   -group_delay());
   }
 
-  struct resample_count_t
-  {
-    std::size_t consumed = 0;
-    std::size_t produced = 0;
-  };
 
   // Stream arbitrary input chunks into `out` with zero heap allocations.
-  auto process(std::span<const SampleT> in, std::span<output_t> out) noexcept -> resample_count_t
+  auto process(std::span<const SampleT> in, std::span<output_t> out) noexcept -> io_count_t
   {
     if (!m_valid)
     {
@@ -276,7 +271,9 @@ public:
           break;
         }
 
-        simd::resamp_arb_block(in.data(), m_bank_dup.data(), m_bank_dup.data(), pos.data(), arm.data(), frc.data(), nb,
+        // Complex samples take the duplicated bank, real ones the bank as is.
+        const TapT* bank = complex_sample_c<SampleT> ? m_bank_dup.data() : m_bank_rev.data();
+        simd::resamp_arb_block(in.data(), bank, bank, pos.data(), arm.data(), frc.data(), nb,
                                taps, false, out.data() + out_idx);
         out_idx += nb;
         in_idx = bi;
@@ -429,15 +426,10 @@ public:
     return detail::scale_position(out, 1, 2, -group_delay());
   }
 
-  struct resample_count_t
-  {
-    std::size_t consumed = 0;
-    std::size_t produced = 0;
-  };
 
   // Two outputs per input. Returns {inputs consumed, outputs produced}; stops on
   // whichever side runs out, and a pair split across calls resumes correctly.
-  auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> resample_count_t
+  auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> io_count_t
   {
     if (!m_valid)
     {
@@ -721,11 +713,6 @@ public:
     return m_valid;
   }
 
-  struct resample_count_t
-  {
-    std::size_t consumed = 0;
-    std::size_t produced = 0;
-  };
 
   // Select the arm blend. Changeable between calls: it alters cost and accuracy,
   // not the filter or the streaming state, so a caller can run interpolated
@@ -740,12 +727,12 @@ public:
     return m_blend;
   }
 
-  auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> resample_count_t
+  auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> io_count_t
   {
     // Chosen once per call, not once per output: the whole point of the nearest
     // mode is to drop a dot product, which a branch inside the loop would spend
     // part of again.
-    const resample_count_t r = m_blend == arm_blend_e::nearest ? process_impl<arm_blend_e::nearest>(in, out)
+    const io_count_t r = m_blend == arm_blend_e::nearest ? process_impl<arm_blend_e::nearest>(in, out)
                                                                : process_impl<arm_blend_e::interpolated>(in, out);
     m_consumed += static_cast<int64_t>(r.consumed);
     m_produced += static_cast<int64_t>(r.produced);
@@ -754,7 +741,7 @@ public:
 
 private:
   template <arm_blend_e Blend>
-  auto process_impl(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> resample_count_t
+  auto process_impl(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> io_count_t
   {
     if (!m_valid)
     {
@@ -898,7 +885,9 @@ private:
         break;
       }
 
-      simd::resamp_arb_block(in.data(), m_bank_dup.data(), m_diff_dup.data(), pos.data(), arm.data(), frc.data(), nb,
+      const TapT* bank = complex_sample_c<SampleT> ? m_bank_dup.data() : m_bank_rev.data();
+      const TapT* diff = complex_sample_c<SampleT> ? m_diff_dup.data() : m_diff_rev.data();
+      simd::resamp_arb_block(in.data(), bank, diff, pos.data(), arm.data(), frc.data(), nb,
                              taps, Blend == arm_blend_e::interpolated, out.data() + out_idx);
       out_idx += nb;
       in_idx = bi;

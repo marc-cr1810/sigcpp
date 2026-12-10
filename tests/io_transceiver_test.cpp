@@ -286,7 +286,7 @@ TEST_CASE("End-to-end packet transceiver recovers CRC-32 + scrambled + QC-LDPC +
   constexpr auto RRC_TAPS = design_rrc<float, 49>(static_cast<double>(SPS), 0.35);
   fir_interpolator_t<std::complex<float>, float> tx_interp(RRC_TAPS, SPS, /*scale=*/false);
   aligned_buffer_t<std::complex<float>> tx_iq(TOTAL_SYMS * SPS);
-  REQUIRE(tx_interp.process(tx_syms.span(), tx_iq.span()) == tx_iq.size());
+  REQUIRE(tx_interp.process(tx_syms.span(), tx_iq.span()).produced == tx_iq.size());
 
   // Archive TX waveform to SigMF, then stream back through simulated RF channel + Layer 2 RX pipeline:
   temp_dir_guard_t tmp("e2e_sigmf");
@@ -356,7 +356,8 @@ TEST_CASE("End-to-end packet transceiver recovers CRC-32 + scrambled + QC-LDPC +
   const float inv_gain = 1.0f / std::max(std::abs(best_h), 1e-4f);
   const float init_freq = TWO_PI<float> * cfo_norm * static_cast<float>(SPS);
   const float init_phase = std::arg(best_h) + 0.5f * static_cast<float>(PREAMBLE_LEN + 1) * init_freq;
-  costas.reset(init_phase, init_freq);
+  costas.reset(init_phase);
+  costas.set_normalized_frequency(init_freq * INV_TWO_PI<float>);
 
   std::array<std::complex<float>, NUM_DATA_SYMS> rx_syms{};
   for (std::size_t s = 0; s < NUM_DATA_SYMS; ++s)

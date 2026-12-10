@@ -353,7 +353,7 @@ auto main() -> int
 
     const double vit_mbps = measure_msps(VIT_K, 1500, [&]()
                                          {
-                                           (void)vit_dec.decode_soft(vit_llrs.span(), vit_out.span());
+                                           (void)vit_dec.decode(vit_llrs.span(), vit_out.span());
                                            sink += static_cast<float>(vit_out[0]);
                                          });
 

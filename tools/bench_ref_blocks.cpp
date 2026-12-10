@@ -720,13 +720,13 @@ auto bench_coding() -> void
         {
           for (int f = 0; f < FRAMES; ++f)
           {
-            (void)dec.decode_soft(llr[f].span(), out);
+            (void)dec.decode(llr[f].span(), out);
           }
         },
         K * FRAMES * 40) / FRAMES;
     for (int f = 0; f < FRAMES; ++f)
     {
-      (void)dec.decode_soft(llr[f].span(), out);
+      (void)dec.decode(llr[f].span(), out);
       for (std::size_t i = 0; i < K; ++i)
       {
         e_sig += out[i] != info[f][i] ? 1U : 0U;

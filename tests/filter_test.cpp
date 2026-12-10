@@ -606,11 +606,11 @@ TEST_CASE("filter templates instantiate for every documented sample and tap pair
 
     fir_decimator_t<float, float> dec;
     REQUIRE(dec.configure(taps, 2).has_value());
-    REQUIRE(dec.process(rin.span(), rout.span()) == 32);
+    REQUIRE(dec.process(rin.span(), rout.span()).produced == 32);
 
     fir_interpolator_t<float, float> interp;
     REQUIRE(interp.configure(taps, 2).has_value());
-    REQUIRE(interp.process(rin.span().subspan(0, 32), rout.span()) == 64);
+    REQUIRE(interp.process(rin.span().subspan(0, 32), rout.span()).produced == 64);
 
     polyphase_resampler_t<float, float> poly;
     REQUIRE(poly.configure(3, 2).has_value());
@@ -641,6 +641,19 @@ TEST_CASE("filter templates instantiate for every documented sample and tap pair
 // because that is all the next call's prologue reads. That is a claim about a
 // ring buffer, so it is worth testing head-on: feeding uneven chunks has to
 // give bit-for-bit what one call gives, for every class that does it.
+namespace
+{
+// A 1:1 block returns a count, a rate changer an io_count_t.
+auto as_io(std::size_t n) -> io_count_t
+{
+  return {n, n};
+}
+auto as_io(io_count_t io) -> io_count_t
+{
+  return io;
+}
+} // namespace
+
 TEST_CASE("FIR block paths are invariant to how the input is chunked", "[filter][fir][chunking]")
 {
   constexpr std::size_t M = 33;
@@ -663,7 +676,7 @@ TEST_CASE("FIR block paths are invariant to how the input is chunked", "[filter]
   {
     aligned_buffer_t<std::complex<float>> one(N * out_per_in + 8);
     auto ref = make();
-    const std::size_t total = ref.process(x.span().subspan(0, N / in_div * in_div), one.span());
+    const std::size_t total = as_io(ref.process(x.span().subspan(0, N / in_div * in_div), one.span())).produced;
     REQUIRE(total > 0u);
 
     // Each chunking runs twice: with room to spare in `out`, and with exactly
@@ -683,7 +696,11 @@ TEST_CASE("FIR block paths are invariant to how the input is chunked", "[filter]
       {
         const std::size_t ni = std::min(chunk * in_div, limit - ci);
         const auto dst = exact_out ? got.span().subspan(co, ni * out_per_in / in_div) : got.span().subspan(co);
-        co += cut.process(x.span().subspan(ci, ni), dst);
+        const io_count_t io = as_io(cut.process(x.span().subspan(ci, ni), dst));
+        // Every block takes the whole chunk when `out` has room for what it
+        // yields, and says so.
+        REQUIRE(io.consumed == ni);
+        co += io.produced;
         ci += ni;
       }
       // The count is the part that must be exact: it is the streaming
@@ -736,5 +753,58 @@ TEST_CASE("FIR block paths are invariant to how the input is chunked", "[filter]
     {
       stream_matches([&] { return cic_decimator_t<std::complex<float>, 3>(factor); }, 1, factor);
     }
+  }
+}
+
+// A rate changer with too little room in `out` stops early. It used to return
+// only the outputs written, so the caller could not tell which inputs to offer
+// again; now it reports both counts, and resuming from `consumed` with small
+// output buffers reproduces one large call exactly.
+TEST_CASE("Rate changers report where to resume when the output fills early", "[filter][multirate][io]")
+{
+  constexpr std::size_t N = 1000;
+  constexpr auto TAPS = design_fir_lowpass<float, 17>(0.1, window_e::hann);
+  std::vector<float> x(N);
+  for (std::size_t i = 0; i < N; ++i)
+  {
+    x[i] = std::sin(0.01f * static_cast<float>(i)) + 0.1f * static_cast<float>(i % 7);
+  }
+
+  const auto resume_matches = [&](auto make, std::size_t out_chunk)
+  {
+    auto whole = make();
+    std::vector<float> want(4 * N);
+    const io_count_t all = whole.process(std::span<const float>(x), std::span<float>(want));
+    REQUIRE(all.consumed == N);
+
+    auto part = make();
+    std::vector<float> got(4 * N);
+    std::size_t ci = 0;
+    std::size_t co = 0;
+    while (ci < N)
+    {
+      const io_count_t io = part.process(std::span<const float>(x).subspan(ci),
+                                         std::span<float>(got).subspan(co, std::min(out_chunk, got.size() - co)));
+      REQUIRE(io.consumed + io.produced > 0);
+      ci += io.consumed;
+      co += io.produced;
+    }
+    REQUIRE(co == all.produced);
+    for (std::size_t i = 0; i < co; ++i)
+    {
+      REQUIRE_THAT(got[i], WithinAbs(want[i], 1e-6));
+    }
+  };
+
+  for (const std::size_t oc : {std::size_t{1}, std::size_t{3}, std::size_t{10}, std::size_t{64}})
+  {
+    INFO("out chunk " << oc);
+    resume_matches([&] { return fir_decimator_t<float, float, 17>(TAPS, 4); }, oc);
+    resume_matches([&] { return fir_decimator_t<float, float>(std::span<const float>(TAPS), 3); }, oc);
+    resume_matches([&] { return cic_decimator_t<float, 3>(5); }, oc);
+    resume_matches([&] { return fir_interpolator_t<float, float>(std::span<const float>(TAPS), 2); }, oc + 1);
+    resume_matches([&] { return cic_interpolator_t<float, 3>(2); }, oc + 1);
+    resume_matches([&] { return arbitrary_resampler_t<float>(0.37); }, oc);
+    resume_matches([&] { return polyphase_resampler_t<float>(2, 3); }, oc);
   }
 }

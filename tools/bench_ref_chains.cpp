@@ -199,7 +199,7 @@ auto rx_sig_blocks(sig_rx_t& r, std::span<const iq16_t> in, std::span<cf> out, s
           const std::size_t n = std::min(chunk, in.size() - k);
           (void)conv.process(in.subspan(k, n), b0.span().first(n));
           (void)r.lo.mix_down(b0.span().first(n), b1.span().first(n));
-          const std::size_t nd = r.dec.process(b1.span().first(n), b2.span());
+          const std::size_t nd = r.dec.process(b1.span().first(n), b2.span()).produced;
           (void)r.agc.process(b2.span().first(nd), b3.span().first(nd));
           produced += r.rs.process(b3.span().first(nd), out.subspan(produced)).produced;
         }
@@ -419,7 +419,7 @@ auto bench_tx() -> void
             for (std::size_t k = 0; k < in.size(); k += chunk)
             {
               const std::size_t n = std::min(chunk, in.size() - k);
-              const std::size_t ni = itp.process(in.subspan(k, n), b0.span());
+              const std::size_t ni = itp.process(in.subspan(k, n), b0.span()).produced;
               (void)lo.mix_up(b0.span().first(ni), b1.span().first(ni));
               for (std::size_t i = 0; i < ni; ++i)
               {
@@ -624,7 +624,7 @@ auto bench_fm() -> void
               const std::size_t n = std::min(chunk, in.size() - k);
               (void)conv.process(in.subspan(k, n), b0.span().first(n));
               (void)r.lo.mix_down(b0.span().first(n), b1.span().first(n));
-              const std::size_t nd = r.dec.process(b1.span().first(n), b2.span());
+              const std::size_t nd = r.dec.process(b1.span().first(n), b2.span()).produced;
               (void)r.dem.process(b2.span().first(nd), b3.span().first(nd));
               (void)r.deemph.process(b3.span().first(nd), b4.span().first(nd));
               produced += r.rs.process(b4.span().first(nd), out_blk.span().subspan(produced)).produced;

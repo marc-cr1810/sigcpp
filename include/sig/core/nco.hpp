@@ -152,8 +152,9 @@ public:
     return {x.real() * sc.cos + x.imag() * sc.sin, x.imag() * sc.cos - x.real() * sc.sin};
   }
 
-  // Generate a block of complex sinusoid samples exp(+j * phi[k]).
-  auto generate(std::span<std::complex<T>> out) noexcept -> void
+  // Generate a block of complex sinusoid samples exp(+j * phi[k]). Returns
+  // out.size(), the samples written, as mix_up() and mix_down() do.
+  auto generate(std::span<std::complex<T>> out) noexcept -> std::size_t
   {
     if constexpr (std::is_same_v<T, float>)
     {
@@ -166,6 +167,7 @@ public:
         s = step();
       }
     }
+    return out.size();
   }
 
   // Block frequency translation up: out[k] = in[k] * exp(+j * phi[k]).

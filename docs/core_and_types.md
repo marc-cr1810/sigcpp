@@ -30,6 +30,12 @@ if (const auto res = plan.configure(1024); !res)
 | `overflow` | Arithmetic overflow |
 | `io_error` | File or stream I/O failure |
 
+Every `configure()` returns `result_t<void>` and rejects a setting it cannot honour rather than clamping it; the block then reports `valid() == false`, and a streaming block that is not valid processes nothing (`process()` returns 0, or an empty `io_count_t`). Constructors that take settings call `configure()` and keep the result in `valid()`.
+
+## Stream counts (`sig::io_count_t`)
+
+A streaming block that keeps the sample rate returns the number of samples it wrote, which is also the number it read. One that changes the rate, or works in whole groups, returns `sig::io_count_t { consumed, produced }` from `<sig/core/types.hpp>`: decimators, interpolators, resamplers, timing loops, the PFB channelizer and synthesizer, and pipes. It may stop early when `out` fills; `consumed` is where the next call resumes.
+
 ---
 
 ## Sample concepts & traits

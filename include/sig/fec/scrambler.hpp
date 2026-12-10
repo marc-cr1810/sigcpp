@@ -7,6 +7,7 @@
 #include <span>
 
 #include "sig/core/config.hpp"
+#include "sig/core/error.hpp"
 #include "sig/core/types.hpp"
 #include "sig/fec/bits.hpp"
 
@@ -34,15 +35,16 @@ public:
 
   constexpr additive_scrambler_t(unsigned degree, uint32_t tap_mask, uint32_t init_state) noexcept
   {
-    configure(degree, tap_mask, init_state);
+    (void)configure(degree, tap_mask, init_state);
   }
 
-  constexpr auto configure(unsigned degree, uint32_t tap_mask, uint32_t init_state) noexcept -> bool
+  [[nodiscard]] constexpr auto configure(unsigned degree, uint32_t tap_mask, uint32_t init_state) noexcept
+      -> result_t<void>
   {
     if (degree < 2 || degree > 32)
     {
       m_valid = false;
-      return false;
+      return std::unexpected(error_e::invalid_argument);
     }
     m_reg_mask = (degree == 32) ? ~0U : ((1U << degree) - 1U);
     m_tap_mask = tap_mask & m_reg_mask;
@@ -50,11 +52,11 @@ public:
     if (m_tap_mask == 0U || m_init == 0U)
     {
       m_valid = false;
-      return false;
+      return std::unexpected(error_e::invalid_argument);
     }
     m_state = m_init;
     m_valid = true;
-    return true;
+    return {};
   }
 
   constexpr auto reset() noexcept -> void
@@ -200,27 +202,28 @@ public:
 
   constexpr multiplicative_scrambler_t(unsigned degree, uint32_t tap_mask, uint32_t init_state = 0U) noexcept
   {
-    configure(degree, tap_mask, init_state);
+    (void)configure(degree, tap_mask, init_state);
   }
 
-  constexpr auto configure(unsigned degree, uint32_t tap_mask, uint32_t init_state = 0U) noexcept -> bool
+  [[nodiscard]] constexpr auto configure(unsigned degree, uint32_t tap_mask, uint32_t init_state = 0U) noexcept
+      -> result_t<void>
   {
     if (degree < 2 || degree > 32)
     {
       m_valid = false;
-      return false;
+      return std::unexpected(error_e::invalid_argument);
     }
     m_reg_mask = (degree == 32) ? ~0U : ((1U << degree) - 1U);
     m_tap_mask = tap_mask & m_reg_mask;
     if (m_tap_mask == 0U)
     {
       m_valid = false;
-      return false;
+      return std::unexpected(error_e::invalid_argument);
     }
     m_init = init_state & m_reg_mask;
     m_state = m_init;
     m_valid = true;
-    return true;
+    return {};
   }
 
   constexpr auto reset() noexcept -> void

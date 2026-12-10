@@ -137,4 +137,89 @@ inline auto resamp_arb_block_generic(
   }
 }
 
+// The same block for real samples. A real window against real taps is a plain
+// dot product, so the banks are the time-reversed ones as they are -- no
+// duplicated taps -- and the accumulator's lanes all sum into one output.
+template <bool Interpolated>
+inline auto resamp_arb_block_f32_impl(
+    const float* __restrict in,
+    const float* __restrict bank_rev,
+    const float* __restrict diff_rev,
+    const uint32_t* __restrict pos,
+    const uint32_t* __restrict arm,
+    const float* __restrict frac,
+    std::size_t count,
+    std::size_t taps,
+    float* __restrict out) noexcept -> void
+{
+  constexpr std::size_t V = 8;
+  const std::size_t nv = taps - (taps % V);
+
+  for (std::size_t j = 0; j < count; ++j)
+  {
+    const float* w = in + pos[j];
+    const float* h = bank_rev + static_cast<std::size_t>(arm[j]) * taps;
+    alignas(64) float acc[V]{};
+    float tail = 0.0f;
+    if constexpr (Interpolated)
+    {
+      // As for complex samples: one chain over h + f * d.
+      const float* d = diff_rev + static_cast<std::size_t>(arm[j]) * taps;
+      const float f = frac[j];
+      for (std::size_t i = 0; i < nv; i += V)
+      {
+        for (std::size_t k = 0; k < V; ++k)
+        {
+          acc[k] += w[i + k] * (h[i + k] + f * d[i + k]);
+        }
+      }
+      for (std::size_t i = nv; i < taps; ++i)
+      {
+        tail += w[i] * (h[i] + f * d[i]);
+      }
+    }
+    else
+    {
+      for (std::size_t i = 0; i < nv; i += V)
+      {
+        for (std::size_t k = 0; k < V; ++k)
+        {
+          acc[k] += w[i + k] * h[i + k];
+        }
+      }
+      for (std::size_t i = nv; i < taps; ++i)
+      {
+        tail += w[i] * h[i];
+      }
+    }
+    for (std::size_t k = 0; k < V; ++k)
+    {
+      tail += acc[k];
+    }
+    out[j] = tail;
+  }
+}
+
+inline auto resamp_arb_block_f32_generic(
+    const float* in,
+    const float* bank_rev,
+    const float* diff_rev,
+    const uint32_t* pos,
+    const uint32_t* arm,
+    const float* frac,
+    std::size_t count,
+    std::size_t taps,
+    bool interpolated,
+    float* out) noexcept -> void
+{
+  if (interpolated)
+  {
+    resamp_arb_block_f32_impl<true>(in, bank_rev, diff_rev, pos, arm, frac, count, taps, out);
+  }
+  else
+  {
+    resamp_arb_block_f32_impl<false>(in, bank_rev, diff_rev, pos, arm, frac, count, taps, out);
+  }
+}
+
 }  // namespace sig::simd::detail

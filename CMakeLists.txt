@@ -340,6 +340,13 @@ foreach(target ${SIGCPP_WARNING_TARGETS})
   endif()
 endforeach()
 
+# A dispatch table that leaves a kernel out would hold a null pointer that only
+# crashes on that ISA; the tables use designated initializers, so make a
+# missing one a build error rather than a warning.
+if(NOT MSVC)
+  target_compile_options(sigcpp PRIVATE -Werror=missing-field-initializers)
+endif()
+
 if(SIGCPP_INSTALL)
   install(TARGETS sigcpp
     EXPORT  sigcppTargets

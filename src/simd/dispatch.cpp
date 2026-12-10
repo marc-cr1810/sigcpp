@@ -690,6 +690,24 @@ auto resamp_arb_block(
   }
 }
 
+auto resamp_arb_block(
+    const float* in,
+    const float* bank_rev,
+    const float* diff_rev,
+    const uint32_t* pos,
+    const uint32_t* arm,
+    const float* frac,
+    std::size_t count,
+    std::size_t taps,
+    bool interpolated,
+    float* out) noexcept -> void
+{
+  if (count > 0 && taps > 0)
+  {
+    active_table().resamp_arb_block_f32(in, bank_rev, diff_rev, pos, arm, frac, count, taps, interpolated, out);
+  }
+}
+
 auto fm_discriminate(
     std::span<const std::complex<float>> in,
     std::complex<float> prev,

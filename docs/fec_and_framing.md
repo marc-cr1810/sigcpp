@@ -59,7 +59,7 @@ All interleavers are templated over element type `T` so they work identically on
 
 * **`conv_code_spec_t`** & **`conv_encoder_t`**: Feed-forward convolutional codes for constraint lengths $K \in [3, 9]$ (`4..256` states), rates $1/2, 1/3, 1/4$, output stream inversion masks, and `conv_term_e::zero_tailed`, `truncated`, or `tail_biting` termination. Presets: `conv_presets::wlan_k7_r12()`, `ccsds_k7_r12()`, `gsm_k5_r12()`, `lte_k7_r13()`, `nasa_k9_r12()`.
 * **`puncture_pattern_t`**: Periodic puncturing (`puncture_bits`) and zero-erasure LLR depuncturing (`depuncture`) with presets `ieee80211_r23()`, `ieee80211_r34()`, `ieee80211_r56()`, `dvb_r78()`.
-* **`viterbi_decoder_t`**: Pre-allocates trellis state once in `configure(spec, max_info_bits)` and dispatches through `sig::simd::viterbi_acs_step` (`PSHUFB`/`VPSHUFB`/`VTBL` 16-entry LUT + saturating `int16_t` ACS butterflies across SSE4.1, AVX2, AVX-512, and ARM64 NEON), supporting `decode_soft(llr8_span, out)`, `decode_soft_f32(f32_span, out)`, `decode_hard(bit_span, out)`, and **Wrap-Around Viterbi (WAVA)** for 3GPP tail-biting codes.
+* **`viterbi_decoder_t`**: Pre-allocates trellis state once in `configure(spec, max_info_bits)` and dispatches through `sig::simd::viterbi_acs_step` (`PSHUFB`/`VPSHUFB`/`VTBL` 16-entry LUT + saturating `int16_t` ACS butterflies across SSE4.1, AVX2, AVX-512, and ARM64 NEON), supporting `decode(llr8_span, out)` and `decode(f32_span, out)` (overloaded on the LLR type, as every soft decoder is), `decode_hard(bit_span, out)`, and **Wrap-Around Viterbi (WAVA)** for 3GPP tail-biting codes.
 
 ```cpp
 #include <sig/fec.hpp>
@@ -76,7 +76,7 @@ sig::aligned_buffer_t<uint8_t> rx_bits(k);
 
 (void)enc.encode(tx_bits.span(), coded.span());
 // ... modulate -> channel -> demodulate_llr8 into rx_llrs ...
-(void)dec.decode_soft(rx_llrs.span(), rx_bits.span());
+(void)dec.decode(rx_llrs.span(), rx_bits.span());
 ```
 
 ---

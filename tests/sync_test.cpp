@@ -319,8 +319,8 @@ TEST_CASE("Barker, Zadoff-Chu CAZAC, and frame_correlator_t detect bursts and es
 // what keeps the two from drifting apart again.
 TEST_CASE("adaptive equalizers instantiate and converge at both precisions", "[sync][equalizer][instantiation]")
 {
-  constexpr std::size_t N = 4096;
-  constexpr std::size_t TAPS = 11;
+  static constexpr std::size_t N = 4096;
+  static constexpr std::size_t TAPS = 11;
 
   auto run = [](auto tag)
   {
@@ -400,8 +400,8 @@ TEST_CASE("AGC block gain updates converge and estimate level more accurately", 
   {
     agc_t<std::complex<float>> a(1.0F, 0.01F);
     agc_t<std::complex<float>> b(1.0F, 0.01F);
-    a.configure(1.0F, 0.01F, 0.01F);
-    b.configure(1.0F, 0.01F, 0.01F);
+    REQUIRE(a.configure(1.0F, 0.01F, 0.01F).has_value());
+    REQUIRE(b.configure(1.0F, 0.01F, 0.01F).has_value());
     b.set_gain_interval(1);
     REQUIRE(b.process(std::span{in}, std::span{out}) == N);
     for (std::size_t i = 0; i < N; ++i)
@@ -416,7 +416,7 @@ TEST_CASE("AGC block gain updates converge and estimate level more accurately", 
     for (const std::size_t iv : {4U, 16U, 64U})
     {
       agc_t<std::complex<float>> agc(1.0F, 0.01F);
-      agc.configure(1.0F, 0.01F, 0.01F);
+      REQUIRE(agc.configure(1.0F, 0.01F, 0.01F).has_value());
       agc.set_gain_interval(iv);
       REQUIRE(agc.gain_interval() == iv);
       REQUIRE(agc.process(std::span{in}, std::span{out}) == N);
@@ -441,11 +441,11 @@ TEST_CASE("AGC block gain updates converge and estimate level more accurately", 
     // envelope sits about 2.5 dB below the RMS the block mode measures. The
     // per-sample loop is biased low by that amount; the block mode is not.
     agc_t<std::complex<float>> per_sample(1.0F, 0.01F);
-    per_sample.configure(1.0F, 0.01F, 0.01F);
+    REQUIRE(per_sample.configure(1.0F, 0.01F, 0.01F).has_value());
     REQUIRE(per_sample.process(std::span{in}, std::span{out}) == N);
 
     agc_t<std::complex<float>> blocked(1.0F, 0.01F);
-    blocked.configure(1.0F, 0.01F, 0.01F);
+    REQUIRE(blocked.configure(1.0F, 0.01F, 0.01F).has_value());
     blocked.set_gain_interval(16);
     REQUIRE(blocked.process(std::span{in}, std::span{out}) == N);
 
@@ -459,7 +459,7 @@ TEST_CASE("AGC block gain updates converge and estimate level more accurately", 
   SECTION("a block interval survives being cut across process() calls")
   {
     agc_t<std::complex<float>> agc(1.0F, 0.01F);
-    agc.configure(1.0F, 0.01F, 0.01F);
+    REQUIRE(agc.configure(1.0F, 0.01F, 0.01F).has_value());
     agc.set_gain_interval(16);
     // Prime chunk sizes, so blocks are repeatedly cut short.
     std::size_t k = 0;
@@ -477,4 +477,88 @@ TEST_CASE("AGC block gain updates converge and estimate level more accurately", 
     REQUIRE(std::isfinite(agc.gain()));
     REQUIRE(std::abs(agc.rssi_db() - true_db) < 1.0F);
   }
+}
+
+// With a gain interval above 1 the AGC holds one gain per block of samples.
+// A block that straddles two calls has to finish in the second call rather
+// than being cut short at the first call's end, or the output depends on how
+// the caller happened to split the stream -- which a pipe changes freely.
+TEST_CASE("AGC block gain gives the same output for every chunking", "[sync][agc][block][chunking]")
+{
+  constexpr std::size_t N = 5000;
+  std::vector<std::complex<float>> x(N);
+  for (std::size_t i = 0; i < N; ++i)
+  {
+    const float a = i < N / 2 ? 0.05f : 3.0f;
+    x[i] = a * std::polar(1.0f, 0.013f * static_cast<float>(i));
+  }
+  agc_t<std::complex<float>> ref(1.0f, 0.01f);
+  ref.set_gain_interval(64);
+  std::vector<std::complex<float>> want(N);
+  (void)ref.process(x, want);
+
+  for (const std::size_t chunk : {std::size_t{1}, std::size_t{37}, std::size_t{63}, std::size_t{100}, std::size_t{1000}})
+  {
+    agc_t<std::complex<float>> a(1.0f, 0.01f);
+    a.set_gain_interval(64);
+    std::vector<std::complex<float>> got(N);
+    for (std::size_t k = 0; k < N; k += chunk)
+    {
+      const std::size_t len = std::min(chunk, N - k);
+      (void)a.process(std::span(x).subspan(k, len), std::span(got).subspan(k, len));
+    }
+    INFO("chunk " << chunk);
+    REQUIRE(got == want);
+  }
+}
+
+// Every configure() in the library rejects what it cannot honour with a
+// result_t error and leaves the block invalid, rather than clamping to
+// something the caller did not ask for. An invalid stream block processes
+// nothing.
+TEST_CASE("Loops reject settings they cannot honour instead of clamping them", "[sync][config]")
+{
+  std::vector<std::complex<float>> x(16, {1.0f, 0.0f});
+  std::vector<std::complex<float>> y(16);
+
+  pll_t<float> pll;
+  REQUIRE(pll.valid());
+  REQUIRE_FALSE(pll.configure(0.0).has_value());
+  REQUIRE_FALSE(pll.valid());
+  REQUIRE(pll.process(x, y) == 0u);
+  REQUIRE_FALSE(pll.configure(0.3).has_value());
+  REQUIRE_FALSE(pll.configure(0.02, 0.0).has_value());
+  REQUIRE(pll.configure(0.25).has_value());
+  REQUIRE(pll.process(x, y) == 16u);
+  REQUIRE_FALSE(pll.set_frequency_limit(0.6f).has_value());
+  REQUIRE_FALSE(pll.set_frequency_limit(0.0f).has_value());
+  REQUIRE(pll.set_frequency_limit(0.01f).has_value());
+  REQUIRE_THAT(pll.frequency_limit(), WithinAbs(0.01f, 1e-7f));
+  pll.set_normalized_frequency(0.2f);
+  REQUIRE_THAT(pll.normalized_frequency(), WithinAbs(0.01f, 1e-7f));
+
+  costas_loop_t<float> costas;
+  REQUIRE(costas.valid());
+  REQUIRE_THAT(costas.frequency_limit(), WithinAbs(INV_TWO_PI<float>, 1e-7f));
+  REQUIRE_FALSE(costas.configure(costas_mode_e::bpsk, -0.01).has_value());
+  REQUIRE(costas.process(x, y) == 0u);
+
+  agc_t<std::complex<float>> agc;
+  REQUIRE(agc.valid());
+  REQUIRE_FALSE(agc.configure(0.0f, 0.01f, 0.01f).has_value());
+  REQUIRE(agc.process(x, y) == 0u);
+  REQUIRE_FALSE(agc.configure(1.0f, 0.6f, 0.01f).has_value());
+  REQUIRE_FALSE(agc.configure(1.0f, 0.01f, 0.0f).has_value());
+  REQUIRE_FALSE(agc.configure(1.0f, 0.01f, 0.01f, 0.5f).has_value());
+  REQUIRE(agc.configure(1.0f, 0.01f, 0.01f).has_value());
+
+  symbol_sync_gardner_t<float> gardner;
+  REQUIRE(gardner.valid());
+  REQUIRE_FALSE(gardner.configure(1.9).has_value());
+  REQUIRE(gardner.process(x, y).produced == 0u);
+  REQUIRE_FALSE(gardner.configure(4.0, 0.01, INV_SQRT2<double>, 0.3).has_value());
+  symbol_sync_mm_t<float> mm;
+  REQUIRE(mm.valid());
+  REQUIRE_FALSE(mm.configure(1.4).has_value());
+  REQUIRE(mm.configure(1.5).has_value());
 }

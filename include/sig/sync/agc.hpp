@@ -8,6 +8,7 @@
 #include <span>
 
 #include "sig/core/config.hpp"
+#include "sig/core/error.hpp"
 #include "sig/core/math.hpp"
 #include "sig/core/types.hpp"
 
@@ -30,25 +31,36 @@ public:
   constexpr agc_t() noexcept = default;
 
   explicit constexpr agc_t(
-      real_t target_level = real_t{1},
+      real_t target_level,
       real_t bandwidth = real_t{0.01},
       real_t max_gain_linear = real_t{10000}) noexcept
   {
-    configure(target_level, bandwidth, bandwidth, max_gain_linear);
+    (void)configure(target_level, bandwidth, bandwidth, max_gain_linear);
   }
 
-  constexpr auto configure(
+  // `target_level` is the output RMS to hold, above 0; the attack and decay
+  // bandwidths are per-sample loop gains in (0, 0.5]; `max_gain_linear` is at
+  // least 1. Anything else is rejected and leaves the AGC invalid. Resets it.
+  [[nodiscard]] constexpr auto configure(
       real_t target_level,
       real_t attack_bw,
       real_t decay_bw,
-      real_t max_gain_linear = real_t{10000}) noexcept -> void
+      real_t max_gain_linear = real_t{10000}) noexcept -> result_t<void>
   {
-    m_target_log2 = fast_log2(static_cast<float>(std::max(target_level, real_t{1e-6})));
-    m_attack_bw = std::clamp(attack_bw, real_t{1e-6}, real_t{0.5});
-    m_decay_bw = std::clamp(decay_bw, real_t{1e-6}, real_t{0.5});
-    m_max_log2_gain = fast_log2(static_cast<float>(std::max(max_gain_linear, real_t{1})));
+    m_valid = false;
+    const auto bw_ok = [](real_t bw) { return bw > real_t{0} && bw <= real_t{0.5}; };
+    if (!(target_level > real_t{0}) || !bw_ok(attack_bw) || !bw_ok(decay_bw) || !(max_gain_linear >= real_t{1}))
+    {
+      return std::unexpected(error_e::invalid_argument);
+    }
+    m_target_log2 = fast_log2(static_cast<float>(target_level));
+    m_attack_bw = attack_bw;
+    m_decay_bw = decay_bw;
+    m_max_log2_gain = fast_log2(static_cast<float>(max_gain_linear));
     m_min_log2_gain = -m_max_log2_gain;
+    m_valid = true;
     reset();
+    return {};
   }
 
   constexpr auto reset(real_t initial_gain = real_t{1}) noexcept -> void
@@ -59,6 +71,8 @@ public:
         m_max_log2_gain);
     m_gain = cx::exp2(m_log2_gain);
     m_avg_err = real_t{1};
+    m_block_acc = real_t{0};
+    m_block_fill = 0;
   }
 
   [[nodiscard]] constexpr auto gain() const noexcept -> real_t
@@ -126,6 +140,9 @@ public:
   constexpr auto set_gain_interval(std::size_t samples) noexcept -> void
   {
     m_gain_interval = samples == 0 ? 1 : samples;
+    // A partial block under the old interval is dropped, not stretched.
+    m_block_acc = real_t{0};
+    m_block_fill = 0;
   }
 
   [[nodiscard]] constexpr auto gain_interval() const noexcept -> std::size_t
@@ -133,8 +150,17 @@ public:
     return m_gain_interval;
   }
 
+  [[nodiscard]] constexpr auto valid() const noexcept -> bool
+  {
+    return m_valid;
+  }
+
   constexpr auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> std::size_t
   {
+    if (!m_valid)
+    {
+      return 0;
+    }
     const std::size_t n = std::min(in.size(), out.size());
     if (m_gain_interval <= 1)
     {
@@ -145,13 +171,16 @@ public:
       return n;
     }
 
+    // A gain block can span calls: its partial power sum is carried, and the
+    // gain changes only when a whole interval is in. So the output does not
+    // depend on where the calls split, as for every streaming block.
     std::size_t k = 0;
     while (k < n)
     {
-      const std::size_t blk = std::min(m_gain_interval, n - k);
+      const std::size_t blk = std::min(m_gain_interval - m_block_fill, n - k);
       // One gain for the whole block, so this loop is a scale and a reduction.
       const real_t g = m_gain;
-      real_t acc{0};
+      real_t acc = m_block_acc;
       for (std::size_t i = 0; i < blk; ++i)
       {
         const SampleT y = in[k + i] * g;
@@ -166,7 +195,14 @@ public:
         }
       }
       k += blk;
-      update_gain(acc / static_cast<real_t>(blk), blk);
+      m_block_fill += blk;
+      m_block_acc = acc;
+      if (m_block_fill == m_gain_interval)
+      {
+        update_gain(acc / static_cast<real_t>(m_gain_interval), m_gain_interval);
+        m_block_acc = real_t{0};
+        m_block_fill = 0;
+      }
     }
     return n;
   }
@@ -198,6 +234,11 @@ private:
   real_t m_log2_gain = real_t{0};
   real_t m_gain = real_t{1};
   real_t m_avg_err = real_t{1};
+  real_t m_block_acc = real_t{0};
+  std::size_t m_block_fill = 0;
+  // The member defaults are a valid configuration (unity target, 0.01
+  // bandwidth, 80 dB of gain), so a default-constructed AGC works.
+  bool m_valid = true;
   std::size_t m_gain_interval = 1;
 };
 

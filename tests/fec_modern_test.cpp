@@ -65,14 +65,14 @@ TEST_CASE("SIMD Viterbi decoder matches scalar oracle across all ISAs, K=5..9, p
       (void)qpsk.demodulate_llr8(syms.span(), n0, 8.0f, llrs.span());
 
       (void)simd::select_arch(simd::arch_e::scalar);
-      REQUIRE(dec.decode_soft(llrs.span().first(coded_len), ref_out.span()).value() == INFO_LEN);
+      REQUIRE(dec.decode(llrs.span().first(coded_len), ref_out.span()).value() == INFO_LEN);
       REQUIRE(count_bit_errors(info.span(), ref_out.span()) == 0U);
 
       for (const auto arch : simd::supported_archs())
       {
         (void)simd::select_arch(arch);
         test::alloc_guard_t guard;
-        REQUIRE(dec.decode_soft(llrs.span().first(coded_len), isa_out.span()).value() == INFO_LEN);
+        REQUIRE(dec.decode(llrs.span().first(coded_len), isa_out.span()).value() == INFO_LEN);
         REQUIRE(guard.allocations() == 0U);
         REQUIRE(count_bit_errors(ref_out.span(), isa_out.span()) == 0U);
       }
@@ -119,7 +119,7 @@ TEST_CASE("SIMD Viterbi decoder matches scalar oracle across all ISAs, K=5..9, p
       (void)chan.apply(syms.span(), syms.span());
       (void)qpsk.demodulate_llr8(syms.span(), n0, 8.0f, punc_llrs.span());
       REQUIRE(pat.depuncture(punc_llrs.span().first(punc_len), depunc_llrs.span()).value() == mother_len);
-      REQUIRE(dec.decode_soft(depunc_llrs.span(), out.span()).value() == INFO_LEN);
+      REQUIRE(dec.decode(depunc_llrs.span(), out.span()).value() == INFO_LEN);
       REQUIRE(guard.allocations() == 0U);
 
       REQUIRE(count_bit_errors(info.span(), out.span()) == 0U);

@@ -53,7 +53,7 @@ TEST_CASE("Layer 2 operator| pipelines fuse homogeneous and multirate chains wit
 
     simd::ci16_to_cf32(raw_in.span(), ref_f32.span());
     (void)ref_lo.mix_down(ref_f32.span(), ref_mix.span());
-    const std::size_t ref_n = ref_decim.process(ref_mix.span(), ref_dec.span());
+    const std::size_t ref_n = ref_decim.process(ref_mix.span(), ref_dec.span()).produced;
     REQUIRE(ref_n == NUM_IN / DECIM);
     (void)ref_agc.process(ref_dec.span().first(ref_n), ref_out.span());
 
@@ -73,7 +73,7 @@ TEST_CASE("Layer 2 operator| pipelines fuse homogeneous and multirate chains wit
                          });
 
     aligned_buffer_t<std::complex<float>> pipe_out(NUM_IN / DECIM);
-    pipe_io_t io{};
+    io_count_t io{};
     {
       test::alloc_guard_t guard;
       io = ddc.process(raw_in.span(), pipe_out.span());
@@ -122,7 +122,7 @@ TEST_CASE("Layer 2 operator| pipelines fuse homogeneous and multirate chains wit
     }
 
     aligned_buffer_t<float> out(IN_LEN * INTERP);
-    pipe_io_t io{};
+    io_count_t io{};
     {
       test::alloc_guard_t guard;
       io = tx_pipe.process(in.span(), out.span());
@@ -576,7 +576,7 @@ namespace
 // A decimate-by-2 stage that does not report positions.
 struct keep_even_t
 {
-  auto process(std::span<const std::complex<float>> in, std::span<std::complex<float>> out) noexcept -> pipe_io_t
+  auto process(std::span<const std::complex<float>> in, std::span<std::complex<float>> out) noexcept -> io_count_t
   {
     std::size_t c = 0;
     std::size_t p = 0;

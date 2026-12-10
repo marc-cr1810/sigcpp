@@ -7,7 +7,7 @@ Headers: `<sig/simd/dispatch.hpp>`, `<sig/simd/kernels.hpp>`.
 `sigcpp` compiles each instruction-set target (`scalar`, `sse41`, `avx2`, `avx512`, `neon64`) in an isolated translation unit with ISA flags scoped strictly to that file. That guarantees:
 
 1. One binary runs portably across older and newer CPUs without risking `SIGILL` from leaked auto-vectorized instructions.
-2. Indirect dispatch happens **once per `std::span` call** through a whole-buffer kernel table rather than per sample.
+2. Indirect dispatch happens **once per `std::span` call** through a whole-buffer kernel table rather than per sample. Each target fills its table with designated initializers (`.fm_modulate_cf32 = avx2_fm_modulate_cf32`), and the library builds with `-Werror=missing-field-initializers`, so a kernel missing from one target is a compile error rather than a null pointer on that ISA.
 3. On startup, `sigcpp` probes both CPUID feature bits and OS register-state save support (`XGETBV` for YMM/ZMM) and selects the widest supported target automatically.
 
 ### Environment & programmatic override

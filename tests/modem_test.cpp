@@ -601,10 +601,10 @@ TEST_CASE("An FM receiver composes as a pipe and matches its blocks", "[modem][f
   fm_demodulator_t<float> dem_a(FM_KF);
   biquad_t<float> bq_a(*de);
   auto chain = ci16_to_cf32_stage() | dec_a | dem_a | bq_a;
-  // Room for one more output than the input yields: a pipe caps what it
-  // feeds a decimator so that `consumed` is exact without knowing its phase,
-  // and with exactly N / 4 slots it would hand back the last 3 inputs for the
-  // next call. That is the pipe's accounting, not the demodulator's.
+  // One slot more than the input yields. A pipe admits input only while it
+  // can prove room for everything it may become; with `out` exactly full it
+  // stops and reports the last inputs as not consumed, for the next call. That
+  // is the pipe's accounting, not the demodulator's.
   std::vector<float> got(N / 4 + 1);
   const auto io = chain.process(std::span<const iq16_t>(wire), std::span<float>(got));
   REQUIRE(io.consumed == N);
@@ -618,7 +618,7 @@ TEST_CASE("An FM receiver composes as a pipe and matches its blocks", "[modem][f
   std::vector<float> y(N / 4);
   std::vector<float> want(N / 4);
   (void)ci16_to_cf32_stage().process(wire, f);
-  REQUIRE(dec_b.process(f, d) == N / 4);
+  REQUIRE(dec_b.process(f, d).produced == N / 4);
   (void)dem_b.process(d, y);
   (void)bq_b.process(y, want);
   for (std::size_t i = 0; i < N / 4; ++i)

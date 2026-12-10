@@ -33,9 +33,9 @@ TEST_CASE("fir_decimator_t and fir_interpolator_t preserve in-band tones and sup
   test::alloc_guard_t guard;
   // Feed uneven prime chunks (17, 53, remainder) to verify phase continuity.
   std::size_t written = 0;
-  written += decim.process(in.span().subspan(0, 17), dec_out.span().subspan(written));
-  written += decim.process(in.span().subspan(17, 53), dec_out.span().subspan(written));
-  written += decim.process(in.span().subspan(70), dec_out.span().subspan(written));
+  written += decim.process(in.span().subspan(0, 17), dec_out.span().subspan(written)).produced;
+  written += decim.process(in.span().subspan(17, 53), dec_out.span().subspan(written)).produced;
+  written += decim.process(in.span().subspan(70), dec_out.span().subspan(written)).produced;
   REQUIRE(written == N / FACTOR);
   REQUIRE(guard.allocations() == 0u);
 
@@ -62,7 +62,7 @@ TEST_CASE("fir_decimator_t and fir_interpolator_t preserve in-band tones and sup
     REQUIRE(interp.valid());
 
     test::alloc_guard_t ig;
-    const std::size_t up_written = interp.process(base_in.span(), up_out.span());
+    const std::size_t up_written = interp.process(base_in.span(), up_out.span()).produced;
     REQUIRE(up_written == BASE_N * FACTOR);
     REQUIRE(ig.allocations() == 0u);
 
@@ -173,7 +173,7 @@ TEST_CASE("cic_decimator_t and cic_interpolator_t preserve DC and place deep nul
   aligned_buffer_t<std::complex<float>> dec_out(N / R);
 
   test::alloc_guard_t guard;
-  const std::size_t n_dec = cic_dec.process(in.span(), dec_out.span());
+  const std::size_t n_dec = cic_dec.process(in.span(), dec_out.span()).produced;
   REQUIRE(n_dec == N / R);
   REQUIRE(guard.allocations() == 0u);
 
@@ -187,7 +187,7 @@ TEST_CASE("cic_decimator_t and cic_interpolator_t preserve DC and place deep nul
   cic_interpolator_t<float, 3> cic_int(8);
   aligned_buffer_t<float> dc_in(64, 0.75f);
   aligned_buffer_t<float> up_out(64 * 8);
-  REQUIRE(cic_int.process(dc_in.span(), up_out.span()) == 64 * 8);
+  REQUIRE(cic_int.process(dc_in.span(), up_out.span()).produced == 64 * 8);
   REQUIRE_THAT(up_out[64 * 8 - 1], WithinAbs(0.75f, 1e-5f));
 }
 
@@ -215,9 +215,9 @@ TEST_CASE("pfb_channelizer_t and pfb_synthesizer_t demultiplex and multiplex mul
   aligned_buffer_t<std::complex<float>> ch_frames(TOTAL);
 
   test::alloc_guard_t guard;
-  const auto out_blocks = chan.process(wideband.span(), ch_frames.span());
-  REQUIRE(out_blocks.has_value());
-  REQUIRE(*out_blocks == BLOCKS);
+  const io_count_t io = chan.process(wideband.span(), ch_frames.span());
+  REQUIRE(io.consumed == BLOCKS * M);
+  REQUIRE(io.produced == BLOCKS * M);
   REQUIRE(guard.allocations() == 0u);
 
   // Measure steady-state channel powers after 25 blocks of filter transient.
@@ -266,6 +266,23 @@ TEST_CASE("pfb_channelizer_t and pfb_synthesizer_t demultiplex and multiplex mul
     }
     REQUIRE(sg.allocations() == 0u);
 
+    // process() over the same frames, with a trailing partial frame left over,
+    // gives the same wideband samples and leaves the partial frame unconsumed.
+    pfb_synthesizer_t<float> synth2(M, 16, 85.0);
+    aligned_buffer_t<std::complex<float>> frames(BLOCKS * M + 3);
+    for (std::size_t b = 0; b < BLOCKS; ++b)
+    {
+      std::copy(mux_in.data(), mux_in.data() + M, frames.data() + b * M);
+    }
+    aligned_buffer_t<std::complex<float>> wb2(TOTAL + M);
+    const io_count_t sio = synth2.process(frames.span(), wb2.span());
+    REQUIRE(sio.consumed == BLOCKS * M);
+    REQUIRE(sio.produced == BLOCKS * M);
+    for (std::size_t n = 0; n < TOTAL; ++n)
+    {
+      REQUIRE(wb2[n] == synth_wb[n]);
+    }
+
     // Verify synthesized wideband carrier frequency is +3/8 = +0.375 cycles/sample.
     for (std::size_t n = 400; n < TOTAL; ++n)
     {
@@ -277,12 +294,13 @@ TEST_CASE("pfb_channelizer_t and pfb_synthesizer_t demultiplex and multiplex mul
   }
 }
 
-// Only complex float has a block kernel; every other sample type runs the
+// Real and complex float run the block kernels; double precision runs the
 // per-sample path. That path used to stop once `taps` inputs of a call were
-// consumed -- the point where the block kernel takes over -- so real and
-// double resamplers produced a handful of outputs per call and reported the
-// rest unconsumed. Each type is run over one whole buffer and held to the
-// complex-float result on the same real-valued input.
+// consumed -- the point where the block kernel takes over -- so double (and,
+// before it had a kernel, real float) resamplers produced a handful of outputs
+// per call and reported the rest unconsumed. Each type is run over one whole
+// buffer and held to the complex-float result on the same real-valued input,
+// which also checks the real-float kernel against the complex one.
 TEST_CASE("Resamplers run whole buffers for every sample type, not only complex float", "[filter][resampler]")
 {
   constexpr std::size_t N = 6000;

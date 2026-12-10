@@ -109,4 +109,6 @@ sig::fast_convolver_t<std::complex<float>> conv(fir_taps_span);
 conv.process(rx_chunk_in, filtered_chunk_out);
 ```
 
+It keeps `fir_t`'s streaming contract -- `process()` returns the count, `group_delay()` and `input_position()` match -- so the two are interchangeable, in a pipe or out of it. A call too short to be worth an FFT frame (about $2 N_{\text{fft}} \log_2 N_{\text{fft}} / M$ samples or fewer) is summed directly instead, so feeding it small chunks costs no more than a time-domain FIR.
+
 For one-shot offline full linear convolution of length `a.size() + b.size() - 1`, use `sig::convolve_fft(a, b, out)`.

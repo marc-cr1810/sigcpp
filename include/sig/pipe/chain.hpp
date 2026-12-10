@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -260,7 +261,7 @@ public:
   template <typename InT, std::size_t InExtent = std::dynamic_extent, std::size_t OutExtent = std::dynamic_extent>
   constexpr auto process(
       std::span<InT, InExtent> in,
-      std::span<pipe_output_for_t<std::remove_const_t<InT>>, OutExtent> out) noexcept -> pipe_io_t
+      std::span<pipe_output_for_t<std::remove_const_t<InT>>, OutExtent> out) noexcept -> io_count_t
   {
     using clean_in_t = std::remove_const_t<InT>;
     using out_t = pipe_output_for_t<clean_in_t>;
@@ -271,7 +272,7 @@ public:
       return {0, 0};
     }
 
-    pipe_io_t io{};
+    io_count_t io{};
     if constexpr (NUM_STAGES == 1)
     {
       io = detail::invoke_stage<clean_in_t, out_t>(std::get<0>(m_stages), cin, dout);
@@ -367,83 +368,135 @@ private:
       std::tuple_element_t<boundary_idx, std::tuple<Stages...>>,
       typename detail::stage_input_at_impl_t<boundary_idx, 0, InT, Stages...>::type>;
 
+  // Fill state of the tiles between stages during one process() call.
+  struct tile_state_t
+  {
+    std::array<std::size_t, NUM_STAGES - 1> fill{};
+    // The stage that writes tile k stopped short of its input because the
+    // tile had no more room: what is in it is all it will get for now.
+    std::array<bool, NUM_STAGES - 1> stalled{};
+    std::size_t consumed = 0;
+    std::size_t admitted = 0;
+    std::size_t produced = 0;
+    bool progress = false;
+  };
+
+  // Each stage runs on a full tile, not on whatever the stage before it made
+  // from one tile of input. The difference is a decimator: run once per input
+  // tile, a x4 decimator hands every later stage a quarter tile, and each of
+  // those stages pays its per-call setup four times as often. So a stage runs
+  // when its input tile is full, when the stage feeding it is stalled on room,
+  // or when everything upstream has drained -- which also means a stage that
+  // takes only part of its input keeps the rest for its next run.
+  //
+  // The input admitted at a time is capped so that everything it can become
+  // fits in what is left of `out`; every admitted sample is through the chain
+  // by the return, so nothing is held between calls and process() keeps its
+  // stack-only tiles.
   template <typename InT, std::size_t... BoundaryIs>
   constexpr auto process_tiled(
       std::span<const InT> in,
       std::span<pipe_output_for_t<InT>> out,
-      std::index_sequence<BoundaryIs...>) noexcept -> pipe_io_t
+      std::index_sequence<BoundaryIs...>) noexcept -> io_count_t
   {
     std::tuple<static_buffer_t<mid_type_at_t<InT, BoundaryIs>, TileN>...> tiles{};
+    tile_state_t st{};
+    const std::size_t gain = std::max<std::size_t>(downstream_expansion_from<0>(), 1U);
 
-    // Maximum cumulative expansion across downstream stages [1 .. NUM_STAGES - 1].
-    const std::size_t post_stage0_gain = std::max<std::size_t>(downstream_expansion_from<1>(), 1U);
-    const std::size_t max_tile0_cap = std::max<std::size_t>(TileN / post_stage0_gain, 1U);
-
-    std::size_t total_consumed = 0;
-    std::size_t total_produced = 0;
-
-    while (total_consumed < in.size() && total_produced < out.size())
+    // Rounds: admit what the remaining room can surely take, then run until
+    // nothing moves, which leaves every tile empty. A decimating chain turns a
+    // round's input into far fewer outputs than the bound allows for, so it
+    // goes round again with the room that is left.
+    while (st.consumed < in.size())
     {
-      const std::size_t rem_out = out.size() - total_produced;
-      if (rem_out < post_stage0_gain)
+      const std::size_t room = (out.size() - st.produced) / gain;
+      if (room == 0)
       {
         break;
       }
-
-      const std::size_t cap0 = std::min(max_tile0_cap, rem_out / post_stage0_gain);
-      auto span0 = std::get<0>(tiles).span().first(cap0);
-      const auto io0 = detail::invoke_stage<InT, mid_type_at_t<InT, 0>>(
-          std::get<0>(m_stages),
-          in.subspan(total_consumed),
-          span0);
-
-      if (io0.consumed == 0 && io0.produced == 0)
+      st.admitted = st.consumed + std::min(in.size() - st.consumed, room);
+      do
       {
+        st.progress = false;
+        sweep<InT, 0>(tiles, st, in, out);
+      } while (st.progress);
+      // A round ends only once every tile has drained. A stage that would not
+      // take its input with room to write would leave samples here, and they
+      // would be lost with the stack frame; no stage in the library does, and
+      // a stage of your own must not either.
+      assert(std::all_of(st.fill.begin(), st.fill.end(), [](std::size_t f) { return f == 0; }));
+      if (st.consumed < st.admitted)
+      {
+        // The first stage would not take admitted input with room to put it:
+        // it needs more than this call can give (a block-based stage), so stop
+        // and report where to resume.
         break;
       }
-      total_consumed += io0.consumed;
-
-      const std::size_t produced_last = run_downstream<InT, 1>(
-          tiles,
-          io0.produced,
-          out.subspan(total_produced));
-      total_produced += produced_last;
     }
 
-    return {total_consumed, total_produced};
+    return {st.consumed, st.produced};
   }
 
-  template <typename InT, std::size_t StageIdx, typename TilesTuple>
-  constexpr auto run_downstream(
+  template <typename InT, std::size_t K, typename TilesTuple>
+  constexpr auto sweep(
       TilesTuple& tiles,
-      std::size_t prev_count,
-      std::span<pipe_output_for_t<InT>> final_out) noexcept -> std::size_t
+      tile_state_t& st,
+      std::span<const InT> in,
+      std::span<pipe_output_for_t<InT>> out) noexcept -> void
   {
-    if (prev_count == 0)
+    if constexpr (K == 0)
     {
-      return 0;
-    }
-
-    using cur_in_t = mid_type_at_t<InT, StageIdx - 1>;
-    const std::span<const cur_in_t> cur_in = std::get<StageIdx - 1>(tiles).span().first(prev_count);
-
-    if constexpr (StageIdx + 1 == NUM_STAGES)
-    {
-      using final_out_t = pipe_output_for_t<InT>;
-      const auto io = detail::invoke_stage<cur_in_t, final_out_t>(
-          std::get<StageIdx>(m_stages),
-          cur_in,
-          final_out);
-      return io.produced;
+      auto& dst = std::get<0>(tiles);
+      if (st.consumed < st.admitted && st.fill[0] < TileN)
+      {
+        const auto io = detail::invoke_stage<InT, mid_type_at_t<InT, 0>>(
+            std::get<0>(m_stages), in.subspan(st.consumed, st.admitted - st.consumed),
+            dst.span().subspan(st.fill[0]));
+        st.consumed += io.consumed;
+        st.fill[0] += io.produced;
+        st.stalled[0] = st.consumed < st.admitted;
+        st.progress = st.progress || io.consumed > 0 || io.produced > 0;
+      }
     }
     else
     {
-      using cur_out_t = mid_type_at_t<InT, StageIdx>;
-      const auto io = detail::invoke_stage<cur_in_t, cur_out_t>(
-          std::get<StageIdx>(m_stages),
-          cur_in,
-          std::get<StageIdx>(tiles).span());
-      return run_downstream<InT, StageIdx + 1>(tiles, io.produced, final_out);
+      using cur_in_t = mid_type_at_t<InT, K - 1>;
+      auto& src = std::get<K - 1>(tiles);
+      const std::size_t n = st.fill[K - 1];
+      bool upstream_done = st.consumed == st.admitted;
+      for (std::size_t j = 0; j + 1 < K; ++j)
+      {
+        upstream_done = upstream_done && st.fill[j] == 0;
+      }
+      if (n > 0 && (n == TileN || st.stalled[K - 1] || upstream_done))
+      {
+        const std::span<const cur_in_t> cur_in = src.span().first(n);
+        io_count_t io{};
+        if constexpr (K + 1 == NUM_STAGES)
+        {
+          io = detail::invoke_stage<cur_in_t, pipe_output_for_t<InT>>(std::get<K>(m_stages), cur_in,
+                                                                     out.subspan(st.produced));
+          st.produced += io.produced;
+        }
+        else
+        {
+          auto& dst = std::get<K>(tiles);
+          io = detail::invoke_stage<cur_in_t, mid_type_at_t<InT, K>>(std::get<K>(m_stages), cur_in,
+                                                                    dst.span().subspan(st.fill[K]));
+          st.fill[K] += io.produced;
+          st.stalled[K] = io.consumed < n;
+        }
+        // Whatever this stage left stays at the front of its tile.
+        std::copy(src.data() + io.consumed, src.data() + n, src.data());
+        st.fill[K - 1] = n - io.consumed;
+        st.stalled[K - 1] = false;
+        st.progress = st.progress || io.consumed > 0 || io.produced > 0;
+      }
+    }
+
+    if constexpr (K + 1 < NUM_STAGES)
+    {
+      sweep<InT, K + 1>(tiles, st, in, out);
     }
   }
 

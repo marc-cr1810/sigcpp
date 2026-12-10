@@ -10,6 +10,7 @@
 #include "sig/core/buffer.hpp"
 #include "sig/core/config.hpp"
 #include "sig/core/error.hpp"
+#include "sig/core/sample_pos.hpp"
 #include "sig/core/types.hpp"
 #include "sig/fft/fft_plan.hpp"
 #include "sig/fft/fft_util.hpp"
@@ -70,6 +71,22 @@ public:
       return std::unexpected(error_e::out_of_memory);
     }
 
+    if (!m_taps.resize(m_num_taps))
+    {
+      return std::unexpected(error_e::out_of_memory);
+    }
+    std::copy(taps.begin(), taps.end(), m_taps.data());
+    // A call this short costs less as a direct sum than as one FFT frame:
+    // about 2 N log2 N butterflies against M multiply-adds per sample.
+    {
+      std::size_t lg = 0;
+      while ((std::size_t{1} << lg) < m_fft_len)
+      {
+        ++lg;
+      }
+      m_direct_max = (2 * m_fft_len * lg) / m_num_taps;
+    }
+
     m_time_block.fill({real_t{0}, real_t{0}});
     for (std::size_t i = 0; i < m_num_taps; ++i)
     {
@@ -120,16 +137,42 @@ public:
     return m_num_taps;
   }
 
-  // Process `n = min(in.size(), out.size())` streaming samples with zero heap allocations.
-  auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> result_t<std::size_t>
+  // Positions, exactly as for fir_t: the convolution is the same linear
+  // convolution with no added latency, so output n completes input instant n
+  // and represents n - group_delay(). (M - 1) / 2 is exact for the symmetric
+  // taps design_fir_* produces and the nominal centre otherwise.
+  [[nodiscard]] auto group_delay() const noexcept -> double
+  {
+    return m_num_taps == 0 ? 0.0 : static_cast<double>(m_num_taps - 1) / 2.0;
+  }
+
+  [[nodiscard]] auto input_position(sample_pos_t out) const noexcept -> sample_pos_t
+  {
+    return out - group_delay();
+  }
+
+  // Filter `n = min(in.size(), out.size())` samples and return n, or 0 when not
+  // configured: the streaming contract of fir_t, so the two are
+  // interchangeable, in a pipe or out of it. Each call is cut into FFT frames
+  // of up to fft_size() - num_taps() + 1 samples; a call shorter than about
+  // 2 N log2 N / M samples is summed directly instead, so small calls do not
+  // each pay for a whole frame. The two paths agree to rounding.
+  auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> std::size_t
   {
     if (!m_valid)
     {
-      return std::unexpected(error_e::invalid_size);
+      return 0;
     }
     const std::size_t total = std::min(in.size(), out.size());
     const std::size_t overlap = m_num_taps - 1;
     std::size_t pos = 0;
+
+    if (total <= m_direct_max)
+    {
+      direct(in.first(total), out.first(total));
+      push_history(in, 0, total);
+      return total;
+    }
 
     while (pos < total)
     {
@@ -149,20 +192,7 @@ public:
         m_time_block[i] = {real_t{0}, real_t{0}};
       }
 
-      // Advance overlap history with the last `overlap` input samples seen so far.
-      if (overlap > 0)
-      {
-        if (chunk >= overlap)
-        {
-          std::copy_n(in.data() + pos + chunk - overlap, overlap, m_history.data());
-        }
-        else
-        {
-          const std::size_t keep = overlap - chunk;
-          std::copy_n(m_history.data() + chunk, keep, m_history.data());
-          std::copy_n(in.data() + pos, chunk, m_history.data() + keep);
-        }
-      }
+      push_history(in, pos, chunk);
 
       (void)m_fft.forward(m_time_block.span(), m_freq_block.span(), fft_norm_e::none);
       if constexpr (std::is_same_v<real_t, float>)
@@ -198,6 +228,44 @@ public:
   }
 
 private:
+  // Advance the overlap history (the last num_taps() - 1 inputs) by
+  // in[pos, pos + chunk).
+  auto push_history(std::span<const SampleT> in, std::size_t pos, std::size_t chunk) noexcept -> void
+  {
+    const std::size_t overlap = m_num_taps - 1;
+    if (overlap == 0)
+    {
+      return;
+    }
+    if (chunk >= overlap)
+    {
+      std::copy_n(in.data() + pos + chunk - overlap, overlap, m_history.data());
+    }
+    else
+    {
+      const std::size_t keep = overlap - chunk;
+      std::copy_n(m_history.data() + chunk, keep, m_history.data());
+      std::copy_n(in.data() + pos, chunk, m_history.data() + keep);
+    }
+  }
+
+  // y[i] = sum_j h[j] x[i - j], reading x before this call from the history.
+  auto direct(std::span<const SampleT> in, std::span<SampleT> out) const noexcept -> void
+  {
+    const std::size_t overlap = m_num_taps - 1;
+    for (std::size_t i = 0; i < in.size(); ++i)
+    {
+      SampleT acc{};
+      for (std::size_t j = 0; j < m_num_taps; ++j)
+      {
+        const std::size_t w = overlap + i - j;
+        const SampleT x = w < overlap ? m_history[w] : in[w - overlap];
+        acc += m_taps[j] * x;
+      }
+      out[i] = acc;
+    }
+  }
+
   [[nodiscard]] static constexpr auto to_complex(SampleT x) noexcept -> complex_t
   {
     if constexpr (complex_sample_c<SampleT>)
@@ -213,6 +281,7 @@ private:
   std::size_t m_num_taps = 0;
   std::size_t m_fft_len = 0;
   std::size_t m_step_len = 0;
+  std::size_t m_direct_max = 0;
   bool m_valid = false;
 
   fft_plan_t<real_t> m_fft;
@@ -220,6 +289,7 @@ private:
   aligned_buffer_t<complex_t> m_time_block;
   aligned_buffer_t<complex_t> m_freq_block;
   aligned_buffer_t<SampleT> m_history;
+  aligned_buffer_t<SampleT> m_taps;
 };
 
 // Full linear convolution of length `a.size() + b.size() - 1` via single FFT pass.

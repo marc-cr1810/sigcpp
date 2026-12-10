@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <cstddef>
 #include <concepts>
 #include <cstdint>
 #include <span>
@@ -43,6 +44,21 @@ struct real_of_impl_t<std::complex<T>>
 };
 
 } // namespace detail
+
+// What one process() call of a block that changes the sample rate did: how
+// many of its inputs it took and how many outputs it wrote. Every decimator,
+// interpolator, resampler and timing loop returns this, and so does a pipe, so
+// a caller can always tell where to resume -- a block may stop early when
+// `out` fills, and the inputs it did not take must be offered again. Blocks
+// that keep the rate return a plain count instead: they take exactly as many
+// inputs as they write outputs.
+struct io_count_t
+{
+  std::size_t consumed = 0;
+  std::size_t produced = 0;
+
+  constexpr auto operator==(const io_count_t&) const noexcept -> bool = default;
+};
 
 template <typename T>
 concept complex_sample_c = detail::is_complex_t<std::remove_cv_t<T>>::value;

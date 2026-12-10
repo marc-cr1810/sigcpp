@@ -98,9 +98,10 @@ public:
     return detail::scale_position(out, static_cast<int64_t>(m_factor), 1, -group_delay());
   }
 
-  constexpr auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> std::size_t
+  constexpr auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> io_count_t
   {
     std::size_t produced = 0;
+    std::size_t consumed = 0;
     for (const auto& s : in)
     {
       // As for fir_decimator_t: only an input that needs an output slot can
@@ -137,8 +138,9 @@ public:
       }
 
       m_phase = (m_phase + 1 == m_factor) ? 0 : (m_phase + 1);
+      ++consumed;
     }
-    return produced;
+    return {consumed, produced};
   }
 
 private:
@@ -239,7 +241,13 @@ public:
     return detail::scale_position(out, 1, static_cast<int64_t>(m_factor), -group_delay());
   }
 
-  constexpr auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> std::size_t
+  // At most factor() outputs per input: the pipe sizes buffers by it.
+  [[nodiscard]] constexpr auto max_expansion() const noexcept -> std::size_t
+  {
+    return m_factor;
+  }
+
+  constexpr auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> io_count_t
   {
     const std::size_t max_in = std::min(in.size(), out.size() / m_factor);
     for (std::size_t i = 0; i < max_in; ++i)
@@ -271,7 +279,7 @@ public:
         out[i * m_factor + ph] = from_reg(u);
       }
     }
-    return max_in * m_factor;
+    return {max_in, max_in * m_factor};
   }
 
 private:
@@ -467,26 +475,27 @@ public:
     return m_fft.inverse(m_poly_out.span(), channels_out.subspan(0, m_channels), fft_norm_e::none);
   }
 
-  // Batch process `num_blocks = wideband_in.size() / M` blocks into row-major `[block][channel]`.
+  // Demultiplex whole blocks of M wideband samples into row-major
+  // `[block][channel]` frames: as many as both spans hold. A trailing partial
+  // block is left unconsumed for the next call, so like every block that works
+  // in groups this reports what it took, and composes in a pipe; 0 and 0 when
+  // not configured.
   auto process(
       std::span<const complex_t> wideband_in,
-      std::span<complex_t> frames_out) noexcept -> result_t<std::size_t>
+      std::span<complex_t> frames_out) noexcept -> io_count_t
   {
     if (!m_valid)
     {
-      return std::unexpected(error_e::invalid_size);
+      return {};
     }
     const std::size_t blocks = std::min(wideband_in.size() / m_channels, frames_out.size() / m_channels);
     for (std::size_t b = 0; b < blocks; ++b)
     {
-      const auto r = demux_block(wideband_in.subspan(b * m_channels, m_channels),
-                                 frames_out.subspan(b * m_channels, m_channels));
-      if (!r)
-      {
-        return std::unexpected(r.error());
-      }
+      // Cannot fail: configured, and both blocks are exactly M long.
+      (void)demux_block(wideband_in.subspan(b * m_channels, m_channels),
+                        frames_out.subspan(b * m_channels, m_channels));
     }
-    return blocks;
+    return {blocks * m_channels, blocks * m_channels};
   }
 
 private:
@@ -656,6 +665,25 @@ public:
     return {};
   }
 
+
+  // The inverse of pfb_channelizer_t::process: whole row-major
+  // `[block][channel]` frames in, M wideband samples per frame out, as many as
+  // both spans hold.
+  auto process(
+      std::span<const complex_t> frames_in,
+      std::span<complex_t> wideband_out) noexcept -> io_count_t
+  {
+    if (!m_valid)
+    {
+      return {};
+    }
+    const std::size_t blocks = std::min(frames_in.size() / m_channels, wideband_out.size() / m_channels);
+    for (std::size_t b = 0; b < blocks; ++b)
+    {
+      (void)mux_block(frames_in.subspan(b * m_channels, m_channels), wideband_out.subspan(b * m_channels, m_channels));
+    }
+    return {blocks * m_channels, blocks * m_channels};
+  }
 private:
   std::size_t m_channels = 0;
   std::size_t m_taps_per_ch = 0;

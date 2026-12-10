@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "sig/core/config.hpp"
+#include "sig/core/error.hpp"
 
 namespace sig
 {
@@ -348,19 +349,19 @@ public:
     (void)configure(length, init);
   }
 
-  [[nodiscard]] auto configure(std::size_t length, const T& init = T{}) noexcept -> bool
+  [[nodiscard]] auto configure(std::size_t length, const T& init = T{}) noexcept -> result_t<void>
   {
     if (length == 0)
     {
-      return false;
+      return std::unexpected(error_e::invalid_size);
     }
     if (!m_buf.resize(2 * length))
     {
-      return false;
+      return std::unexpected(error_e::out_of_memory);
     }
     m_len = length;
     reset(init);
-    return true;
+    return {};
   }
 
   [[nodiscard]] auto size() const noexcept -> std::size_t

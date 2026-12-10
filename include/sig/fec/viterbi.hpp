@@ -453,7 +453,9 @@ public:
   }
 
   // Decode quantized soft LLRs (`L > 0` => bit 0, `L < 0` => bit 1; `L == 0` => punctured erasure).
-  [[nodiscard]] auto decode_soft(
+  // decode() is overloaded on the LLR type, as for every soft decoder in
+  // sig::fec; decode_hard() takes {0, 1} bits, which are not LLRs.
+  [[nodiscard]] auto decode(
       std::span<const llr8_t> coded_llrs,
       std::span<uint8_t> info_out,
       std::size_t wava_passes = 3) noexcept -> result_t<std::size_t>
@@ -541,12 +543,13 @@ public:
     return info_len;
   }
 
-  // Decode floating-point soft LLRs (`scale` quantizes into `llr8_t` scratch buffer with 0 heap).
-  [[nodiscard]] auto decode_soft_f32(
+  // Decode floating-point soft LLRs, quantized by `scale` into an `llr8_t`
+  // scratch buffer with 0 heap. The leading arguments match the llr8_t form.
+  [[nodiscard]] auto decode(
       std::span<const float> coded_llrs,
       std::span<uint8_t> info_out,
-      float scale = 16.0f,
-      std::size_t wava_passes = 3) noexcept -> result_t<std::size_t>
+      std::size_t wava_passes = 3,
+      float scale = 16.0f) noexcept -> result_t<std::size_t>
   {
     if (!m_valid)
     {
@@ -558,7 +561,7 @@ public:
     }
     auto dst = m_llr_scratch.span().first(coded_llrs.size());
     simd::quantize_llr8(coded_llrs, scale, dst);
-    return decode_soft(dst, info_out, wava_passes);
+    return decode(dst, info_out, wava_passes);
   }
 
   // Hard-decision Hamming-distance Viterbi decoding on unpacked {0, 1} coded bits.
@@ -579,7 +582,7 @@ public:
     {
       m_llr_scratch[i] = llr8_t{(coded_bits[i] & 1U) != 0U ? -32 : 32};
     }
-    return decode_soft(m_llr_scratch.span().first(coded_bits.size()), info_out, wava_passes);
+    return decode(m_llr_scratch.span().first(coded_bits.size()), info_out, wava_passes);
   }
 
 private:

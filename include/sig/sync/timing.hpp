@@ -9,6 +9,7 @@
 #include <span>
 
 #include "sig/core/config.hpp"
+#include "sig/core/error.hpp"
 #include "sig/core/math.hpp"
 #include "sig/core/sample_pos.hpp"
 #include "sig/core/types.hpp"
@@ -95,7 +96,7 @@ public:
 
   constexpr symbol_sync_gardner_t() noexcept
   {
-    configure(4.0, 0.01);
+    (void)configure(4.0, 0.01);
   }
 
   explicit constexpr symbol_sync_gardner_t(
@@ -104,26 +105,42 @@ public:
       double damping = INV_SQRT2<double>,
       double max_rate_deviation_ratio = 0.05) noexcept
   {
-    configure(samples_per_symbol, loop_bw, damping, max_rate_deviation_ratio);
+    (void)configure(samples_per_symbol, loop_bw, damping, max_rate_deviation_ratio);
   }
 
-  constexpr auto configure(
+  // `samples_per_symbol` is at least 2; `loop_bw` and `damping` as for
+  // pll_t; `max_rate_deviation_ratio`, the clock offset the loop may track, in
+  // (0, 0.25]. Anything else is rejected and leaves the loop invalid.
+  [[nodiscard]] constexpr auto configure(
       double samples_per_symbol,
       double loop_bw = 0.01,
       double damping = INV_SQRT2<double>,
-      double max_rate_deviation_ratio = 0.05) noexcept -> void
+      double max_rate_deviation_ratio = 0.05) noexcept -> result_t<void>
   {
-    const double sps = std::max(samples_per_symbol, 2.0);
+    m_valid = false;
+    if (!(samples_per_symbol >= 2.0) || !detail::loop_args_valid(loop_bw, damping) ||
+        !(max_rate_deviation_ratio > 0.0 && max_rate_deviation_ratio <= 0.25))
+    {
+      return std::unexpected(error_e::invalid_argument);
+    }
+    const double sps = samples_per_symbol;
     // Half-symbol NCO step: 2.0 half-symbols per symbol / sps samples per symbol.
     m_nom_step = 2.0 / sps;
-    const double dev = std::clamp(max_rate_deviation_ratio, 0.001, 0.25) * m_nom_step;
+    const double dev = max_rate_deviation_ratio * m_nom_step;
     m_min_step = m_nom_step - dev;
     m_max_step = m_nom_step + dev;
 
     const auto g = detail::compute_pi_gains(loop_bw, damping);
     m_alpha = g.alpha;
     m_beta = g.beta;
+    m_valid = true;
     reset();
+    return {};
+  }
+
+  [[nodiscard]] constexpr auto valid() const noexcept -> bool
+  {
+    return m_valid;
   }
 
   constexpr auto reset() noexcept -> void
@@ -161,17 +178,16 @@ public:
     return m_positions.input_position(out, 2.0 / m_step);
   }
 
-  struct timing_count_t
-  {
-    std::size_t consumed = 0;
-    std::size_t produced = 0;
-  };
 
   // Process oversampled baseband IQ `in` and emit 1-sample/symbol synchronized symbols into `symbols_out`.
   constexpr auto process(
       std::span<const complex_t> in,
-      std::span<complex_t> symbols_out) noexcept -> timing_count_t
+      std::span<complex_t> symbols_out) noexcept -> io_count_t
   {
+    if (!m_valid)
+    {
+      return {};
+    }
     std::size_t in_idx = 0;
     std::size_t out_idx = 0;
 
@@ -234,6 +250,7 @@ private:
   bool m_is_decision_strobe = false;
   int64_t m_consumed = 0;
   detail::symbol_positions_t<SYMBOL_HISTORY> m_positions{};
+  bool m_valid = false;
 };
 
 // Decision-directed Mueller & Müller Symbol Timing Synchronizer (supports sps >= 2.0,
@@ -247,7 +264,7 @@ public:
 
   constexpr symbol_sync_mm_t() noexcept
   {
-    configure(2.0, 0.01);
+    (void)configure(2.0, 0.01);
   }
 
   explicit constexpr symbol_sync_mm_t(
@@ -256,25 +273,41 @@ public:
       double damping = INV_SQRT2<double>,
       double max_rate_deviation_ratio = 0.05) noexcept
   {
-    configure(samples_per_symbol, loop_bw, damping, max_rate_deviation_ratio);
+    (void)configure(samples_per_symbol, loop_bw, damping, max_rate_deviation_ratio);
   }
 
-  constexpr auto configure(
+  // `samples_per_symbol` is at least 1.5; `loop_bw` and `damping` as for
+  // pll_t; `max_rate_deviation_ratio`, the clock offset the loop may track, in
+  // (0, 0.25]. Anything else is rejected and leaves the loop invalid.
+  [[nodiscard]] constexpr auto configure(
       double samples_per_symbol,
       double loop_bw = 0.01,
       double damping = INV_SQRT2<double>,
-      double max_rate_deviation_ratio = 0.05) noexcept -> void
+      double max_rate_deviation_ratio = 0.05) noexcept -> result_t<void>
   {
-    const double sps = std::max(samples_per_symbol, 1.5);
+    m_valid = false;
+    if (!(samples_per_symbol >= 1.5) || !detail::loop_args_valid(loop_bw, damping) ||
+        !(max_rate_deviation_ratio > 0.0 && max_rate_deviation_ratio <= 0.25))
+    {
+      return std::unexpected(error_e::invalid_argument);
+    }
+    const double sps = samples_per_symbol;
     m_nom_step = 1.0 / sps;
-    const double dev = std::clamp(max_rate_deviation_ratio, 0.001, 0.25) * m_nom_step;
+    const double dev = max_rate_deviation_ratio * m_nom_step;
     m_min_step = m_nom_step - dev;
     m_max_step = m_nom_step + dev;
 
     const auto g = detail::compute_pi_gains(loop_bw, damping);
     m_alpha = g.alpha;
     m_beta = g.beta;
+    m_valid = true;
     reset();
+    return {};
+  }
+
+  [[nodiscard]] constexpr auto valid() const noexcept -> bool
+  {
+    return m_valid;
   }
 
   constexpr auto reset() noexcept -> void
@@ -310,16 +343,15 @@ public:
     return m_positions.input_position(out, 1.0 / m_step);
   }
 
-  struct timing_count_t
-  {
-    std::size_t consumed = 0;
-    std::size_t produced = 0;
-  };
 
   constexpr auto process(
       std::span<const complex_t> in,
-      std::span<complex_t> symbols_out) noexcept -> timing_count_t
+      std::span<complex_t> symbols_out) noexcept -> io_count_t
   {
+    if (!m_valid)
+    {
+      return {};
+    }
     std::size_t in_idx = 0;
     std::size_t out_idx = 0;
 
@@ -383,6 +415,7 @@ private:
   complex_t m_prev_dec{};
   int64_t m_consumed = 0;
   detail::symbol_positions_t<SYMBOL_HISTORY> m_positions{};
+  bool m_valid = false;
 };
 
 } // namespace sig

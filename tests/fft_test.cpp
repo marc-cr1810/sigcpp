@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "alloc_guard.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <numbers>
@@ -11,6 +12,9 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include "sig/fft.hpp"
+#include "sig/filter/fir.hpp"
+#include "sig/filter/fir_design.hpp"
+#include "sig/pipe.hpp"
 
 using namespace sig;
 using Catch::Matchers::WithinAbs;
@@ -579,8 +583,7 @@ TEST_CASE("fast_convolver_t matches direct time-domain FIR across arbitrary stre
     }
     const std::size_t len = std::min(c, SIG_LEN - offset);
     const auto processed = conv.process(x.span().subspan(offset, len), y_stream.span().subspan(offset, len));
-    REQUIRE(processed.has_value());
-    REQUIRE(*processed == len);
+    REQUIRE(processed == len);
     offset += len;
   }
   REQUIRE(guard.allocations() == 0u);
@@ -864,4 +867,61 @@ TEST_CASE("Power-of-two plans match an independent radix-2 reference at every si
       (void)simd::reset_arch();
     }
   }
+}
+
+// fast_convolver_t keeps fir_t's streaming contract, so the two are
+// interchangeable: same output to rounding, in a pipe, for any chunking,
+// including calls short enough to take the direct-sum path.
+TEST_CASE("fast_convolver_t is a drop-in for fir_t, in and out of a pipe", "[fft][convolve][pipe]")
+{
+  constexpr std::size_t M = 129;
+  constexpr std::size_t N = 6000;
+  const auto taps = design_fir_lowpass<float, M>(0.08, window_e::blackman_harris_4);
+  std::vector<std::complex<float>> ctaps(taps.begin(), taps.end());
+  std::vector<std::complex<float>> x(N);
+  std::mt19937 rng(9);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  for (auto& v : x)
+  {
+    v = {dist(rng), dist(rng)};
+  }
+
+  fir_t<std::complex<float>, float, M> ref(taps);
+  std::vector<std::complex<float>> want(N);
+  (void)ref.process(x, want);
+
+  fast_convolver_t<std::complex<float>> conv(ctaps);
+  REQUIRE(conv.valid());
+  REQUIRE(conv.group_delay() == ref.group_delay());
+  for (const std::size_t chunk : {std::size_t{1}, std::size_t{5}, std::size_t{100}, std::size_t{777}, N})
+  {
+    conv.reset();
+    std::vector<std::complex<float>> got(N);
+    for (std::size_t k = 0; k < N; k += chunk)
+    {
+      const std::size_t len = std::min(chunk, N - k);
+      REQUIRE(conv.process(std::span(x).subspan(k, len), std::span(got).subspan(k, len)) == len);
+    }
+    INFO("chunk " << chunk);
+    for (std::size_t i = 0; i < N; ++i)
+    {
+      REQUIRE(std::abs(got[i] - want[i]) < 2e-5f);
+    }
+  }
+
+  conv.reset();
+  auto chain = conv | scale_stage(2.0f);
+  std::vector<std::complex<float>> piped(N);
+  const auto io = chain.process(std::span<const std::complex<float>>(x), std::span(piped));
+  REQUIRE(io.consumed == N);
+  REQUIRE(io.produced == N);
+  for (std::size_t i = 0; i < N; ++i)
+  {
+    REQUIRE(std::abs(piped[i] - 2.0f * want[i]) < 4e-5f);
+  }
+  REQUIRE(chain.group_delay() == ref.group_delay());
+
+  fast_convolver_t<std::complex<float>> unconfigured;
+  std::vector<std::complex<float>> o(4);
+  REQUIRE(unconfigured.process(std::span(x).first(4), std::span(o)) == 0u);
 }

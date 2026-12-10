@@ -675,7 +675,7 @@ private:
             w_span = w_span.first(max_chunk_samples);
           }
 
-          const pipe_io_t io = detail::invoke_stage<InT, OutT>(st, r_span, w_span);
+          const io_count_t io = detail::invoke_stage<InT, OutT>(st, r_span, w_span);
           if (io.consumed == 0 && io.produced == 0)
           {
             if (upstream_closed && in.read_span().size() <= r_span.size())

@@ -17,69 +17,6 @@
 namespace sig
 {
 
-template <sample_c SampleT, sample_c TapT, std::size_t Extent>
-class fir_decimator_t;
-
-#if SIG_HOSTED
-template <sample_c SampleT, sample_c TapT>
-class fir_interpolator_t;
-#endif
-
-template <sample_c SampleT, std::size_t Stages>
-class cic_decimator_t;
-
-template <sample_c SampleT, std::size_t Stages>
-class cic_interpolator_t;
-
-// Unified input/output sample count returned by Layer 2 pipeline execution.
-struct pipe_io_t
-{
-  std::size_t consumed = 0;
-  std::size_t produced = 0;
-
-  auto operator==(const pipe_io_t&) const noexcept -> bool = default;
-};
-
-enum class stage_rate_kind_e : uint8_t
-{
-  one_to_one = 0,
-  decimator,
-  interpolator,
-  general_pair,
-};
-
-template <typename Stage>
-struct stage_rate_traits_t
-{
-  static constexpr stage_rate_kind_e KIND = stage_rate_kind_e::one_to_one;
-};
-
-template <sample_c SampleT, sample_c TapT, std::size_t Extent>
-struct stage_rate_traits_t<fir_decimator_t<SampleT, TapT, Extent>>
-{
-  static constexpr stage_rate_kind_e KIND = stage_rate_kind_e::decimator;
-};
-
-template <sample_c SampleT, std::size_t Stages>
-struct stage_rate_traits_t<cic_decimator_t<SampleT, Stages>>
-{
-  static constexpr stage_rate_kind_e KIND = stage_rate_kind_e::decimator;
-};
-
-#if SIG_HOSTED
-template <sample_c SampleT, sample_c TapT>
-struct stage_rate_traits_t<fir_interpolator_t<SampleT, TapT>>
-{
-  static constexpr stage_rate_kind_e KIND = stage_rate_kind_e::interpolator;
-};
-#endif
-
-template <sample_c SampleT, std::size_t Stages>
-struct stage_rate_traits_t<cic_interpolator_t<SampleT, Stages>>
-{
-  static constexpr stage_rate_kind_e KIND = stage_rate_kind_e::interpolator;
-};
-
 template <typename Stage, typename InT>
 concept sample_step_c = requires(std::remove_cvref_t<Stage>& stage, InT x)
 {
@@ -240,7 +177,6 @@ concept pair_process_for_c = requires(S& s, std::span<const T> in, std::span<T> 
 
 template <typename Stage>
 concept rate_changing_stage_c =
-    stage_rate_traits_t<std::remove_cvref_t<Stage>>::KIND != stage_rate_kind_e::one_to_one ||
     requires(const std::remove_cvref_t<Stage>& s) { s.factor(); } ||
     requires(const std::remove_cvref_t<Stage>& s) { s.rate(); } ||
     requires(const std::remove_cvref_t<Stage>& s) { s.max_expansion(); } ||
@@ -334,13 +270,7 @@ namespace detail
 template <typename Stage>
 [[nodiscard]] constexpr auto stage_max_output_per_input(const Stage& stage) noexcept -> std::size_t
 {
-  using raw_t = std::remove_cvref_t<Stage>;
-  if constexpr (stage_rate_traits_t<raw_t>::KIND == stage_rate_kind_e::interpolator)
-  {
-    const std::size_t f = stage.factor();
-    return f > 0 ? f : 1U;
-  }
-  else if constexpr (requires { { stage.max_expansion() } -> std::convertible_to<std::size_t>; })
+  if constexpr (requires { { stage.max_expansion() } -> std::convertible_to<std::size_t>; })
   {
     const auto g = static_cast<std::size_t>(stage.max_expansion());
     return g > 0 ? g : 1U;
@@ -364,7 +294,7 @@ template <typename InT, typename OutT, typename Stage>
 [[nodiscard]] constexpr auto invoke_stage(
     Stage& stage,
     std::span<const InT> in,
-    std::span<OutT> out) noexcept -> pipe_io_t
+    std::span<OutT> out) noexcept -> io_count_t
 {
   using raw_t = std::remove_cvref_t<Stage>;
   if (in.empty() || out.empty())
@@ -376,22 +306,6 @@ template <typename InT, typename OutT, typename Stage>
   {
     const auto res = stage.process(in, out);
     return {static_cast<std::size_t>(res.consumed), static_cast<std::size_t>(res.produced)};
-  }
-  else if constexpr (stage_rate_traits_t<raw_t>::KIND == stage_rate_kind_e::decimator)
-  {
-    const std::size_t factor = std::max<std::size_t>(stage.factor(), 1);
-    // Guarantee `produced` never exceeds `out.size()` regardless of initial phase,
-    // ensuring 100% of `in_slice` is consumed without losing track of consumed count.
-    const std::size_t safe_max_in = (out.size() - 1) * factor + 1;
-    const std::size_t max_in = std::min(in.size(), safe_max_in);
-    const std::size_t prod = stage.process(in.first(max_in), out);
-    return {max_in, prod};
-  }
-  else if constexpr (stage_rate_traits_t<raw_t>::KIND == stage_rate_kind_e::interpolator)
-  {
-    const std::size_t factor = std::max<std::size_t>(stage.factor(), 1);
-    const std::size_t prod = stage.process(in, out);
-    return {prod / factor, prod};
   }
   else if constexpr (block_process_count_c<raw_t, InT, OutT>)
   {

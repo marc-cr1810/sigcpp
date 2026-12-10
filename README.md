@@ -5,7 +5,7 @@ Modern **C++23** digital signal processing, spectral analysis, digital communica
 ## Core Design Goals
 
 - **Permissive & zero-dependency**: MIT-licensed from the ground up, with native multi-ISA SIMD dispatch (`scalar`, `sse41`, `avx2`, `avx512`, `neon64`).
-- **Zero-heap, `-fno-exceptions -fno-rtti` hot paths**: Every `step()` and `process()` entry point executes with zero dynamic allocations and no global mutable state.
+- **Zero-heap, `-fno-exceptions -fno-rtti` hot paths**: Every `step()` and `process()` entry point executes with zero dynamic allocations and touches no global mutable state. The one process-wide setting is the active SIMD target, chosen once at startup (or by `simd::select_arch()` / `SIGCPP_FORCE_ARCH`) and only read on the hot path.
 - **Compile-time & runtime parity**: `constexpr` math, window functions, filter design, and fixed-extent buffers (`static_buffer_t`, `mirrored_delay_t<T, N>`) live in `.rodata`/stack for bare-metal/RT targets, alongside cache-line-aligned `aligned_buffer_t<T>` for hosted workloads.
 - **Differential SIMD verification**: Every architecture target is compiled in its own isolated translation unit and tested against the scalar oracle across arbitrary unaligned/prime buffer lengths using **Catch2**.
 

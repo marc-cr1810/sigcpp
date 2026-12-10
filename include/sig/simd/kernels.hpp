@@ -333,6 +333,20 @@ auto resamp_arb_block(
     bool interpolated,
     std::complex<float>* out) noexcept -> void;
 
+// The same for real samples, with the banks un-duplicated (`taps` floats per
+// arm), as a real-by-real dot needs.
+auto resamp_arb_block(
+    const float* in,
+    const float* bank_rev,
+    const float* diff_rev,
+    const uint32_t* pos,
+    const uint32_t* arm,
+    const float* frac,
+    std::size_t count,
+    std::size_t taps,
+    bool interpolated,
+    float* out) noexcept -> void;
+
 // FM discriminator: out[k] = gain * arg(in[k] * conj(in[k - 1])) for k in
 // [0, min(in.size(), out.size())), with in[-1] = `prev`. The angle is a
 // minimax atan2, within 2e-6 rad of std::atan2. Carrying `prev` across calls

@@ -55,6 +55,15 @@ auto delta = sig::design_remez<float>(BANDS, equiripple_taps.span());
 
 ---
 
+## What `process()` returns
+
+Every streaming block follows one of two contracts:
+
+* **Blocks that keep the rate** (`fir_t`, `fast_convolver_t`, `biquad_t`, `agc_t`, `pll_t`, the FM blocks, ...) take exactly as many inputs as they write outputs and return that count, `min(in.size(), out.size())`, or 0 when not configured.
+* **Blocks that change the rate, or work in groups** (decimators, interpolators, resamplers, timing loops, PFB channelizer and synthesizer, pipes) return `sig::io_count_t { consumed, produced }`. A block stops early when `out` fills, and `consumed` says where to resume: offer `in.subspan(consumed)` on the next call.
+
+Every one of them gives the same output however the input is split into calls, to the rounding of its SIMD body against its scalar edges.
+
 ## SIMD FIR engines, decimators & interpolators (`<sig/filter/fir.hpp>`)
 
 `fir_t` and `fir_decimator_t` accept either a compile-time `Extent` (zero heap, freestanding-ready) or `std::dynamic_extent` (SIMD-aligned heap allocated once in `configure()`). Taps can be real (`float`) while filtering complex IQ (`std::complex<float>`), or complex-by-complex.
@@ -66,11 +75,11 @@ matched_filter.process(rx_iq_in, filtered_iq_out);
 
 // 4x polyphase FIR decimator (evaluates SIMD dot product only once every 4 inputs):
 sig::fir_decimator_t<std::complex<float>, float, 65> decim4(RRC_65, /*factor=*/4);
-std::size_t n_out = decim4.process(rx_iq_in, decimated_out);
+const sig::io_count_t d = decim4.process(rx_iq_in, decimated_out);  // d.consumed, d.produced
 
 // 4x polyphase FIR interpolator (eliminates zero-stuffed multiplications):
 sig::fir_interpolator_t<std::complex<float>, float> interp4(RRC_65, /*factor=*/4);
-std::size_t n_up = interp4.process(symbols_in, upsampled_out);
+const sig::io_count_t u = interp4.process(symbols_in, upsampled_out); // u.produced == u.consumed * 4
 ```
 
 ---
@@ -90,7 +99,7 @@ auto counts = resamp.process(in_iq, out_iq);
 
 ### Continuous fractional resampler (`sig::arbitrary_resampler_t`) & Farrow (`sig::farrow_cubic_t`)
 
-For irrational resampling ratios or closed-loop clock-drift tracking (`set_rate()`):
+For irrational resampling ratios or closed-loop clock-drift tracking (`set_rate()`). Both resamplers run a SIMD block kernel for real and complex float samples; double precision runs per sample:
 
 ```cpp
 sig::arbitrary_resampler_t<std::complex<float>> arb(/*rate=*/0.7182818, /*taps_per_arm=*/16, /*num_arms=*/64);
@@ -136,7 +145,7 @@ Uses exact 64-bit modular two's-complement integrator/comb arithmetic (supportin
 
 ```cpp
 sig::cic_decimator_t<std::complex<float>, /*Stages=*/3> cic_dec(/*factor=*/64);
-std::size_t n_out = cic_dec.process(high_rate_iq, decimated_iq);
+const sig::io_count_t c = cic_dec.process(high_rate_iq, decimated_iq);
 ```
 
 ### $M$-channel Polyphase Filterbank Channelizer & Synthesizer (`sig::pfb_channelizer_t` / `sig::pfb_synthesizer_t`)
@@ -147,6 +156,11 @@ Demultiplexes a wideband IQ stream of sample rate $f_s$ into $M$ simultaneous ba
 // Split an 8 MSPS stream into eight 1 MSPS baseband channels (> 80 dB adjacent-channel isolation):
 sig::pfb_channelizer_t<float> channelizer(/*num_channels=*/8, /*taps_per_channel=*/16, /*atten_db=*/85.0);
 
-// Process blocks of M wideband samples -> row-major [block][channel] baseband outputs (0 heap allocs):
-channelizer.process(wideband_iq, channel_frames_out);
+// Whole blocks of M wideband samples -> row-major [block][channel] baseband outputs (0 heap allocs).
+// A trailing partial block is left unconsumed: io.consumed says where the next call starts.
+const sig::io_count_t io = channelizer.process(wideband_iq, channel_frames_out);
+
+// And back: whole [block][channel] frames -> M wideband samples each.
+sig::pfb_synthesizer_t<float> synthesizer(8, 16, 85.0);
+(void)synthesizer.process(channel_frames_out, wideband_out);
 ```

@@ -170,6 +170,10 @@ sig::aligned_buffer_t<std::complex<float>> rx_qam(n_syms * ofdm.num_data_carrier
 
 ---
 
+## Configuration
+
+Every loop and block here is set up the same way: the constructor calls `configure()`, which returns `result_t<void>` and rejects a setting it cannot honour (a loop bandwidth outside (0, 0.25], a non-positive damping or target level, fewer than 2 samples per symbol for Gardner) instead of clamping it to something else. A rejected block reports `valid() == false` and its `process()` handles nothing.
+
 ## 4. Automatic gain control (`<sig/sync/agc.hpp>`)
 
 `agc_t<SampleT>` updates gain in the **logarithmic (neper) domain** rather than linear amplitude space, ensuring settling time is invariant across $> 80\text{ dB}$ input step jumps (unlike linear AGCs that stall on weak signals and overshoot on strong bursts).
@@ -184,6 +188,8 @@ float rssi = agc.rssi_db(); // calibrated input level estimate in dBFS
 bool ok = agc.locked();
 ```
 
+With `set_gain_interval(n)` the AGC holds one gain per block of `n` samples, which makes it a scale and a reduction instead of a per-sample loop. A block that straddles two calls is finished in the second, so the output does not depend on how the stream is split.
+
 ---
 
 ## 5. Carrier phase & frequency recovery (`<sig/sync/pll.hpp>`)
@@ -191,8 +197,12 @@ bool ok = agc.locked();
 * **`pll_t<T>`**: Type-2 2nd-order Proportional-Integral phase-locked loop for unmodulated pilot tones and residual carrier tracking. Loop gains $(\alpha, \beta)$ are computed analytically from normalized loop bandwidth `loop_bw` and damping factor $\zeta$ (default $1/\sqrt{2}$).
 * **`costas_loop_t<T>`**: Suppressed-carrier **Decision-Directed Costas Loop** (`costas_mode_e::bpsk`, `costas_mode_e::qpsk`, `costas_mode_e::psk8`). Avoids $M$-th power squaring noise amplification at low-to-moderate SNR.
 
+Frequencies are in cycles/sample, as everywhere in sigcpp; only phases are in radians. `set_frequency_limit(f)` bounds the tracked offset (default 0.5 for `pll_t`, $1/2\pi$ for `costas_loop_t`), and `reset(phase_rad)` followed by `set_normalized_frequency(f)` seeds a loop from an acquisition estimate.
+
 ```cpp
 sig::costas_loop_t<float> costas(sig::costas_mode_e::qpsk, /*loop_bw=*/0.02);
+(void)costas.set_frequency_limit(0.05f);
+costas.set_normalized_frequency(coarse_cfo_cycles_per_sample);
 
 for (std::size_t i = 0; i < syms.size(); ++i)
 {

@@ -12,9 +12,10 @@ Modules covered:
 Standard GNU Radio graphs copy samples into shared ring buffers between every tiny block, thrashing L1/L2 caches on every hop. Layer 2 in `sigcpp` (`<sig/pipe.hpp>`) fuses arbitrary chains of DSP stages directly via C++23 `operator|`:
 
 * **L1-cache resident**: Intermediate buffers (`static_buffer_t<MidT, TileN>`, default `512` samples = 4 KB for `complex<float>`) live on the stack inside `process()` and stay completely inside L1d cache across all stages.
+* **Full tiles at every stage**: a stage runs when its input tile is full (or everything upstream has drained), so the stages after a ×4 decimator see 512-sample calls, not 128. A stage that takes only part of its tile keeps the rest for its next run, and every sample a call admits is through the chain by the time it returns, so nothing is held between calls.
 * **Zero dynamic allocations**: Safe for `-fno-exceptions -fno-rtti` and bare-metal targets (`SIG_HOSTED == 0` when using static-extent stages like `fir_t<..., N>`, `biquad_sos_t`, `nco_t`, `agc_t`, `cic_decimator_t`).
 * **Lvalue vs Rvalue semantics**: Existing stateful objects (`fir`, `decim`, `agc`) bind by reference (`Stage&`), while temporary adapters (`scale_stage(0.5f)`, `mix_down_stage(lo)`, `map_stage(...)`) are owned by value.
-* **Automatic rate propagation**: 1:1 stages (`fir_t`, `biquad_sos_t`, `agc_t`), integer decimators (`fir_decimator_t`, `cic_decimator_t`), integer interpolators (`fir_interpolator_t`, `cic_interpolator_t`), and arbitrary ratio blocks (`polyphase_resampler_t`, `arbitrary_resampler_t`, `symbol_sync_gardner_t`) compose seamlessly and return `pipe_io_t { consumed, produced }`.
+* **Automatic rate propagation**: 1:1 stages (`fir_t`, `fast_convolver_t`, `biquad_sos_t`, `agc_t`) return a count; integer decimators (`fir_decimator_t`, `cic_decimator_t`), integer interpolators (`fir_interpolator_t`, `cic_interpolator_t`), arbitrary ratio blocks (`polyphase_resampler_t`, `arbitrary_resampler_t`, `symbol_sync_gardner_t`) and the PFB channelizer return `io_count_t { consumed, produced }`. The pipe needs nothing else from a stage: any block of your own that returns one or the other composes the same way.
 
 ### Digital Downconverter (DDC) example
 
@@ -37,10 +38,12 @@ auto ddc = sig::ci16_to_cf32_stage()
            });
 
 // Single pass over wire IQ -> DDC baseband in L1 cache, 0 heap allocations:
-const sig::pipe_io_t io = ddc.process(wire_iq16, baseband_out);
+const sig::io_count_t io = ddc.process(wire_iq16, baseband_out);
 ```
 
-**Measured cost.** A pipe is not currently faster than calling the same blocks yourself over chunks of 1024 samples or more: on a decimate-by-4 receiver it is 10–23% slower, because the tile is sized by the first stage, so every stage after the decimator runs in 128-sample calls. A larger tile (`make_pipeline<2048>`) closes most of that. Against liquid-dsp the same chain is 3–5× faster either way. See [Benchmarks](benchmarks.md#2-chains-sigpipe-vs-block-by-block-vs-liquid).
+**Measured cost.** A pipe is not faster than calling the same blocks yourself over chunks of 1024 samples or more: on the benchmark chains it takes 8–20% longer, because it runs every stage on a 512-sample tile where block by block runs each once per chunk. A stage after a decimator still gets full 512-sample tiles: the pipe runs a stage only once its input tile is full. A larger tile (`make_pipeline<2048>`) closes most of the gap, at four times the stack. Against liquid-dsp the same chains are 3–5× faster either way. See [Benchmarks](benchmarks.md#2-chains-sigpipe-vs-block-by-block-vs-liquid).
+
+When `out` is exactly full a pipe may stop a few inputs short -- it admits input only while it can prove room for everything that input may become -- and reports them as not consumed, for the next call.
 
 When every stage supports `.step(x)` (for instance `biquad_sos_t | scale_stage | map_stage`), `chain.step(x)` also evaluates a single sample completely in registers. Call `make_pipeline<TileN>(s0, s1, ...)` to choose a custom L1 tile size (e.g., `64` or `1024`).
 
@@ -50,7 +53,7 @@ A chain can say which input instant each of its outputs represents, through ever
 
 ```cpp
 const std::uint64_t before = ddc.produced();       // outputs since reset()
-const sig::pipe_io_t io = ddc.process(wire_iq16, baseband_out);
+const sig::io_count_t io = ddc.process(wire_iq16, baseband_out);
 
 const std::size_t peak = find_preamble(std::span(baseband_out).first(io.produced));
 const sig::sample_pos_t at = ddc.input_position(before + peak);

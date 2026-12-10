@@ -127,12 +127,12 @@ TEST_CASE("every stage reports the input instant its outputs represent", "[posit
   {
     constexpr auto T33 = design_fir_lowpass<float, 33>(0.1, window_e::blackman_harris_4);
     fir_decimator_t<cf, float, 33> d(T33, 4);
-    const std::size_t n = d.process(std::span{x}, std::span{y});
+    const std::size_t n = d.process(std::span{x}, std::span{y}).produced;
     REQUIRE(n == N / 4);
     REQUIRE(worst_position_error(y, n, [&](sample_pos_t o) { return d.input_position(o); }, 40, end) < 0.01);
 
     fir_decimator_t<cf, float> dd(std::span<const float>(T33), 3);
-    const std::size_t m = dd.process(std::span{x}, std::span{y});
+    const std::size_t m = dd.process(std::span{x}, std::span{y}).produced;
     REQUIRE(worst_position_error(y, m, [&](sample_pos_t o) { return dd.input_position(o); }, 40, end) < 0.01);
   }
 
@@ -140,7 +140,7 @@ TEST_CASE("every stage reports the input instant its outputs represent", "[posit
   {
     constexpr auto P = design_fir_lowpass<float, 47>(0.14, window_e::blackman_harris_4);
     fir_interpolator_t<cf, float> it(std::span<const float>(P), 3);
-    const std::size_t n = it.process(std::span{x}, std::span{y});
+    const std::size_t n = it.process(std::span{x}, std::span{y}).produced;
     REQUIRE(n == 3 * N);
     REQUIRE(it.group_delay() == 23.0 / 3.0);
     REQUIRE(worst_position_error(y, n, [&](sample_pos_t o) { return it.input_position(o); }, 40, end) < 0.01);
@@ -168,12 +168,12 @@ TEST_CASE("every stage reports the input instant its outputs represent", "[posit
   SECTION("CIC decimator and interpolator")
   {
     cic_decimator_t<cf, 3> cd(4);
-    const std::size_t n = cd.process(std::span{x}, std::span{y});
+    const std::size_t n = cd.process(std::span{x}, std::span{y}).produced;
     REQUIRE(cd.group_delay() == 4.5);
     REQUIRE(worst_position_error(y, n, [&](sample_pos_t o) { return cd.input_position(o); }, 40, end) < 0.01);
 
     cic_interpolator_t<cf, 3> ci(4);
-    const std::size_t m = ci.process(std::span{x}, std::span{y});
+    const std::size_t m = ci.process(std::span{x}, std::span{y}).produced;
     REQUIRE(m == 4 * N);
     REQUIRE(worst_position_error(y, m, [&](sample_pos_t o) { return ci.input_position(o); }, 40, end) < 0.01);
   }
