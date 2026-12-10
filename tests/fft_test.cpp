@@ -564,3 +564,82 @@ TEST_CASE("Many-transform execution matches a loop over single transforms", "[ff
     REQUIRE_FALSE(unset.forward_many(in.span(), out.span(), 1).has_value());
   }
 }
+
+TEST_CASE("Radix-8 stage is exactly the three radix-2 stages it fuses", "[fft][radix8]")
+{
+  // The radix-8 stage's whole justification is that it does what a radix-2
+  // stage at half_m = L, then 2L, then 4L does, in one pass instead of three.
+  // That is a checkable claim, and checking it is what validates the seven
+  // twiddle rows: a wrong row, or a wrong leg pairing, still produces a
+  // self-consistent transform of something, and the end-to-end oracle test
+  // only says the whole plan is wrong without saying where.
+  for (const std::size_t l : {1u, 2u, 3u, 4u, 5u, 8u, 13u, 16u, 64u})
+  {
+    const std::size_t n = 8 * l;
+
+    std::mt19937 rng(0x5238u + static_cast<unsigned>(l));
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    aligned_buffer_t<std::complex<float>> seed(n);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      seed[i] = {dist(rng), dist(rng)};
+    }
+
+    // Radix-2 twiddles for a stage at half_m = h: exp(-2*pi*i*j/(2h)).
+    const auto radix2_twiddles = [](std::size_t h)
+    {
+      aligned_buffer_t<std::complex<float>> tw(h);
+      for (std::size_t j = 0; j < h; ++j)
+      {
+        const double a = -2.0 * M_PI * static_cast<double>(j) / static_cast<double>(2 * h);
+        tw[j] = {static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a))};
+      }
+      return tw;
+    };
+
+    // The seven rows, as fft_radix8_group_tail documents them.
+    aligned_buffer_t<std::complex<float>> tw8(7 * l);
+    {
+      const std::array<std::size_t, 7> mul{4, 2, 2, 1, 1, 1, 1};
+      const std::array<std::size_t, 7> add{0, 0, 2 * l, 0, l, 2 * l, 3 * l};
+      for (std::size_t row = 0; row < 7; ++row)
+      {
+        for (std::size_t j = 0; j < l; ++j)
+        {
+          const std::size_t e = (mul[row] * j + add[row]) % n;
+          const double a = -2.0 * M_PI * static_cast<double>(e) / static_cast<double>(n);
+          tw8[row * l + j] = {static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a))};
+        }
+      }
+    }
+
+    const auto tw_l = radix2_twiddles(l);
+    const auto tw_2l = radix2_twiddles(2 * l);
+    const auto tw_4l = radix2_twiddles(4 * l);
+
+    for (const auto arch : simd::supported_archs())
+    {
+      (void)simd::select_arch(arch);
+      for (const bool inverse : {false, true})
+      {
+        aligned_buffer_t<std::complex<float>> three(n);
+        std::copy_n(seed.data(), n, three.data());
+        simd::fft_radix2_stage(three.data(), tw_l.data(), n, l, inverse);
+        simd::fft_radix2_stage(three.data(), tw_2l.data(), n, 2 * l, inverse);
+        simd::fft_radix2_stage(three.data(), tw_4l.data(), n, 4 * l, inverse);
+
+        aligned_buffer_t<std::complex<float>> fused(n);
+        std::copy_n(seed.data(), n, fused.data());
+        simd::fft_radix8_stage(fused.data(), tw8.data(), n, l, inverse);
+
+        for (std::size_t i = 0; i < n; ++i)
+        {
+          INFO("l=" << l << " arch=" << simd::to_string(arch) << " inverse=" << inverse << " i=" << i);
+          REQUIRE_THAT(fused[i].real(), WithinAbs(three[i].real(), 2e-4f));
+          REQUIRE_THAT(fused[i].imag(), WithinAbs(three[i].imag(), 2e-4f));
+        }
+      }
+    }
+    (void)simd::reset_arch();
+  }
+}

@@ -133,6 +133,23 @@ auto fft_radix2_stage(
 // Fused radix-4 DIF/DIT stage pairing two consecutive radix-2 DIT stages (`quarter_m`, `2 * quarter_m`)
 // in one register pass using existing radix-2 twiddle slices `tw1` (length `quarter_m`) and
 // `tw2` (length `2 * quarter_m`). Cuts FFT memory traffic in half for sizes divisible by `4 * quarter_m`.
+// Whether the active target's radix-8 stage is faster than the radix-4 plus
+// radix-2 pair it replaces. Both chains are correct, so this only picks the
+// quicker one; it is measured per target and can change with the active arch.
+auto fft_radix8_preferred() noexcept -> bool;
+
+// Radix-8 decimation-in-time stage, used as the final stage when a length's
+// log2 is odd. It replaces a radix-4 followed by a radix-2 with a single pass
+// over the array, which is the point: the radix-2 tail was a whole sweep for
+// only a factor of two. `tw8` holds seven contiguous rows of `eighth_m`
+// twiddles, row k - 1 being w^(k*j) with w = exp(-2*pi*i/(8 * eighth_m)).
+auto fft_radix8_stage(
+    std::complex<float>* data,
+    const std::complex<float>* tw8,
+    std::size_t n,
+    std::size_t eighth_m,
+    bool inverse) noexcept -> void;
+
 auto fft_radix4_stage(
     std::complex<float>* data,
     const std::complex<float>* tw1,

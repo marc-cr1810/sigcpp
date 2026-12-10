@@ -570,6 +570,20 @@ auto neon64_fft_radix2_stage_cf32(
   }
 }
 
+auto neon64_fft_radix8_stage_cf32(
+    std::complex<float>* data,
+    const std::complex<float>* tw8,
+    std::size_t n,
+    std::size_t eighth_m,
+    bool inverse) noexcept -> void
+{
+  const std::size_t step = 8 * eighth_m;
+  for (std::size_t base = 0; base + step <= n; base += step)
+  {
+    scalar::fft_radix8_group_tail(data + base, tw8, 0, eighth_m, inverse);
+  }
+}
+
 auto neon64_fft_radix4_stage_cf32(
     std::complex<float>* data,
     const std::complex<float>* tw1,
@@ -887,6 +901,7 @@ const target_table_t NEON64_TABLE = {
     neon64_fft_radix4_first_cf32,
     neon64_fft_radix2_stage_cf32,
     neon64_fft_radix4_stage_cf32,
+    neon64_fft_radix8_stage_cf32,
     neon64_fft_stockham_stage_cf32,
     neon64_viterbi_acs_i16,
     neon64_crc32_ieee,
@@ -908,6 +923,7 @@ const target_table_t NEON64_TABLE = {
     neon64_polar_batch_interleave_f32,
     neon64_turbo_lte_siso_batch_f32,
     neon64_turbo_lte_siso_batch_i16,
+    false,
 };
 
 } // namespace

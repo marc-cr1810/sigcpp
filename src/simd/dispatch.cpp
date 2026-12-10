@@ -516,6 +516,24 @@ auto fft_radix2_stage(
   }
 }
 
+auto fft_radix8_preferred() noexcept -> bool
+{
+  return active_table().fft_radix8_preferred;
+}
+
+auto fft_radix8_stage(
+    std::complex<float>* data,
+    const std::complex<float>* tw8,
+    std::size_t n,
+    std::size_t eighth_m,
+    bool inverse) noexcept -> void
+{
+  if (n >= 8 * eighth_m && eighth_m > 0 && data != nullptr && tw8 != nullptr)
+  {
+    active_table().fft_radix8_stage_cf32(data, tw8, n, eighth_m, inverse);
+  }
+}
+
 auto fft_radix4_stage(
     std::complex<float>* data,
     const std::complex<float>* tw1,

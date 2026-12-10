@@ -294,6 +294,51 @@ private:
       offset += half_m;
     }
 
+    // A length whose log2 is odd used to finish with a radix-2 stage: a full
+    // sweep of the array for only a factor of two, which is why N = 512 cost
+    // 3.1x N = 256 for twice the work. Build a radix-8 table so the last three
+    // factors of two become one pass instead of two.
+    //
+    // Below 32 there is nothing to fold -- the fused first pass already
+    // produces length-4 sub-transforms, so N = 8 has only the one factor of two
+    // left -- and those lengths keep the radix-2 tail.
+    // Asked once here, not per transform: the query is a cross-translation-unit
+    // call through the dispatch table, and at N = 32 paying it on every
+    // forward() cost more than the stage saves -- it showed up as a 7 to 9%
+    // loss across every affected length. Changing the active arch after
+    // configure therefore keeps this choice, which is safe because both stage
+    // chains are correct and only their speed differs.
+    m_radix8_len = 0;
+    if ((bits % 2U) == 1U && n >= 32 && simd::fft_radix8_preferred())
+    {
+      const std::size_t eighth = n / 8;
+      if (!m_tw8.resize(7 * eighth))
+      {
+        return std::unexpected(error_e::out_of_memory);
+      }
+      // The seven rows are the twiddles three successive radix-2 stages at
+      // half_m = L, 2L and 4L would use, with w = exp(-2*pi*i/n) and L = n/8:
+      // w^(4j); w^(2j) and w^(2L+2j); w^j, w^(L+j), w^(2L+j) and w^(3L+j).
+      // See fft_radix8_group_tail for why these and not w^(k*j).
+      const std::array<std::size_t, 7> row_mul{4, 2, 2, 1, 1, 1, 1};
+      const std::array<std::size_t, 7> row_add{0, 0, 2 * eighth, 0, eighth, 2 * eighth, 3 * eighth};
+      for (std::size_t row = 0; row < 7; ++row)
+      {
+        for (std::size_t j = 0; j < eighth; ++j)
+        {
+          // Reduced modulo n so the phase argument stays small, the same reason
+          // the Bluestein chirp reduces k^2 modulo 2N.
+          const uint64_t e = (static_cast<uint64_t>(row_mul[row]) * static_cast<uint64_t>(j) +
+                              static_cast<uint64_t>(row_add[row])) %
+                             static_cast<uint64_t>(n);
+          const double angle = -2.0 * PI<double> * static_cast<double>(e) / static_cast<double>(n);
+          const auto sc = cx::sincos_double(angle);
+          m_tw8[row * eighth + j] = {static_cast<T>(sc.cos), static_cast<T>(sc.sin)};
+        }
+      }
+      m_radix8_len = eighth;
+    }
+
     m_valid = true;
     return {};
   }
@@ -668,7 +713,10 @@ private:
       }
     }
 
-    while (4 * half_m <= m_n)
+    // With a radix-8 final stage the ladder stops one factor of 4 short, so the
+    // last factor of 8 is a single pass rather than a radix-4 plus a radix-2.
+    const std::size_t radix4_limit = m_radix8_len != 0 ? m_n / 8 : m_n;
+    while (4 * half_m <= radix4_limit)
     {
       simd::fft_radix4_stage(
           out.data(),
@@ -680,7 +728,15 @@ private:
       offset += 3 * half_m;
       half_m <<= 2;
     }
-    if (half_m < m_n)
+    // The radix-8 stage is taken only when the ladder actually landed on n/8.
+    // Checking rather than assuming means an unexpected stage chain -- from the
+    // block-major staging above, say -- falls back to the radix-2 tail and
+    // stays correct instead of transforming the wrong length.
+    if (m_radix8_len == half_m && 8 * half_m == m_n)
+    {
+      simd::fft_radix8_stage(out.data(), m_tw8.data(), m_n, half_m, is_inverse);
+    }
+    else if (half_m < m_n)
     {
       // Measured opportunity, not yet taken: this trailing radix-2 stage is a
       // full pass over the array that buys only a factor of two, and it is why
@@ -1046,6 +1102,8 @@ private:
   aligned_buffer_t<std::complex<T>> m_twiddles;
 
   std::array<stockham_stage_t, 32> m_stages{};
+  aligned_buffer_t<std::complex<T>> m_tw8;
+  std::size_t m_radix8_len = 0;
   std::size_t m_stage_count = 0;
 
   std::size_t m_bluestein_m = 0;
