@@ -2,7 +2,9 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <tuple>
 #include <type_traits>
@@ -148,10 +150,102 @@ public:
     return std::get<Idx>(m_stages);
   }
 
-  // Reset all stages in the chain that expose a `.reset()` member function.
+  // Reset all stages in the chain that expose a `.reset()` member function,
+  // and the chain's own sample counts, which restarts both position axes.
   constexpr auto reset() noexcept -> void
   {
     reset_impl(std::make_index_sequence<NUM_STAGES>{});
+    m_consumed = 0;
+    m_produced = 0;
+  }
+
+  // Samples taken from the chain's input and written to its output since
+  // construction or reset().
+  [[nodiscard]] constexpr auto consumed() const noexcept -> uint64_t
+  {
+    return m_consumed;
+  }
+
+  [[nodiscard]] constexpr auto produced() const noexcept -> uint64_t
+  {
+    return m_produced;
+  }
+
+  // ---- Sample positions through rate changes ------------------------------
+  //
+  // input_position(k) is the instant on the chain's input that output k
+  // represents, both counted from reset(): through every decimator,
+  // interpolator, resampler and symbol sync, with each filter's delay taken
+  // out. A detection found at out[j] of a call that started after `before`
+  // outputs is at input_position(before + j) -- a timestamp, to a fraction of
+  // an input sample, with no bookkeeping by the caller.
+  //
+  // How exact it is follows from the stages; see each one's input_position().
+  // Fixed-ratio stages are exact at any index. The arbitrary resampler and the
+  // symbol syncs are exact for recent outputs and extrapolate for old ones.
+  // 1:1 stages that do not report positions count as the identity with no
+  // delay, and a rate-changing stage that does not is a compile-time error.
+  //
+  // Positions are counted from when the stages were last reset together. A
+  // stage bound by reference that ran before joining the chain shifts the axis
+  // until the chain is reset.
+  template <bool Enable = true>
+  [[nodiscard]] constexpr auto input_position(sample_pos_t out) const noexcept -> sample_pos_t
+  {
+    static_assert(Enable && (position_ready_stage_c<Stages> && ...),
+                  "pipe_chain_t::input_position: a stage in this chain changes the sample rate but has no "
+                  "input_position(sample_pos_t) member, so the chain cannot say where its outputs came from. "
+                  "Give that stage input_position() (and group_delay(), if it has a delay).");
+    return input_position_from<NUM_STAGES - 1>(out);
+  }
+
+  [[nodiscard]] constexpr auto input_position(uint64_t out_index) const noexcept -> sample_pos_t
+  {
+    return input_position(sample_pos_t{static_cast<int64_t>(out_index), 0.0});
+  }
+
+  // The chain-output position that represents input instant `in` -- the
+  // inverse of input_position(), which is what moving a tag from an input
+  // sample to the output that carries it needs. Usually fractional; the first
+  // output at or after the instant is its ceiling.
+  //
+  // Solved by linearizing the chain at its output frontier and taking a second
+  // step from there, which is exact up to rounding for fixed-ratio chains and
+  // close for the rest, whose spacing barely moves over a step.
+  template <bool Enable = true>
+  [[nodiscard]] constexpr auto output_position(sample_pos_t in) const noexcept -> sample_pos_t
+  {
+    const sample_pos_t x0{static_cast<int64_t>(m_produced), 0.0};
+    const sample_pos_t p0 = input_position<Enable>(x0);
+    const double slope = input_position<Enable>(x0 + 1.0) - p0;
+    if (!(slope > 0.0))
+    {
+      return x0;
+    }
+    sample_pos_t x = x0 + (in - p0) / slope;
+    x = x + (in - input_position<Enable>(x)) / slope;
+    return x;
+  }
+
+  // Input samples by which the chain's output trails what it represents, at
+  // most: each stage's group_delay() carried back to the chain's input rate
+  // and summed, with the rates taken at the current output frontier. That is
+  // how many more input samples to feed to flush out the output representing
+  // the last real one. Stages that do not report a delay count as zero.
+  template <bool Enable = true>
+  [[nodiscard]] constexpr auto group_delay() const noexcept -> double
+  {
+    std::array<double, NUM_STAGES> slope{};
+    std::array<double, NUM_STAGES> delay{};
+    collect_rates<NUM_STAGES - 1, Enable>(sample_pos_t{static_cast<int64_t>(m_produced), 0.0}, slope, delay);
+    double total = 0.0;
+    double in_per_stage_in = 1.0;
+    for (std::size_t s = 0; s < NUM_STAGES; ++s)
+    {
+      total += delay[s] * in_per_stage_in;
+      in_per_stage_in *= slope[s];
+    }
+    return total;
   }
 
   [[nodiscard]] constexpr auto max_expansion() const noexcept -> std::size_t
@@ -183,17 +277,54 @@ public:
       return {0, 0};
     }
 
+    pipe_io_t io{};
     if constexpr (NUM_STAGES == 1)
     {
-      return detail::invoke_stage<clean_in_t, out_t>(std::get<0>(m_stages), cin, dout);
+      io = detail::invoke_stage<clean_in_t, out_t>(std::get<0>(m_stages), cin, dout);
     }
     else
     {
-      return process_tiled<clean_in_t>(cin, dout, std::make_index_sequence<NUM_STAGES - 1>{});
+      io = process_tiled<clean_in_t>(cin, dout, std::make_index_sequence<NUM_STAGES - 1>{});
     }
+    m_consumed += io.consumed;
+    m_produced += io.produced;
+    return io;
   }
 
 private:
+  template <std::size_t Idx>
+  [[nodiscard]] constexpr auto input_position_from(sample_pos_t x) const noexcept -> sample_pos_t
+  {
+    const sample_pos_t y = detail::stage_input_position(std::get<Idx>(m_stages), x);
+    if constexpr (Idx == 0)
+    {
+      return y;
+    }
+    else
+    {
+      return input_position_from<Idx - 1>(y);
+    }
+  }
+
+  template <std::size_t Idx, bool Enable>
+  constexpr auto collect_rates(
+      sample_pos_t x,
+      std::array<double, NUM_STAGES>& slope,
+      std::array<double, NUM_STAGES>& delay) const noexcept -> void
+  {
+    static_assert(Enable && (position_ready_stage_c<Stages> && ...),
+                  "pipe_chain_t::group_delay: a stage in this chain changes the sample rate but has no "
+                  "input_position(sample_pos_t) member, so the chain cannot carry its delay back to the input.");
+    const auto& st = std::get<Idx>(m_stages);
+    const sample_pos_t y = detail::stage_input_position(st, x);
+    slope[Idx] = detail::stage_input_position(st, x + 1.0) - y;
+    delay[Idx] = detail::stage_group_delay(st);
+    if constexpr (Idx > 0)
+    {
+      collect_rates<Idx - 1, Enable>(y, slope, delay);
+    }
+  }
+
   template <std::size_t... Is>
   constexpr auto reset_impl(std::index_sequence<Is...>) noexcept -> void
   {
@@ -323,6 +454,8 @@ private:
   }
 
   std::tuple<Stages...> m_stages;
+  uint64_t m_consumed = 0;
+  uint64_t m_produced = 0;
 };
 
 namespace detail

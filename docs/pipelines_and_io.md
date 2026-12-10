@@ -42,6 +42,27 @@ const sig::pipe_io_t io = ddc.process(wire_iq16, baseband_out);
 
 When every stage supports `.step(x)` (for instance `biquad_sos_t | scale_stage | map_stage`), `chain.step(x)` also evaluates a single sample completely in registers. Call `make_pipeline<TileN>(s0, s1, ...)` to choose a custom L1 tile size (e.g., `64` or `1024`).
 
+### Sample positions through rate changes
+
+A chain can say which input instant each of its outputs represents, through every decimator, interpolator, resampler and symbol sync, with each filter's delay taken out. A detection becomes a timestamp with no bookkeeping:
+
+```cpp
+const std::uint64_t before = ddc.produced();       // outputs since reset()
+const sig::pipe_io_t io = ddc.process(wire_iq16, baseband_out);
+
+const std::size_t peak = find_preamble(std::span(baseband_out).first(io.produced));
+const sig::sample_pos_t at = ddc.input_position(before + peak);
+// at.index: whole input samples since reset(), exact at any stream length
+// at.frac:  the fraction of an input sample, in [0, 1)
+```
+
+* **`sample_pos_t`** keeps the whole part as an `int64_t` and only the fraction in a `double`, so positions stay exact for as long as an `int64_t` lasts rather than degrading once a double runs out of integer bits (at 100 MS/s that happens within hours).
+* **`input_position(k)`** maps chain output `k` back to the chain's input; **`output_position(p)`** goes the other way, for moving a marker from an input sample to the output that carries it; **`group_delay()`** is how many more input samples to feed to flush out the output representing the last real one.
+* **What is exact.** Fixed-ratio stages (`fir_t`, `fir_decimator_t`, `fir_interpolator_t`, `polyphase_resampler_t`, `halfband_interpolator_t`, CIC) are exact at any index. `arbitrary_resampler_t` is anchored at its own state and remembers its last 8 `set_rate()` changes, so outputs from before a change keep the spacing that made them. The symbol syncs keep the exact instants of their last 32 symbols and extrapolate before that. On a test tone the reported positions agree with the true ones to about 1e-6 input samples for plain FIRs and 6e-4 for the arbitrary resampler (8e-3 in its nearest-arm mode, which is that mode's phase quantization).
+* **Delays.** Each stage's `group_delay()` is its filter's delay -- (N - 1) / 2 for the symmetric taps `design_fir_*` produces. 1:1 stages without one (`agc_t`, mixers, maps, IIR filters) count as delay-free.
+* **No silent guesses.** A stage that changes the rate but does not provide `input_position(sample_pos_t)` makes `chain.input_position()` a compile-time error naming the problem, rather than a wrong answer. Custom stages that keep the rate need nothing.
+* **The axes start at `reset()`.** Reset the chain (which resets every stage) before relying on positions; a stage bound by reference that ran before joining the chain shifts the axis until then.
+
 ---
 
 ## 2. Layer 3: Double-Mapped Virtual Ring Buffers (`vm_ring_buffer_t<T>`)

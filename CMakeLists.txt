@@ -46,6 +46,7 @@ set(SIGCPP_PUBLIC_HEADERS
   include/sig/core/math.hpp
   include/sig/core/window.hpp
   include/sig/core/nco.hpp
+  include/sig/core/sample_pos.hpp
   include/sig/simd/dispatch.hpp
   include/sig/simd/kernels.hpp
   include/sig/fft/fft_util.hpp
@@ -320,6 +321,7 @@ if(SIGCPP_BUILD_TESTS)
     tests/fec_framing_test.cpp
     tests/fec_modern_test.cpp
     tests/pipe_runtime_test.cpp
+    tests/position_test.cpp
     tests/io_transceiver_test.cpp
   )
   target_link_libraries(sigcpp-tests PRIVATE sigcpp Catch2::Catch2WithMain)

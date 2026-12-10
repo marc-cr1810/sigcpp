@@ -14,6 +14,7 @@
 #include "sig/core/config.hpp"
 #include "sig/core/error.hpp"
 #include "sig/core/math.hpp"
+#include "sig/core/sample_pos.hpp"
 #include "sig/core/types.hpp"
 #include "sig/filter/fir.hpp"
 #include "sig/filter/fir_design.hpp"
@@ -105,6 +106,7 @@ public:
     const std::size_t g = std::gcd(interp_l, decim_m);
     m_interp = interp_l / g;
     m_decim = decim_m / g;
+    m_proto_len = prototype_taps.size();
     m_taps_per_arm = (prototype_taps.size() + m_interp - 1) / m_interp;
 
     const std::size_t blocked = detail::fir_blocked_taps_size<SampleT, TapT>(m_taps_per_arm);
@@ -157,6 +159,22 @@ public:
   [[nodiscard]] auto rate() const noexcept -> double
   {
     return m_valid ? (static_cast<double>(m_interp) / static_cast<double>(m_decim)) : 0.0;
+  }
+
+  // Positions, counted from reset(). The resampler starts at arm 0 and steps
+  // the upsampled index by M per output, so output j is upsampled index j*M,
+  // and it represents input instant (j*M - (N - 1) / 2) / L for an N-tap
+  // prototype, with L and M reduced by their gcd as the bank is. Exact at any
+  // index. group_delay() is the prototype's (N - 1) / 2 in input samples.
+  [[nodiscard]] auto group_delay() const noexcept -> double
+  {
+    return m_proto_len == 0 ? 0.0 : static_cast<double>(m_proto_len - 1) / (2.0 * static_cast<double>(m_interp));
+  }
+
+  [[nodiscard]] auto input_position(sample_pos_t out) const noexcept -> sample_pos_t
+  {
+    return detail::scale_position(out, static_cast<int64_t>(m_decim), static_cast<int64_t>(m_interp),
+                                  -group_delay());
   }
 
   struct resample_count_t
@@ -285,6 +303,9 @@ private:
   std::size_t m_interp = 1;
   std::size_t m_decim = 1;
   std::size_t m_taps_per_arm = 0;
+  // The prototype's own length; padding to whole arms adds trailing zeros,
+  // which do not move the delay.
+  std::size_t m_proto_len = 0;
   std::size_t m_arm = 0;
   std::size_t m_in_needed = 1;
   bool m_valid = false;
@@ -390,6 +411,20 @@ public:
   [[nodiscard]] auto taps_per_arm() const noexcept -> std::size_t
   {
     return m_even_rev.size();
+  }
+
+  // Positions, counted from reset(). Output 2i is the even arm after input i
+  // and output 2i + 1 the centre tap against the same window, which together
+  // are a (2w - 1)-tap prototype at the output rate: output j represents input
+  // instant (j - (w - 1)) / 2. Exact at any index.
+  [[nodiscard]] auto group_delay() const noexcept -> double
+  {
+    return m_even_rev.size() == 0 ? 0.0 : static_cast<double>(m_even_rev.size() - 1) / 2.0;
+  }
+
+  [[nodiscard]] auto input_position(sample_pos_t out) const noexcept -> sample_pos_t
+  {
+    return detail::scale_position(out, 1, 2, -group_delay());
   }
 
   struct resample_count_t
@@ -608,6 +643,15 @@ public:
     {
       return false;
     }
+    // The next output's position is already fixed -- the accumulator moved
+    // with the old step when the last output was made -- so it is the boundary
+    // between the old spacing and the new one. Remembering it keeps the
+    // positions of outputs made before this call exact; see input_position().
+    if (m_produced > 0)
+    {
+      m_changes[m_num_changes % RATE_HISTORY] = {m_produced, next_output_position(), m_step};
+      ++m_num_changes;
+    }
     m_rate = rate;
     m_step = 1.0 / rate;
     return true;
@@ -623,6 +667,51 @@ public:
     m_delay.reset();
     m_mu = 0.0;
     m_in_needed = 1;
+    m_consumed = 0;
+    m_produced = 0;
+    m_num_changes = 0;
+  }
+
+  // Positions, counted from reset(). Arm a of P after newest input i is
+  // upsampled index P*i + a of the (P * taps + 1)-tap prototype, so with the
+  // accumulator at mu = a / P the output represents input instant
+  // i + mu - taps / 2, and group_delay() is taps / 2.
+  //
+  // Unlike the fixed-ratio stages there is no closed form: the ratio is a
+  // double and set_rate() can change it between calls. So positions are
+  // anchored at the resampler's own state -- the next output's instant, which
+  // is exact -- and stepped back from there. Outputs made before a set_rate()
+  // are stepped back from that change at the step that made them, for the last
+  // RATE_HISTORY changes; anything older is extrapolated at the oldest step
+  // remembered. In the nearest mode the arm actually used is the nearest of P,
+  // so the sample computed sits about 1 / (2P) from the instant reported here
+  // (measured 8.4e-3 input samples at P = 64, quantization plus ripple).
+  static constexpr std::size_t RATE_HISTORY = 8;
+
+  [[nodiscard]] auto group_delay() const noexcept -> double
+  {
+    return static_cast<double>(m_taps_per_arm) / 2.0;
+  }
+
+  [[nodiscard]] auto input_position(sample_pos_t out) const noexcept -> sample_pos_t
+  {
+    const std::size_t kept = std::min(m_num_changes, RATE_HISTORY);
+    if (kept == 0 || out.index >= m_changes[(m_num_changes - 1) % RATE_HISTORY].out)
+    {
+      return detail::extrapolate_position(next_output_position(), m_produced, out, m_step);
+    }
+    // Newest change first: change k closes the segment that used its step.
+    for (std::size_t back = 1; back <= kept; ++back)
+    {
+      const auto& c = m_changes[(m_num_changes - back) % RATE_HISTORY];
+      const bool oldest = back == kept;
+      const int64_t seg_start = oldest ? 0 : m_changes[(m_num_changes - back - 1) % RATE_HISTORY].out;
+      if (oldest || out.index >= seg_start)
+      {
+        return detail::extrapolate_position(c.pos, c.out, out, c.step_before);
+      }
+    }
+    return detail::extrapolate_position(next_output_position(), m_produced, out, m_step);
   }
 
   [[nodiscard]] auto valid() const noexcept -> bool
@@ -654,8 +743,11 @@ public:
     // Chosen once per call, not once per output: the whole point of the nearest
     // mode is to drop a dot product, which a branch inside the loop would spend
     // part of again.
-    return m_blend == arm_blend_e::nearest ? process_impl<arm_blend_e::nearest>(in, out)
-                                           : process_impl<arm_blend_e::interpolated>(in, out);
+    const resample_count_t r = m_blend == arm_blend_e::nearest ? process_impl<arm_blend_e::nearest>(in, out)
+                                                               : process_impl<arm_blend_e::interpolated>(in, out);
+    m_consumed += static_cast<int64_t>(r.consumed);
+    m_produced += static_cast<int64_t>(r.produced);
+    return r;
   }
 
 private:
@@ -816,9 +908,8 @@ private:
     }
     }
 
-    // The delay line is the state the next call's prologue reads, so every
-    // sample the block path consumed without pushing is pushed now. Two stores
-    // per input sample against two dot products per output: it does not show up.
+    // The delay line is the state the next call's prologue reads; only its
+    // tail matters, so only the tail is pushed.
     detail::sync_delay_tail(m_delay, in, pushed, in_idx, taps);
 
     return {in_idx, out_idx};
@@ -840,6 +931,26 @@ private:
   std::size_t m_taps_per_arm = 16;
   std::size_t m_in_needed = 1;
   bool m_valid = false;
+
+  // Where the next output sits: its newest input is m_in_needed samples past
+  // the last one consumed, at accumulator phase m_mu.
+  [[nodiscard]] auto next_output_position() const noexcept -> sample_pos_t
+  {
+    const int64_t newest = m_consumed - 1 + static_cast<int64_t>(m_in_needed);
+    return sample_pos_t::make(newest, m_mu - group_delay());
+  }
+
+  struct rate_change_t
+  {
+    int64_t out = 0;
+    sample_pos_t pos{};
+    double step_before = 1.0;
+  };
+
+  int64_t m_consumed = 0;
+  int64_t m_produced = 0;
+  std::array<rate_change_t, RATE_HISTORY> m_changes{};
+  std::size_t m_num_changes = 0;
 };
 
 #endif // SIG_HOSTED

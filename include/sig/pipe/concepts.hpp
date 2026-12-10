@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "sig/core/config.hpp"
+#include "sig/core/sample_pos.hpp"
 #include "sig/core/types.hpp"
 
 namespace sig
@@ -201,6 +202,86 @@ concept pipe_node_c = std::is_class_v<std::remove_cvref_t<T>> &&
      } ||
      requires(std::remove_cvref_t<T>& s, float x) { s.step(x); } ||
      requires(std::remove_cvref_t<T>& s, std::complex<float> x) { s.step(x); });
+
+// ---------------------------------------------------------------------------
+// Sample positions through a chain.
+//
+// A stage that reports positions maps a position on its output axis to the
+// input instant it represents. Anything a chain cannot prove keeps the rate --
+// a decimating or interpolating kind, anything with factor(), rate() or
+// max_expansion(), or a process() that reports consumed and produced
+// separately -- must report them, or asking the chain for positions is a
+// compile-time error. Only stages that provably run 1:1 may stay silent, and
+// they count as the identity with no delay: a filter that has a delay should
+// say so with group_delay() and input_position().
+
+template <typename Stage>
+concept positioned_stage_c = requires(const std::remove_cvref_t<Stage>& s, sample_pos_t p)
+{
+  { s.input_position(p) } -> std::same_as<sample_pos_t>;
+};
+
+template <typename Stage>
+concept delayed_stage_c = requires(const std::remove_cvref_t<Stage>& s)
+{
+  { s.group_delay() } -> std::convertible_to<double>;
+};
+
+namespace detail
+{
+
+template <typename S, typename T>
+concept pair_process_for_c = requires(S& s, std::span<const T> in, std::span<T> out)
+{
+  s.process(in, out).consumed;
+};
+
+} // namespace detail
+
+template <typename Stage>
+concept rate_changing_stage_c =
+    stage_rate_traits_t<std::remove_cvref_t<Stage>>::KIND != stage_rate_kind_e::one_to_one ||
+    requires(const std::remove_cvref_t<Stage>& s) { s.factor(); } ||
+    requires(const std::remove_cvref_t<Stage>& s) { s.rate(); } ||
+    requires(const std::remove_cvref_t<Stage>& s) { s.max_expansion(); } ||
+    detail::pair_process_for_c<std::remove_cvref_t<Stage>, float> ||
+    detail::pair_process_for_c<std::remove_cvref_t<Stage>, double> ||
+    detail::pair_process_for_c<std::remove_cvref_t<Stage>, std::complex<float>> ||
+    detail::pair_process_for_c<std::remove_cvref_t<Stage>, std::complex<double>>;
+
+template <typename Stage>
+concept position_ready_stage_c = positioned_stage_c<Stage> || !rate_changing_stage_c<Stage>;
+
+namespace detail
+{
+
+template <typename Stage>
+[[nodiscard]] constexpr auto stage_input_position(const Stage& s, sample_pos_t out) noexcept -> sample_pos_t
+{
+  if constexpr (positioned_stage_c<Stage>)
+  {
+    return s.input_position(out);
+  }
+  else
+  {
+    return out;
+  }
+}
+
+template <typename Stage>
+[[nodiscard]] constexpr auto stage_group_delay(const Stage& s) noexcept -> double
+{
+  if constexpr (delayed_stage_c<Stage>)
+  {
+    return static_cast<double>(s.group_delay());
+  }
+  else
+  {
+    return 0.0;
+  }
+}
+
+} // namespace detail
 
 namespace detail
 {

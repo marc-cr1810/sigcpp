@@ -13,6 +13,7 @@
 #include "sig/core/buffer.hpp"
 #include "sig/core/config.hpp"
 #include "sig/core/error.hpp"
+#include "sig/core/sample_pos.hpp"
 #include "sig/core/types.hpp"
 #include "sig/fft/fft_plan.hpp"
 #include "sig/filter/fir.hpp"
@@ -80,6 +81,21 @@ public:
   [[nodiscard]] constexpr auto factor() const noexcept -> std::size_t
   {
     return m_factor;
+  }
+
+  // Positions, counted from reset(). A CIC of N stages with differential delay
+  // 1 is a boxcar of length R convolved N times: N(R - 1) + 1 symmetric taps,
+  // so its delay is N(R - 1) / 2 input samples. The phase starts at zero, so
+  // input j*R completes output j, which represents input instant
+  // j*R - N(R - 1) / 2. Exact at any index.
+  [[nodiscard]] constexpr auto group_delay() const noexcept -> double
+  {
+    return static_cast<double>(Stages) * static_cast<double>(m_factor - 1) / 2.0;
+  }
+
+  [[nodiscard]] constexpr auto input_position(sample_pos_t out) const noexcept -> sample_pos_t
+  {
+    return detail::scale_position(out, static_cast<int64_t>(m_factor), 1, -group_delay());
   }
 
   constexpr auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> std::size_t
@@ -204,6 +220,21 @@ public:
   [[nodiscard]] constexpr auto factor() const noexcept -> std::size_t
   {
     return m_factor;
+  }
+
+  // Positions, counted from reset(). Combs at the input rate, zero-stuffing and
+  // integrators at the output rate make the same N(R - 1) + 1 tap boxcar
+  // product running at the output rate, so output j represents input instant
+  // (j - N(R - 1) / 2) / R, and group_delay() is N(R - 1) / (2R) input samples.
+  // Exact at any index.
+  [[nodiscard]] constexpr auto group_delay() const noexcept -> double
+  {
+    return static_cast<double>(Stages) * static_cast<double>(m_factor - 1) / (2.0 * static_cast<double>(m_factor));
+  }
+
+  [[nodiscard]] constexpr auto input_position(sample_pos_t out) const noexcept -> sample_pos_t
+  {
+    return detail::scale_position(out, 1, static_cast<int64_t>(m_factor), -group_delay());
   }
 
   constexpr auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> std::size_t

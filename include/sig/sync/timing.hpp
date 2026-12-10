@@ -2,18 +2,81 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <complex>
 #include <cstddef>
 #include <span>
 
 #include "sig/core/config.hpp"
 #include "sig/core/math.hpp"
+#include "sig/core/sample_pos.hpp"
 #include "sig/core/types.hpp"
 #include "sig/filter/resampler.hpp"
 #include "sig/sync/pll.hpp"
 
 namespace sig
 {
+
+namespace detail
+{
+
+// Where a timing loop's recent symbols were taken, for input_position().
+//
+// A symbol sync is the one stage whose spacing changes every output -- the
+// loop nudges its step on each symbol -- so neither a closed form nor a few
+// anchors can say where an earlier symbol sat. It keeps the exact instants of
+// its last N symbols instead. Within those, a position is exact (and a
+// fractional one is interpolated between the two symbols around it); past
+// either end it is extrapolated at the loop's current samples per symbol.
+template <std::size_t N>
+struct symbol_positions_t
+{
+  std::array<sample_pos_t, N> ring{};
+  int64_t produced = 0;
+
+  constexpr auto reset() noexcept -> void
+  {
+    produced = 0;
+  }
+
+  constexpr auto record(sample_pos_t p) noexcept -> void
+  {
+    ring[static_cast<std::size_t>(produced) % N] = p;
+    ++produced;
+  }
+
+  [[nodiscard]] constexpr auto at(int64_t k) const noexcept -> sample_pos_t
+  {
+    return ring[static_cast<std::size_t>(k) % N];
+  }
+
+  [[nodiscard]] constexpr auto input_position(sample_pos_t out, double sps) const noexcept -> sample_pos_t
+  {
+    if (produced == 0)
+    {
+      return extrapolate_position(sample_pos_t{}, 0, out, sps);
+    }
+    const int64_t newest = produced - 1;
+    const int64_t oldest = produced > static_cast<int64_t>(N) ? produced - static_cast<int64_t>(N) : 0;
+    if (out.index >= newest)
+    {
+      return extrapolate_position(at(newest), newest, out, sps);
+    }
+    if (out.index < oldest)
+    {
+      return extrapolate_position(at(oldest), oldest, out, sps);
+    }
+    const sample_pos_t a = at(out.index);
+    if (out.frac == 0.0)
+    {
+      return a;
+    }
+    return a + out.frac * (at(out.index + 1) - a);
+  }
+};
+
+} // namespace detail
 
 // Carrier-phase-independent Gardner Symbol Timing Synchronizer.
 //
@@ -71,12 +134,31 @@ public:
     m_prev_sym = {T{0}, T{0}};
     m_mid_sample = {T{0}, T{0}};
     m_is_decision_strobe = false;
+    m_consumed = 0;
+    m_positions.reset();
   }
 
   // Instantaneous estimated samples/symbol (reflects tracked TX/RX sample-clock offset).
   [[nodiscard]] constexpr auto estimated_sps() const noexcept -> double
   {
     return 2.0 / m_step;
+  }
+
+  // Positions, counted from reset(). Each symbol is the cubic Farrow
+  // interpolated at (newest - 2) + mu, so that is the input instant it
+  // represents -- exactly, for the last SYMBOL_HISTORY symbols; see
+  // detail::symbol_positions_t. group_delay() is 2: the most input samples that
+  // can arrive after a symbol's instant before the symbol is produced.
+  static constexpr std::size_t SYMBOL_HISTORY = 32;
+
+  [[nodiscard]] static constexpr auto group_delay() noexcept -> double
+  {
+    return 2.0;
+  }
+
+  [[nodiscard]] constexpr auto input_position(sample_pos_t out) const noexcept -> sample_pos_t
+  {
+    return m_positions.input_position(out, 2.0 / m_step);
   }
 
   struct timing_count_t
@@ -117,6 +199,7 @@ public:
         {
           symbols_out[out_idx++] = interp;
           m_is_decision_strobe = false;
+          m_positions.record(sample_pos_t::make(m_consumed + static_cast<int64_t>(in_idx) - 3, mu));
 
           // Gardner TED: e > 0 when sampling late -> advance NCO phase & step so next strobe occurs earlier.
           const complex_t diff = interp - m_prev_sym;
@@ -133,6 +216,7 @@ public:
       m_phase = std::max(0.0, p_end);
     }
 
+    m_consumed += static_cast<int64_t>(in_idx);
     return {in_idx, out_idx};
   }
 
@@ -148,6 +232,8 @@ private:
   complex_t m_prev_sym{};
   complex_t m_mid_sample{};
   bool m_is_decision_strobe = false;
+  int64_t m_consumed = 0;
+  detail::symbol_positions_t<SYMBOL_HISTORY> m_positions{};
 };
 
 // Decision-directed Mueller & Müller Symbol Timing Synchronizer (supports sps >= 2.0,
@@ -198,11 +284,30 @@ public:
     m_step = m_nom_step;
     m_prev_sym = {T{0}, T{0}};
     m_prev_dec = {T{0}, T{0}};
+    m_consumed = 0;
+    m_positions.reset();
   }
 
   [[nodiscard]] constexpr auto estimated_sps() const noexcept -> double
   {
     return 1.0 / m_step;
+  }
+
+  // Positions, counted from reset(). Each symbol is the cubic Farrow
+  // interpolated at (newest - 2) + mu, so that is the input instant it
+  // represents -- exactly, for the last SYMBOL_HISTORY symbols; see
+  // detail::symbol_positions_t. group_delay() is 2: the most input samples that
+  // can arrive after a symbol's instant before the symbol is produced.
+  static constexpr std::size_t SYMBOL_HISTORY = 32;
+
+  [[nodiscard]] static constexpr auto group_delay() noexcept -> double
+  {
+    return 2.0;
+  }
+
+  [[nodiscard]] constexpr auto input_position(sample_pos_t out) const noexcept -> sample_pos_t
+  {
+    return m_positions.input_position(out, 1.0 / m_step);
   }
 
   struct timing_count_t
@@ -230,6 +335,7 @@ public:
         const double mu = std::clamp((1.0 - p_start) / m_step, 0.0, 1.0);
         const complex_t y = m_farrow.interpolate(static_cast<T>(mu));
         symbols_out[out_idx++] = y;
+        m_positions.record(sample_pos_t::make(m_consumed + static_cast<int64_t>(in_idx) - 3, mu));
 
         p_start -= 1.0;
         p_end -= 1.0;
@@ -260,6 +366,7 @@ public:
       m_phase = std::max(0.0, p_end);
     }
 
+    m_consumed += static_cast<int64_t>(in_idx);
     return {in_idx, out_idx};
   }
 
@@ -274,6 +381,8 @@ private:
   double m_step = 0.5;
   complex_t m_prev_sym{};
   complex_t m_prev_dec{};
+  int64_t m_consumed = 0;
+  detail::symbol_positions_t<SYMBOL_HISTORY> m_positions{};
 };
 
 } // namespace sig

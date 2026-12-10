@@ -12,6 +12,7 @@
 #include "sig/core/buffer.hpp"
 #include "sig/core/config.hpp"
 #include "sig/core/error.hpp"
+#include "sig/core/sample_pos.hpp"
 #include "sig/core/types.hpp"
 #include "sig/simd/kernels.hpp"
 
@@ -218,6 +219,21 @@ public:
     return Extent;
   }
 
+  // Positions. Output `out` represents input instant input_position(out), both
+  // counted from reset(); group_delay() is how far, in input samples, an
+  // output is completed after the instant it represents. (N - 1) / 2 is the
+  // exact delay of the symmetric taps design_fir_* produces; for taps that are
+  // not symmetric it is the nominal centre and nothing more.
+  [[nodiscard]] static constexpr auto group_delay() noexcept -> double
+  {
+    return static_cast<double>(Extent - 1) / 2.0;
+  }
+
+  [[nodiscard]] static constexpr auto input_position(sample_pos_t out) noexcept -> sample_pos_t
+  {
+    return out - group_delay();
+  }
+
   [[nodiscard]] SIG_ALWAYS_INLINE constexpr auto step(SampleT x) noexcept -> output_t
   {
     m_delay.push(x);
@@ -312,6 +328,21 @@ public:
     return m_rev_taps.size();
   }
 
+  // Positions. Output `out` represents input instant input_position(out), both
+  // counted from reset(); group_delay() is how far, in input samples, an
+  // output is completed after the instant it represents. (N - 1) / 2 is the
+  // exact delay of the symmetric taps design_fir_* produces; for taps that are
+  // not symmetric it is the nominal centre and nothing more.
+  [[nodiscard]] auto group_delay() const noexcept -> double
+  {
+    return m_rev_taps.size() == 0 ? 0.0 : static_cast<double>(m_rev_taps.size() - 1) / 2.0;
+  }
+
+  [[nodiscard]] auto input_position(sample_pos_t out) const noexcept -> sample_pos_t
+  {
+    return out - group_delay();
+  }
+
   [[nodiscard]] SIG_ALWAYS_INLINE auto step(SampleT x) noexcept -> output_t
   {
     m_delay.push(x);
@@ -393,6 +424,19 @@ public:
   [[nodiscard]] constexpr auto factor() const noexcept -> std::size_t
   {
     return m_factor;
+  }
+
+  // Positions, as for fir_t. Input j * factor() completes output j, because
+  // the phase starts at zero on reset, so output j represents input instant
+  // j * factor() - group_delay(). Exact at any index.
+  [[nodiscard]] static constexpr auto group_delay() noexcept -> double
+  {
+    return static_cast<double>(Extent - 1) / 2.0;
+  }
+
+  [[nodiscard]] constexpr auto input_position(sample_pos_t out) const noexcept -> sample_pos_t
+  {
+    return detail::scale_position(out, static_cast<int64_t>(m_factor), 1, -group_delay());
   }
 
   // Process `in` and write decimated samples to `out`. Returns number of output samples written.
@@ -517,6 +561,19 @@ public:
     return m_factor;
   }
 
+  // Positions, as for fir_t. Input j * factor() completes output j, because
+  // the phase starts at zero on reset, so output j represents input instant
+  // j * factor() - group_delay(). Exact at any index.
+  [[nodiscard]] auto group_delay() const noexcept -> double
+  {
+    return m_rev_taps.size() == 0 ? 0.0 : static_cast<double>(m_rev_taps.size() - 1) / 2.0;
+  }
+
+  [[nodiscard]] auto input_position(sample_pos_t out) const noexcept -> sample_pos_t
+  {
+    return detail::scale_position(out, static_cast<int64_t>(m_factor), 1, -group_delay());
+  }
+
   auto process(std::span<const SampleT> in, std::span<output_t> out) noexcept -> std::size_t
   {
     const std::size_t nt = m_rev_taps.size();
@@ -616,6 +673,7 @@ public:
     }
 
     m_factor = factor;
+    m_proto_len = taps.size();
     m_taps_per_arm = (taps.size() + factor - 1) / factor;
     const std::size_t blocked = detail::fir_blocked_taps_size<SampleT, TapT>(m_taps_per_arm);
     if (!m_bank_rev.resize(factor * m_taps_per_arm, TapT{}) || !m_bank_blocked.resize(factor * blocked, TapT{}) ||
@@ -655,6 +713,20 @@ public:
   [[nodiscard]] auto factor() const noexcept -> std::size_t
   {
     return m_factor;
+  }
+
+  // Positions. Output L*i + p is arm p after input i, which is upsampled index
+  // L*i + p of a filter running at the output rate, so it represents input
+  // instant (L*i + p - (N - 1) / 2) / L for an N-tap prototype. group_delay()
+  // is that (N - 1) / 2 in input samples. Exact at any index.
+  [[nodiscard]] auto group_delay() const noexcept -> double
+  {
+    return m_proto_len == 0 ? 0.0 : static_cast<double>(m_proto_len - 1) / (2.0 * static_cast<double>(m_factor));
+  }
+
+  [[nodiscard]] auto input_position(sample_pos_t out) const noexcept -> sample_pos_t
+  {
+    return detail::scale_position(out, 1, static_cast<int64_t>(m_factor), -group_delay());
   }
 
   // Push 1 input sample and write `factor()` interpolated output samples into `out_arm`.
@@ -723,6 +795,9 @@ private:
   mirrored_delay_t<SampleT, std::dynamic_extent> m_delay;
   std::size_t m_factor = 1;
   std::size_t m_taps_per_arm = 0;
+  // The prototype's own length, before padding to whole arms: the padding is
+  // trailing zeros, so the delay is set by this, not by factor * taps_per_arm.
+  std::size_t m_proto_len = 0;
   bool m_valid = false;
 };
 
