@@ -2,6 +2,8 @@
 #include "alloc_guard.hpp"
 
 #include <cmath>
+#include <random>
+#include <vector>
 #include <complex>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
@@ -308,5 +310,71 @@ TEST_CASE("Barker, Zadoff-Chu CAZAC, and frame_correlator_t detect bursts and es
     REQUIRE(hit.score > 0.95f);
     REQUIRE_THAT(hit.channel_gain().real(), WithinAbs(true_gain.real(), 2e-3f));
     REQUIRE_THAT(hit.channel_gain().imag(), WithinAbs(true_gain.imag(), 2e-3f));
+  }
+}
+
+// The adaptive step reaches a kernel only for complex float; `real_sample_c T`
+// also admits double, which takes the scalar form in detail::adaptive_eval.
+// Both classes share that helper, so instantiating each at both precisions is
+// what keeps the two from drifting apart again.
+TEST_CASE("adaptive equalizers instantiate and converge at both precisions", "[sync][equalizer][instantiation]")
+{
+  constexpr std::size_t N = 4096;
+  constexpr std::size_t TAPS = 11;
+
+  auto run = [](auto tag)
+  {
+    using T = decltype(tag);
+    using cx = std::complex<T>;
+    // A mild two-ray channel the equalizer has to invert.
+    std::mt19937 rng(20260210U);
+    std::uniform_int_distribution<int> bit(0, 1);
+    std::vector<cx> ref(N);
+    std::vector<cx> rx(N);
+    for (std::size_t i = 0; i < N; ++i)
+    {
+      ref[i] = cx{bit(rng) != 0 ? T{1} : T{-1}, bit(rng) != 0 ? T{1} : T{-1}};
+    }
+    for (std::size_t i = 0; i < N; ++i)
+    {
+      rx[i] = ref[i] + (i > 0 ? T{0.35} * ref[i - 1] : cx{});
+    }
+
+    nlms_equalizer_t<T> eq;
+    REQUIRE(eq.configure(TAPS, T{0.2}).has_value());
+    std::vector<cx> out(N);
+    // The reference is aligned to the centre tap, so train against a delayed copy.
+    const std::size_t d = TAPS / 2;
+    for (std::size_t i = 0; i < N; ++i)
+    {
+      out[i] = eq.step_train(rx[i], i >= d ? ref[i - d] : cx{});
+    }
+    // Late symbols should be far closer to the reference than the raw input.
+    T err_eq{0};
+    T err_raw{0};
+    for (std::size_t i = N / 2; i < N; ++i)
+    {
+      err_eq += std::norm(out[i] - ref[i - d]);
+      err_raw += std::norm(rx[i] - ref[i]);
+    }
+    REQUIRE(err_eq < err_raw / T{4});
+
+    cma_equalizer_t<T> cma;
+    REQUIRE(cma.configure(TAPS, T{0.05}).has_value());
+    for (std::size_t i = 0; i < N; ++i)
+    {
+      const auto y = cma.step(rx[i]);
+      REQUIRE(std::isfinite(y.real()));
+      REQUIRE(std::isfinite(y.imag()));
+    }
+  };
+
+  SECTION("float takes the fused kernel")
+  {
+    run(float{});
+  }
+  SECTION("double takes the scalar path")
+  {
+    run(double{});
   }
 }

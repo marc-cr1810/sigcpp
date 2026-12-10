@@ -648,6 +648,24 @@ auto turbo_lte_siso_batch_f32(
   }
 }
 
+auto adaptive_fir_eval_cf32(
+    const std::complex<float>* win,
+    const std::complex<float>* weights,
+    std::size_t n,
+    std::complex<float>* y_out,
+    float* energy_out) noexcept -> void
+{
+  if (n > 0)
+  {
+    active_table().adaptive_fir_eval_cf32(win, weights, n, y_out, energy_out);
+  }
+  else
+  {
+    *y_out = {};
+    *energy_out = 0.0F;
+  }
+}
+
 auto fir_block_cf32(
     const std::complex<float>* in,
     const float* taps_dup,

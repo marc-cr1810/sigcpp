@@ -1213,6 +1213,23 @@ auto sse41_polar_batch_interleave_f32(
   polar_batch_interleave_generic(src, src_stride, dst, 0, n, batch, rows);
 }
 
+// Composed from this target's own dot and energy, which are hand-written
+// intrinsics: two sweeps of a window that fits in L1 cost far less than the
+// second dispatch they replace. A single fused sweep written generically
+// measured 4.3 ns per tap against these two at 0.2, because the real-imaginary
+// swap a complex dot needs is a shuffle the vectorizer will not produce from an
+// index expression -- which is what cmul_sse41 exists to spell.
+auto sse41_adaptive_fir_eval_cf32(
+    const std::complex<float>* win,
+    const std::complex<float>* weights,
+    std::size_t n,
+    std::complex<float>* y_out,
+    float* energy_out) noexcept -> void
+{
+  *y_out = sse41_dot_cf32(win, weights, n);
+  *energy_out = sse41_energy_cf32(win, n);
+}
+
 auto sse41_fir_block_cf32(
     const std::complex<float>* in,
     const float* taps_dup,
@@ -1342,6 +1359,7 @@ const target_table_t SSE41_TABLE = {
     sse41_polar_batch_interleave_f32,
     sse41_turbo_lte_siso_batch_f32,
     sse41_turbo_lte_siso_batch_i16,
+    sse41_adaptive_fir_eval_cf32,
     sse41_fir_block_cf32,
     sse41_fir_block_gather_cf32,
     sse41_fir_block_f32,

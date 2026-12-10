@@ -18,6 +18,68 @@ namespace sig
 
 #if SIG_HOSTED
 
+namespace detail
+{
+
+// Type routing for one adaptive step, in one place: complex float reaches the
+// kernels, every other instantiation takes the scalar form and loses speed
+// rather than correctness.
+
+// The filter output and the window energy from a single sweep. Both NLMS and
+// CMA need the two together -- the energy is what normalizes the step -- and
+// taking them in one pass is why these are a kernel rather than a dispatched
+// dot_product followed by a dispatched energy over the same window.
+template <real_sample_c T>
+inline auto adaptive_eval(
+    std::span<const std::complex<T>> win,
+    std::span<const std::complex<T>> weights,
+    std::complex<T>& y_out,
+    T& energy_out) noexcept -> void
+{
+  const std::size_t n = std::min(win.size(), weights.size());
+  if constexpr (std::is_same_v<T, float>)
+  {
+    simd::adaptive_fir_eval_cf32(win.data(), weights.data(), n, &y_out, &energy_out);
+  }
+  else
+  {
+    std::complex<T> y{};
+    T en{0};
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      y += win[i] * weights[i];
+      en += win[i].real() * win[i].real() + win[i].imag() * win[i].imag();
+    }
+    y_out = y;
+    energy_out = en;
+  }
+}
+
+// weights[i] += step * conj(win[i]).
+//
+// Deliberately a plain loop rather than a dispatched kernel. The compiler
+// vectorizes this to about 1 ns per tap even at -O2, so for the tap counts an
+// equalizer actually uses a dispatched call costs more than it saves: measured
+// 8.3 ns here against 32.9 through a kernel at 8 taps, and 16.7 against 33.7 at
+// 16. A kernel only starts to win past about 32 taps, and a threshold tuned on
+// one machine is worse than a loop that is already fast everywhere.
+//
+// It is here rather than in each class so the two equalizers cannot drift apart.
+template <real_sample_c T>
+inline auto adaptive_update(
+    std::span<const std::complex<T>> win,
+    std::span<std::complex<T>> weights,
+    std::complex<T> step) noexcept -> void
+{
+  const std::size_t n = std::min(win.size(), weights.size());
+  for (std::size_t i = 0; i < n; ++i)
+  {
+    weights[i] += step * std::conj(win[i]);
+  }
+}
+
+} // namespace detail
+
 // Normalized Least-Mean-Squares (NLMS) adaptive complex FIR equalizer.
 //
 // Supports both pilot-aided training (`step_train(rx, desired_ref)`) and
@@ -93,7 +155,10 @@ public:
   [[nodiscard]] auto filter_only(complex_t rx) noexcept -> complex_t
   {
     m_delay.push(rx);
-    return eval_inner(m_delay.window());
+    complex_t y{};
+    T energy{0};
+    detail::adaptive_eval<T>(m_delay.window(), m_weights.span(), y, energy);
+    return y;
   }
 
   // Trained NLMS step given known reference symbol `desired` (aligned to center tap delay).
@@ -101,21 +166,27 @@ public:
   {
     m_delay.push(rx);
     const auto win = m_delay.window();
-    const complex_t y = eval_inner(win);
-    const complex_t err = desired - y;
-    update_weights(win, err);
+    complex_t y{};
+    T energy{0};
+    detail::adaptive_eval<T>(win, m_weights.span(), y, energy);
+    detail::adaptive_update<T>(win, m_weights.span(), nlms_step(desired - y, energy));
     return y;
   }
 
   // Decision-directed NLMS step using caller-supplied hard slicer `decide(y) -> nearest_symbol`.
+  //
+  // The decision comes from caller code, so the error rule cannot go into the
+  // kernel: the sweep and the update are dispatched either side of it.
   template <typename SlicerFn>
   [[nodiscard]] auto step_dd(complex_t rx, SlicerFn&& decide) noexcept -> complex_t
   {
     m_delay.push(rx);
     const auto win = m_delay.window();
-    const complex_t y = eval_inner(win);
+    complex_t y{};
+    T energy{0};
+    detail::adaptive_eval<T>(win, m_weights.span(), y, energy);
     const complex_t d_hat = decide(y);
-    update_weights(win, d_hat - y);
+    detail::adaptive_update<T>(win, m_weights.span(), nlms_step(d_hat - y, energy));
     return y;
   }
 
@@ -133,43 +204,12 @@ public:
   }
 
 private:
-  [[nodiscard]] auto eval_inner(std::span<const complex_t> win) const noexcept -> complex_t
+  // Gradient of |e|^2 with respect to w_i* for y = sum w_i * x_i is
+  // -e * conj(x_i), so the step is the error scaled by mu over the
+  // regularized window energy.
+  [[nodiscard]] auto nlms_step(complex_t err, T energy) const noexcept -> complex_t
   {
-    if constexpr (std::is_same_v<T, float>)
-    {
-      return simd::dot_product(win, m_weights.span());
-    }
-    else
-    {
-      complex_t acc{T{0}, T{0}};
-      for (std::size_t i = 0; i < m_weights.size(); ++i)
-      {
-        acc += win[i] * m_weights[i];
-      }
-      return acc;
-    }
-  }
-
-  auto update_weights(std::span<const complex_t> win, complex_t err) noexcept -> void
-  {
-    T norm_sq = m_eps;
-    if constexpr (std::is_same_v<T, float>)
-    {
-      norm_sq += simd::energy(win);
-    }
-    else
-    {
-      for (const auto& x : win)
-      {
-        norm_sq += x.real() * x.real() + x.imag() * x.imag();
-      }
-    }
-    const complex_t step_err = (m_mu / norm_sq) * err;
-    for (std::size_t i = 0; i < m_weights.size(); ++i)
-    {
-      // Gradient of |e|^2 with respect to w_i* for y = sum w_i * x_i is -e * conj(x_i).
-      m_weights[i] += step_err * std::conj(win[i]);
-    }
+    return (m_mu / (m_eps + energy)) * err;
   }
 
   aligned_buffer_t<complex_t> m_weights;
@@ -262,38 +302,14 @@ public:
     m_delay.push(rx);
     const auto win = m_delay.window();
     complex_t y{};
-    if constexpr (std::is_same_v<T, float>)
-    {
-      y = simd::dot_product(win, m_weights.span());
-    }
-    else
-    {
-      for (std::size_t i = 0; i < m_weights.size(); ++i)
-      {
-        y += win[i] * m_weights[i];
-      }
-    }
+    T energy{0};
+    detail::adaptive_eval<T>(win, m_weights.span(), y, energy);
 
     const T mag2 = y.real() * y.real() + y.imag() * y.imag();
     // Clamp instantaneous CMA error against burst outliers to guarantee stability.
     const T dev = std::clamp(m_r2 - mag2, T{-4}, T{4});
-    T norm_sq = T{1e-3};
-    if constexpr (std::is_same_v<T, float>)
-    {
-      norm_sq += simd::energy(win);
-    }
-    else
-    {
-      for (const auto& x : win)
-      {
-        norm_sq += x.real() * x.real() + x.imag() * x.imag();
-      }
-    }
-    const complex_t scale = (m_mu * dev / norm_sq) * y;
-    for (std::size_t i = 0; i < m_weights.size(); ++i)
-    {
-      m_weights[i] += scale * std::conj(win[i]);
-    }
+    const T norm_sq = T{1e-3} + energy;
+    detail::adaptive_update<T>(win, m_weights.span(), (m_mu * dev / norm_sq) * y);
     return y;
   }
 

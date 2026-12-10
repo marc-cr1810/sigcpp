@@ -298,6 +298,25 @@ auto turbo_lte_siso_batch_i16(
 // `batch` must be exactly 16.
 auto turbo_lte_tail_beta_i16(const int16_t* tail6, std::size_t batch, int16_t* beta_out) noexcept -> void;
 
+// An adaptive FIR's filter output and window energy in one dispatched call.
+//
+// An adaptive filter cannot be blocked the way the fixed filters were: output k
+// comes from the weights that output k - 1 updated, so there is no block of
+// outputs to hand down. What it can do is stop paying two dispatches for one
+// symbol. Every adaptive step here needs the dot and the energy of the same
+// window -- the energy is what normalizes the step -- and each target composes
+// its own dot_product and energy to serve both from one call.
+//
+// The error rule stays in the caller: trained NLMS, decision-directed NLMS and
+// CMA differ only in how they turn y into an error, and the decision-directed
+// one gets its decision from a slicer the caller supplies.
+auto adaptive_fir_eval_cf32(
+    const std::complex<float>* win,
+    const std::complex<float>* weights,
+    std::size_t n,
+    std::complex<float>* y_out,
+    float* energy_out) noexcept -> void;
+
 // Block FIR: `count` outputs, output j being the dot of the taps against the
 // window at `in + j * stride`. One dispatched call per block rather than per
 // output sample -- see src/simd/fir_kernels.hpp for why that distinction is
