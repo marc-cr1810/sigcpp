@@ -666,6 +666,12 @@ TEST_CASE("FIR block paths are invariant to how the input is chunked", "[filter]
     const std::size_t total = ref.process(x.span().subspan(0, N / in_div * in_div), one.span());
     REQUIRE(total > 0u);
 
+    // Each chunking runs twice: with room to spare in `out`, and with exactly
+    // the outputs the chunk yields. The second is how a caller sizes buffers
+    // between blocks, and it is the case that used to fail: a decimator that
+    // filled `out` stopped reading, dropping the inputs after its last kept
+    // one, and only the spare-room run was being tested.
+    for (const bool exact_out : {false, true})
     for (const std::size_t chunk : chunks)
     {
       auto cut = make();
@@ -676,13 +682,14 @@ TEST_CASE("FIR block paths are invariant to how the input is chunked", "[filter]
       while (ci < limit)
       {
         const std::size_t ni = std::min(chunk * in_div, limit - ci);
-        co += cut.process(x.span().subspan(ci, ni), got.span().subspan(co));
+        const auto dst = exact_out ? got.span().subspan(co, ni * out_per_in / in_div) : got.span().subspan(co);
+        co += cut.process(x.span().subspan(ci, ni), dst);
         ci += ni;
       }
       // The count is the part that must be exact: it is the streaming
       // bookkeeping, and a mistake in the tail logic shows up here or as a
       // grossly wrong sample, never as a last-bit difference.
-      INFO("chunk " << chunk << " produced " << co << " against " << total);
+      INFO("chunk " << chunk << (exact_out ? " (exact out)" : "") << " produced " << co << " against " << total);
       REQUIRE(co == total);
       // The values agree to rounding rather than bit-for-bit, and that is not
       // the tail logic. A small chunk runs the per-sample prologue, which sums
@@ -721,6 +728,13 @@ TEST_CASE("FIR block paths are invariant to how the input is chunked", "[filter]
     {
       stream_matches([&] { return fir_interpolator_t<std::complex<float>, float>(std::span<const float>(TAPS), factor); },
                      factor, 1);
+    }
+  }
+  SECTION("cic_decimator_t")
+  {
+    for (const std::size_t factor : {2u, 3u, 4u})
+    {
+      stream_matches([&] { return cic_decimator_t<std::complex<float>, 3>(factor); }, 1, factor);
     }
   }
 }

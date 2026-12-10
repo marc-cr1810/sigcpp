@@ -439,7 +439,10 @@ public:
     return detail::scale_position(out, static_cast<int64_t>(m_factor), 1, -group_delay());
   }
 
-  // Process `in` and write decimated samples to `out`. Returns number of output samples written.
+  // Process `in` and write decimated samples to `out`. Returns the number of
+  // output samples written. Every input is consumed up to the first one that
+  // would need an output slot `out` does not have, so an `out` with room for
+  // the outputs `in` yields always takes all of `in`.
   constexpr auto process(std::span<const SampleT> in, std::span<output_t> out) noexcept -> std::size_t
   {
     const std::size_t nt = Extent;
@@ -452,7 +455,10 @@ public:
     const std::size_t prologue = nt == 0 ? in.size() : std::min(in.size(), nt - 1);
     for (; i < prologue; ++i)
     {
-      if (produced >= out.size())
+      // Stop only at an input that needs an output slot `out` no longer has.
+      // The inputs between two kept ones produce nothing, so they are always
+      // taken: stopping on them too dropped them from the stream.
+      if (m_phase == 0 && produced >= out.size())
       {
         return produced;
       }
@@ -486,7 +492,7 @@ public:
     // than m_factor of them, or none when `out` filled up first.
     for (; i < in.size(); ++i)
     {
-      if (produced >= out.size())
+      if (m_phase == 0 && produced >= out.size())
       {
         break;
       }
@@ -574,6 +580,8 @@ public:
     return detail::scale_position(out, static_cast<int64_t>(m_factor), 1, -group_delay());
   }
 
+  // As for the fixed-length form: every input is consumed up to the first one
+  // that would need an output slot `out` does not have.
   auto process(std::span<const SampleT> in, std::span<output_t> out) noexcept -> std::size_t
   {
     const std::size_t nt = m_rev_taps.size();
@@ -586,7 +594,10 @@ public:
     const std::size_t prologue = nt == 0 ? in.size() : std::min(in.size(), nt - 1);
     for (; i < prologue; ++i)
     {
-      if (produced >= out.size())
+      // Stop only at an input that needs an output slot `out` no longer has.
+      // The inputs between two kept ones produce nothing, so they are always
+      // taken: stopping on them too dropped them from the stream.
+      if (m_phase == 0 && produced >= out.size())
       {
         return produced;
       }
@@ -620,7 +631,7 @@ public:
     // than m_factor of them, or none when `out` filled up first.
     for (; i < in.size(); ++i)
     {
-      if (produced >= out.size())
+      if (m_phase == 0 && produced >= out.size())
       {
         break;
       }

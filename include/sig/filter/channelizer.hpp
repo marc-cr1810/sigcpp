@@ -103,7 +103,9 @@ public:
     std::size_t produced = 0;
     for (const auto& s : in)
     {
-      if (produced >= out.size())
+      // As for fir_decimator_t: only an input that needs an output slot can
+      // stop the loop, so the inputs between kept ones are never dropped.
+      if (m_phase == 0 && produced >= out.size())
       {
         break;
       }
