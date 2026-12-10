@@ -193,7 +193,7 @@ endif()
 # including none, in which case it reports sigcpp alone and names what was
 # missing. Nothing here is a hard dependency and nothing is downloaded.
 if(SIGCPP_BENCH_REFERENCE)
-  add_executable(sigcpp-bench-ref tools/bench_ref.cpp)
+  add_executable(sigcpp-bench-ref tools/bench_ref.cpp tools/bench_ref_blocks.cpp tools/bench_ref_chains.cpp)
   target_link_libraries(sigcpp-bench-ref PRIVATE sigcpp)
   # pocketfft is header-only and leans on the auto-vectorizer rather than
   # intrinsics, so without this it is held to baseline SSE2 while sigcpp's
@@ -234,7 +234,8 @@ if(SIGCPP_BENCH_REFERENCE)
     list(APPEND SIGCPP_REF_MISSING "pocketfft (-DPOCKETFFT_INCLUDE_DIR=...)")
   endif()
 
-  # liquid-dsp, for the resampler comparison.
+  # liquid-dsp, for the resampler, block and chain comparisons; turbofec for
+  # the turbo and Viterbi decoders.
   find_path(LIQUID_INCLUDE_DIR liquid/liquid.h)
   find_library(LIQUID_LIBRARY NAMES liquid)
   find_path(TURBOFEC_INCLUDE_DIR turbofec/turbo.h)

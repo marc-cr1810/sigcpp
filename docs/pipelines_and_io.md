@@ -40,6 +40,8 @@ auto ddc = sig::ci16_to_cf32_stage()
 const sig::pipe_io_t io = ddc.process(wire_iq16, baseband_out);
 ```
 
+**Measured cost.** A pipe is not currently faster than calling the same blocks yourself over chunks of 1024 samples or more: on a decimate-by-4 receiver it is 10–23% slower, because the tile is sized by the first stage, so every stage after the decimator runs in 128-sample calls. A larger tile (`make_pipeline<2048>`) closes most of that. Against liquid-dsp the same chain is 3–5× faster either way. See [Benchmarks](benchmarks.md#2-chains-sigpipe-vs-block-by-block-vs-liquid).
+
 When every stage supports `.step(x)` (for instance `biquad_sos_t | scale_stage | map_stage`), `chain.step(x)` also evaluates a single sample completely in registers. Call `make_pipeline<TileN>(s0, s1, ...)` to choose a custom L1 tile size (e.g., `64` or `1024`).
 
 ### Sample positions through rate changes

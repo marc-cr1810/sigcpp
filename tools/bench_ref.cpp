@@ -17,7 +17,12 @@
 //
 //   FFTW 3        libfftw3f + fftw3.h          ESTIMATE and MEASURE planning
 //   pocketfft     pocketfft_hdronly.h          header only
-//   liquid-dsp    libliquid + liquid/liquid.h  resampler comparison
+//   liquid-dsp    libliquid + liquid/liquid.h  resampler, every block with a
+//                                              liquid counterpart, whole chains
+//   turbofec      libturbofec + turbofec/*.h   turbo and Viterbi
+//
+// The block and chain sections live in bench_ref_blocks.cpp and
+// bench_ref_chains.cpp; docs/benchmarks.md records a full run.
 //
 // The size list is deliberately awkward. Benchmarking only powers of two
 // hides exactly the cases a mixed-radix implementation gets wrong: lengths
@@ -35,6 +40,7 @@
 #include <vector>
 
 #include "sig/sig.hpp"
+#include "bench_ref_common.hpp"
 
 #if SIGCPP_HAVE_FFTW
 #include <fftw3.h>
@@ -59,74 +65,12 @@ extern "C" {
 #endif
 
 using namespace sig;
+using sig_bench::best_us;
+using sig_bench::max_rel_error;
+using sig_bench::spin_up_clock;
 
 namespace
 {
-
-// Best of several timed runs rather than a mean: the distribution's left edge
-// is the measurement, and everything above it is interference from the rest of
-// the machine. A single run of a short transform can be off by 3x.
-template <typename Fn>
-auto best_us(Fn&& fn, std::size_t work) noexcept -> double
-{
-  const int reps = std::max(3, static_cast<int>(2.0e7 / (static_cast<double>(work) * 12.0)));
-  double best = 1e30;
-  for (int round = 0; round < 5; ++round)
-  {
-    for (int warm = 0; warm < 3; ++warm)
-    {
-      fn();
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < reps; ++i)
-    {
-      fn();
-    }
-    const auto t1 = std::chrono::steady_clock::now();
-    const double us = std::chrono::duration<double>(t1 - t0).count() * 1e6 / reps;
-    best = std::min(best, us);
-  }
-  return best;
-}
-
-// Under a power-saving governor the core idles at a fraction of its clock and
-// takes tens of milliseconds of load to reach it. Whatever is timed first pays
-// for that ramp, and best-of-five does not help when all five rounds fall
-// inside it: the first FFT row read 0.50 us for a transform that takes 0.08.
-// Busy the core until the work rate stops climbing before timing anything.
-auto spin_up_clock() noexcept -> void
-{
-  volatile double sink = 0.0;
-  const auto chunk_us = [&sink]
-  {
-    const auto t0 = std::chrono::steady_clock::now();
-    double acc = sink;
-    for (int i = 0; i < 2'000'000; ++i)
-    {
-      acc = acc * 0.999999 + 1.0;
-    }
-    sink = acc;
-    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-  };
-  // Stop after three chunks in a row no faster than the best by 1%, or after
-  // two seconds if the machine never settles.
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  double best = chunk_us();
-  int settled = 0;
-  while (settled < 3 && std::chrono::steady_clock::now() < deadline)
-  {
-    const double us = chunk_us();
-    if (us < best * 0.99)
-    {
-      best = us;
-      settled = 0;
-    }
-    else
-    {
-      ++settled;
-    }
-  }
-}
 
 // How a length will be routed, which is what the comparison is really about.
 auto size_kind(std::size_t n) -> const char*
@@ -169,22 +113,6 @@ auto size_kind(std::size_t n) -> const char*
   return "prime";
 }
 
-#if SIGCPP_HAVE_FFTW || SIGCPP_HAVE_POCKETFFT
-// Only an FFT reference gives anything to compare against.
-auto max_rel_error(
-    std::span<const std::complex<float>> a,
-    std::span<const std::complex<float>> b) -> double
-{
-  double err = 0.0;
-  double scale = 0.0;
-  for (std::size_t i = 0; i < a.size(); ++i)
-  {
-    err = std::max(err, static_cast<double>(std::abs(a[i] - b[i])));
-    scale = std::max(scale, static_cast<double>(std::abs(a[i])));
-  }
-  return scale > 0.0 ? err / scale : err;
-}
-#endif
 
 auto bench_fft() -> void
 {
@@ -745,8 +673,27 @@ auto bench_turbo() -> void
 
 }  // namespace
 
-auto main() -> int
+// Sections can be named on the command line, in any order; with none, all
+// of them run. The turbo section alone takes about a minute, so picking
+// sections is the normal way to iterate on one comparison.
+auto main(int argc, char** argv) -> int
 {
+  const auto wanted = [&](const char* name)
+  {
+    if (argc < 2)
+    {
+      return true;
+    }
+    for (int i = 1; i < argc; ++i)
+    {
+      if (std::string(argv[i]) == name)
+      {
+        return true;
+      }
+    }
+    return false;
+  };
+
   std::printf("sigcpp reference comparison\n");
   std::printf("references compiled in:");
 #if SIGCPP_HAVE_FFTW
@@ -765,10 +712,28 @@ auto main() -> int
   std::printf(" none");
 #endif
   std::printf("\nactive ISA: %s\n", simd::to_string(simd::active_arch()).data());
+  std::printf("sections: fft resampler blocks chains turbo (name any to run only those)\n");
 
   spin_up_clock();
-  bench_fft();
-  bench_resampler();
-  bench_turbo();
+  if (wanted("fft"))
+  {
+    bench_fft();
+  }
+  if (wanted("resampler"))
+  {
+    bench_resampler();
+  }
+  if (wanted("blocks"))
+  {
+    sig_bench::bench_blocks();
+  }
+  if (wanted("chains"))
+  {
+    sig_bench::bench_chains();
+  }
+  if (wanted("turbo"))
+  {
+    bench_turbo();
+  }
   return 0;
 }

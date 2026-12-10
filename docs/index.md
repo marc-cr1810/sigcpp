@@ -23,6 +23,7 @@ It is designed as a clean, permissive-licensed alternative to GPL-encumbered lib
 * **[Digital modems & synchronization](modems_and_sync.md)** — Gray PSK/QAM (up to 4096-QAM) with Max-Log & exact Log-MAP soft LLR demapping, DPSK, MSK/GFSK, CP-OFDM, log-domain `agc_t`, `pll_t`/`costas_loop_t`, Gardner & M&M timing sync, NLMS & blind CMA equalizers, Barker/Gold/Zadoff-Chu `frame_correlator_t`, and `channel_sim_t`.
 * **[Forward error correction & framing](fec_and_framing.md)** — Bit-packers, `constexpr` + PCLMULQDQ/SSE4.2 `crc_t`, additive & multiplicative LFSR scramblers, Block/Forney/QPP interleavers, SIMD `viterbi_decoder_t` ($K=3..9$, puncturing, WAVA tail-biting), `GF(2^m)` Reed-Solomon & BCH, 3GPP LTE BCJR Turbo, IEEE 802.11 Layered Min-Sum QC-LDPC, and 5G-style CA-SCL Polar codes.
 * **[Pipelines, lock-free runtime & file I/O](pipelines_and_io.md)** — Layer 2 L1-tiled `operator|` pipeline fusion, Layer 3 POSIX `memfd`/`mmap` double-mapped virtual ring buffers (`vm_ring_buffer_t`), typed `stream_tag_t`, multi-threaded `flowgraph_t`, raw IQ (`cf32`, `ci16`, `cu8`), RIFF/WAVE, and dependency-free SigMF archive I/O.
+* **[Benchmarks](benchmarks.md)** — Every block with a counterpart in FFTW, pocketfft, liquid-dsp or turbofec, checked for agreement and timed in one harness; whole receiver and transmitter chains as `sig::pipe`, as blocks called one by one, and in liquid-dsp.
 
 ## At a glance
 

@@ -24,6 +24,7 @@ Full user guides and API walkthroughs live under [`docs/`](docs/index.md):
 - [Digital Modems & Synchronization (PSK/QAM Soft LLR, GFSK/MSK, CP-OFDM, AGC, PLL/Costas, Timing Sync, NLMS/CMA Equalizers, Frame Sync)](docs/modems_and_sync.md)
 - [Forward Error Correction & Framing (CLMUL CRC, Scramblers, Interleavers, SIMD Viterbi, Reed-Solomon/BCH, BCJR Turbo, QC-LDPC, CA-SCL Polar)](docs/fec_and_framing.md)
 - [Pipelines, Lock-Free Runtime & I/O (`operator|` L1-Tiled Fusion, Double-Mapped VM Ring Buffers, Stream Tags, Flowgraphs, Raw IQ, WAV, SigMF)](docs/pipelines_and_io.md)
+- [Benchmarks Against FFTW, pocketfft, liquid-dsp & turbofec (Blocks and Whole Chains)](docs/benchmarks.md)
 
 ## Building & Testing
 
