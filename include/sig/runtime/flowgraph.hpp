@@ -142,12 +142,23 @@ public:
     // Query stream tags falling in `[read_offset(), read_offset() + window_len)`.
     [[nodiscard]] auto read_tags(std::size_t window_len, std::span<stream_tag_t> out) const noexcept -> std::size_t
     {
+      uint64_t cursor = 0;
+      return read_tags(window_len, out, cursor);
+    }
+
+    // As above, resumable: start `cursor` at 0 and call again with it while a
+    // call fills `out`, to read a window holding more tags than `out` fits.
+    [[nodiscard]] auto read_tags(
+        std::size_t window_len,
+        std::span<stream_tag_t> out,
+        uint64_t& cursor) const noexcept -> std::size_t
+    {
       if (m_ch == nullptr || window_len == 0)
       {
         return 0;
       }
       const uint64_t r0 = m_ch->m_ring.read_offset(m_reader_id);
-      return m_ch->m_tags.query_range(r0, r0 + window_len, out);
+      return m_ch->m_tags.query_range(r0, r0 + window_len, out, cursor);
     }
 
     auto commit(std::size_t count) noexcept -> void
@@ -254,6 +265,21 @@ private:
   alignas(CACHE_LINE_BYTES) std::atomic<bool> m_closed{false};
 };
 
+// Fixed resampling ratio for flowgraph_t::add_stage() on a stage that has no
+// input_position(): `interp` outputs for every `decim` inputs.
+struct tag_rate_t
+{
+  std::size_t interp = 1;
+  std::size_t decim = 1;
+};
+
+// Per-node settings for flowgraph_t::add_stage().
+struct stage_options_t
+{
+  // Most samples handed to the stage in one call.
+  std::size_t max_chunk_samples = 16384;
+};
+
 // Layer 3 Streaming Flowgraph Runner.
 //
 // Executes arbitrary topologies of source, DSP/pipeline, fan-out (`1 -> N`),
@@ -321,98 +347,83 @@ public:
 
   // Register any Layer 1 DSP block or Layer 2 fused `pipe_chain_t` (`a | b | c`)
   // as a zero-copy streaming node executing directly from `in.read_span()` into
-  // `out.write_span()`, propagating stream tags scaled by `interp_l / decim_m`.
+  // `out.write_span()`.
+  //
+  // Stream tags move with the samples they mark: a tag on input sample j lands
+  // on the first output that represents an instant at or after j, by the
+  // stage's own input_position() -- through every decimator, interpolator,
+  // resampler and symbol sync, with each filter's delay taken out, and
+  // independent of how the runtime chunks the stream. So a tag never lands
+  // before the event it marks; it trails it by at most one output. Positions
+  // count from the stage's last reset, so hand the node a fresh stage.
+  //
+  // A tag whose output the stage never produces (one in the last group-delay's
+  // worth of input when the stream ends) is dropped with that input.
+  //
+  // A stage that changes the rate but has no input_position() cannot be placed
+  // this way; give it one, or use the overload taking `tag_rate_t`.
   template <typename InT, typename OutT, std::size_t InTagCap, std::size_t OutTagCap, typename StageT>
   auto add_stage(
       std::string_view name,
       typename channel_t<InT, InTagCap>::reader_t in,
       typename channel_t<OutT, OutTagCap>::writer_t out,
       StageT&& stage,
-      std::size_t interp_l = 1,
-      std::size_t decim_m = 1,
-      std::size_t max_chunk_samples = 16384) -> std::size_t
+      stage_options_t options = {}) -> std::size_t
   {
-    return add_node(
+    using stage_t = std::remove_cvref_t<StageT>;
+    static_assert(position_ready_stage_c<stage_t>,
+                  "flowgraph_t::add_stage: this stage changes the sample rate but has no "
+                  "input_position(sample_pos_t) member, so the flowgraph cannot tell which output a tag "
+                  "belongs on. Give the stage input_position() (and group_delay(), if it has a delay), "
+                  "or pass its ratio as tag_rate_t{interp, decim}.");
+    return add_stage_node<InT, OutT, InTagCap, OutTagCap>(
         name,
-        [in, out, st = std::forward<StageT>(stage), interp_l, decim_m, max_chunk_samples]() mutable noexcept -> work_status_e
+        in,
+        out,
+        std::forward<StageT>(stage),
+        [](const stage_t& st, uint64_t in_index, uint64_t produced) noexcept -> uint64_t
         {
-          if (out.is_closed())
-          {
-            return work_status_e::done;
-          }
+          const sample_pos_t at = detail::stage_output_position(
+              st,
+              sample_pos_t{static_cast<int64_t>(in_index), 0.0},
+              sample_pos_t{static_cast<int64_t>(produced), 0.0});
+          const int64_t k = detail::first_output_at_or_after(at);
+          return k > 0 ? static_cast<uint64_t>(k) : 0U;
+        },
+        options);
+  }
 
-          const bool upstream_closed = in.is_closed();
-          auto r_span = in.read_span();
-          if (r_span.empty())
-          {
-            if (upstream_closed)
-            {
-              out.close();
-              return work_status_e::done;
-            }
-            return work_status_e::idle;
-          }
-
-          auto w_span = out.write_span();
-          if (w_span.empty())
-          {
-            return work_status_e::idle;
-          }
-
-          if (r_span.size() > max_chunk_samples)
-          {
-            r_span = r_span.first(max_chunk_samples);
-          }
-          if (w_span.size() > max_chunk_samples)
-          {
-            w_span = w_span.first(max_chunk_samples);
-          }
-
-          const uint64_t in_base = in.read_offset();
-          const uint64_t out_base = out.write_offset();
-
-          const pipe_io_t io = detail::invoke_stage<InT, OutT>(st, r_span, w_span);
-          if (io.consumed == 0 && io.produced == 0)
-          {
-            if (upstream_closed && in.read_span().size() <= r_span.size())
-            {
-              // Remaining fractional tail is smaller than one decimation/resampler block.
-              in.commit(r_span.size());
-              out.close();
-              return work_status_e::done;
-            }
-            return work_status_e::idle;
-          }
-
-          if (io.consumed > 0)
-          {
-            std::array<stream_tag_t, 32> tag_buf{};
-            const std::size_t n_tags = in.read_tags(io.consumed, tag_buf);
-            for (std::size_t k = 0; k < n_tags; ++k)
-            {
-              stream_tag_t fwd = tag_buf[k];
-              const uint64_t rel_in = fwd.offset - in_base;
-              const uint64_t rel_out = (decim_m > 0)
-                                           ? ((rel_in * static_cast<uint64_t>(interp_l)) / static_cast<uint64_t>(decim_m))
-                                           : rel_in;
-              fwd.offset = out_base + rel_out;
-              (void)out.push_tag(fwd);
-            }
-            in.commit(io.consumed);
-          }
-
-          if (io.produced > 0)
-          {
-            out.commit(io.produced);
-          }
-
-          if (in.eof())
-          {
-            out.close();
-            return work_status_e::done;
-          }
-          return work_status_e::progressed;
-        });
+  // For a stage with no input_position(): tags are carried by the fixed ratio
+  // `rate` (interp outputs per decim inputs) instead, to the first output whose
+  // nominal instant j * decim / interp is at or after the tag. That ignores the
+  // stage's delay -- a filter's tags land group_delay() inputs early -- so
+  // prefer giving the stage input_position(). A stage that has one must use
+  // the overload without a ratio, so there is one answer per stage.
+  template <typename InT, typename OutT, std::size_t InTagCap, std::size_t OutTagCap, typename StageT>
+  auto add_stage(
+      std::string_view name,
+      typename channel_t<InT, InTagCap>::reader_t in,
+      typename channel_t<OutT, OutTagCap>::writer_t out,
+      StageT&& stage,
+      tag_rate_t rate,
+      stage_options_t options = {}) -> std::size_t
+  {
+    using stage_t = std::remove_cvref_t<StageT>;
+    static_assert(!positioned_stage_c<stage_t>,
+                  "flowgraph_t::add_stage: this stage reports its own input_position(), which places tags "
+                  "exactly, delay included; drop the tag_rate_t argument.");
+    return add_stage_node<InT, OutT, InTagCap, OutTagCap>(
+        name,
+        in,
+        out,
+        std::forward<StageT>(stage),
+        [rate](const stage_t&, uint64_t in_index, uint64_t) noexcept -> uint64_t
+        {
+          stream_tag_t at{};
+          at.offset = in_index;
+          return scale_tag_offset(at, rate.interp, rate.decim).offset;
+        },
+        options);
   }
 
   // Register a sink node: `consume_fn(reader_t& in)` reads and commits samples/tags from `in`.
@@ -577,6 +588,115 @@ public:
   }
 
 private:
+  // The node behind both add_stage() overloads. `tag_out(stage, j, produced)`
+  // returns the stage-output index that should carry a tag on stage-input
+  // index j, with `produced` outputs made so far; both counted from the node's
+  // first call, and mapped onto the channels' absolute offsets here.
+  template <typename InT, typename OutT, std::size_t InTagCap, std::size_t OutTagCap, typename StageT, typename TagOutFn>
+  auto add_stage_node(
+      std::string_view name,
+      typename channel_t<InT, InTagCap>::reader_t in,
+      typename channel_t<OutT, OutTagCap>::writer_t out,
+      StageT&& stage,
+      TagOutFn tag_out,
+      stage_options_t options) -> std::size_t
+  {
+    const std::size_t max_chunk_samples = options.max_chunk_samples > 0 ? options.max_chunk_samples : 1U;
+    const uint64_t in_origin = in.read_offset();
+    const uint64_t out_origin = out.write_offset();
+    return add_node(
+        name,
+        [in,
+         out,
+         st = std::forward<StageT>(stage),
+         tag_out,
+         max_chunk_samples,
+         in_origin,
+         out_origin,
+         produced = uint64_t{0},
+         last_tag = uint64_t{0}]() mutable noexcept -> work_status_e
+        {
+          if (out.is_closed())
+          {
+            return work_status_e::done;
+          }
+
+          const bool upstream_closed = in.is_closed();
+          auto r_span = in.read_span();
+          if (r_span.empty())
+          {
+            if (upstream_closed)
+            {
+              out.close();
+              return work_status_e::done;
+            }
+            return work_status_e::idle;
+          }
+
+          auto w_span = out.write_span();
+          if (w_span.empty())
+          {
+            return work_status_e::idle;
+          }
+
+          if (r_span.size() > max_chunk_samples)
+          {
+            r_span = r_span.first(max_chunk_samples);
+          }
+          if (w_span.size() > max_chunk_samples)
+          {
+            w_span = w_span.first(max_chunk_samples);
+          }
+
+          const pipe_io_t io = detail::invoke_stage<InT, OutT>(st, r_span, w_span);
+          if (io.consumed == 0 && io.produced == 0)
+          {
+            if (upstream_closed && in.read_span().size() <= r_span.size())
+            {
+              // Remaining fractional tail is smaller than one decimation/resampler block.
+              in.commit(r_span.size());
+              out.close();
+              return work_status_e::done;
+            }
+            return work_status_e::idle;
+          }
+          produced += io.produced;
+
+          if (io.consumed > 0)
+          {
+            std::array<stream_tag_t, 32> tag_buf{};
+            uint64_t cursor = 0;
+            std::size_t n_tags = 0;
+            do
+            {
+              n_tags = in.read_tags(io.consumed, tag_buf, cursor);
+              for (std::size_t k = 0; k < n_tags; ++k)
+              {
+                stream_tag_t fwd = tag_buf[k];
+                // Tags leave in input order; keep their output offsets in that
+                // order too, which pruning the output tag ring relies on.
+                last_tag = std::max(last_tag, tag_out(std::as_const(st), fwd.offset - in_origin, produced));
+                fwd.offset = out_origin + last_tag;
+                (void)out.push_tag(fwd);
+              }
+            } while (n_tags == tag_buf.size());
+            in.commit(io.consumed);
+          }
+
+          if (io.produced > 0)
+          {
+            out.commit(io.produced);
+          }
+
+          if (in.eof())
+          {
+            out.close();
+            return work_status_e::done;
+          }
+          return work_status_e::progressed;
+        });
+  }
+
   struct node_t
   {
     std::string name;

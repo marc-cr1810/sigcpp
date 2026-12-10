@@ -215,16 +215,10 @@ public:
   template <bool Enable = true>
   [[nodiscard]] constexpr auto output_position(sample_pos_t in) const noexcept -> sample_pos_t
   {
-    const sample_pos_t x0{static_cast<int64_t>(m_produced), 0.0};
-    const sample_pos_t p0 = input_position<Enable>(x0);
-    const double slope = input_position<Enable>(x0 + 1.0) - p0;
-    if (!(slope > 0.0))
-    {
-      return x0;
-    }
-    sample_pos_t x = x0 + (in - p0) / slope;
-    x = x + (in - input_position<Enable>(x)) / slope;
-    return x;
+    return detail::invert_input_position(
+        [this](sample_pos_t x) noexcept { return this->template input_position<Enable>(x); },
+        in,
+        sample_pos_t{static_cast<int64_t>(m_produced), 0.0});
   }
 
   // Input samples by which the chain's output trails what it represents, at

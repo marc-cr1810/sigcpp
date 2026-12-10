@@ -281,6 +281,51 @@ template <typename Stage>
   }
 }
 
+// The output position whose input position is `in`: the inverse of a stage's
+// (or chain's) input_position(), which moving a tag from an input sample to
+// the output that carries it needs. Linearized at `frontier`, an output index
+// the map has state for, then one correcting step: exact up to rounding for
+// fixed-ratio maps and close for the rest, whose spacing barely moves over a
+// step.
+template <typename InputPositionFn>
+[[nodiscard]] constexpr auto invert_input_position(
+    const InputPositionFn& input_position,
+    sample_pos_t in,
+    sample_pos_t frontier) noexcept -> sample_pos_t
+{
+  const sample_pos_t p0 = input_position(frontier);
+  const double slope = input_position(frontier + 1.0) - p0;
+  if (!(slope > 0.0))
+  {
+    return frontier;
+  }
+  sample_pos_t x = frontier + (in - p0) / slope;
+  x = x + (in - input_position(x)) / slope;
+  return x;
+}
+
+template <typename Stage>
+[[nodiscard]] constexpr auto stage_output_position(
+    const Stage& s,
+    sample_pos_t in,
+    sample_pos_t frontier) noexcept -> sample_pos_t
+{
+  return invert_input_position(
+      [&s](sample_pos_t x) noexcept { return stage_input_position(s, x); },
+      in,
+      frontier);
+}
+
+// The first whole output at or after output position `x`. Positions that miss
+// an integer by rounding alone (1e-9 of a sample) count as that integer, so an
+// output that represents an instant exactly is not skipped for a rounding
+// error.
+[[nodiscard]] constexpr auto first_output_at_or_after(sample_pos_t x) noexcept -> int64_t
+{
+  constexpr double ROUNDING = 1e-9;
+  return x.frac <= ROUNDING ? x.index : x.index + 1;
+}
+
 } // namespace detail
 
 namespace detail

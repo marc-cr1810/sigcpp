@@ -99,7 +99,7 @@ ring.commit_read(1024);
 * Keys (`tag_key_e`): `sample_rate_hz`, `center_freq_hz`, `rx_time_ns`, `tx_time_ns`, `gain_db`, `rssi_db`, `snr_db`, `cfo_hz`, `burst_start`, `burst_end`, `packet_len`, `frame_id`, `overflow_dropped`, `custom`.
 * Payloads: empty marker, `uint64_t`, `int64_t`, `double`, or inline 8-character `label8`.
 
-`sig::channel_t<T>` pairs `vm_ring_buffer_t<T>` with a lock-free sideband `tag_ring_t` and atomic EOF closure. `sig::flowgraph_t` wires sources, Layer 1/Layer 2 processing stages (with automatic `interp_l / decim_m` tag offset rescaling), and sinks for either:
+`sig::channel_t<T>` pairs `vm_ring_buffer_t<T>` with a lock-free sideband `tag_ring_t` and atomic EOF closure. `sig::flowgraph_t` wires sources, Layer 1/Layer 2 processing stages, and sinks for either:
 
 * `fg.run_until_done()` — deterministic single-threaded scheduling (reproducible unit testing), or
 * `fg.run_threaded()` / `fg.start()` / `fg.wait()` — one `std::jthread` per node with lock-free backpressure.
@@ -114,7 +114,7 @@ fg.add_source<std::complex<float>, 512>("src", ch_in.writer(), [&](auto& w) noex
 });
 
 fg.add_stage<std::complex<float>, std::complex<float>, 512, 512>(
-    "ddc", ch_in.reader(), ch_out.writer(), std::move(ddc_stage), /*interp_l=*/1, /*decim_m=*/4);
+    "ddc", ch_in.reader(), ch_out.writer(), std::move(ddc_stage));
 
 fg.add_sink<std::complex<float>, 512>("sink", ch_out.reader(), [&](auto& r) noexcept {
   // read r.read_tags(...) and r.read_span(), then r.commit(...)
@@ -122,6 +122,18 @@ fg.add_sink<std::complex<float>, 512>("sink", ch_out.reader(), [&](auto& r) noex
 
 fg.run_threaded();
 ```
+
+**Tags follow the samples they mark.** `add_stage` moves each tag with the stage's own sample positions (see *Sample positions through rate changes* above): a tag on input sample `j` lands on the first output that represents an instant at or after `j`, with every filter's delay taken out, through decimators, interpolators, resamplers and symbol syncs, and however the runtime happens to chunk the stream. A tag therefore never arrives before the event it marks and trails it by less than one output. A tag on the last group delay's worth of input, whose output the stage never produces before the stream ends, is dropped along with that input. Positions count from the stage's last reset, so give each node a fresh stage.
+
+A custom stage that changes the rate without providing `input_position()` is a compile-time error here, as it is for `chain.input_position()`. Either give it `input_position()` (and `group_delay()`, if it delays), or state its ratio, which places tags by `j * interp / decim` and ignores any delay:
+
+```cpp
+fg.add_stage<cf, cf, 512, 512>("mine", in, out, my_decimator, sig::tag_rate_t{.interp = 1, .decim = 2});
+```
+
+A stage that does report positions does not accept a `tag_rate_t`, so each stage has exactly one way its tags move. Per-node settings go in `sig::stage_options_t` (`.max_chunk_samples`, default 16384).
+
+Readers can pick up any number of tags in a window by passing a cursor to `read_tags(window, buf, cursor)` and calling again while a call fills `buf`.
 
 ---
 

@@ -207,16 +207,22 @@ struct stream_tag_t
 static_assert(std::is_trivially_copyable_v<stream_tag_t>, "stream_tag_t must be trivially copyable");
 static_assert(sizeof(stream_tag_t) == 24, "stream_tag_t expected to pack cleanly into 24 bytes");
 
-// Rescale a stream tag's sample offset across an L / M rate-changing stage.
+// Carry a tag's sample offset across a stage making `interp_l` outputs for
+// every `decim_m` inputs: onto the first output whose nominal instant,
+// offset * decim_m / interp_l, is at or after the tag's, so it never lands
+// early. This knows nothing of the stage's delay; flowgraph_t::add_stage()
+// uses the stage's own input_position() instead wherever it has one.
 [[nodiscard]] constexpr auto scale_tag_offset(
     stream_tag_t tag,
     std::size_t interp_l,
     std::size_t decim_m) noexcept -> stream_tag_t
 {
-  if (decim_m > 0)
-  {
-    tag.offset = (tag.offset * static_cast<uint64_t>(interp_l)) / static_cast<uint64_t>(decim_m);
-  }
+  const uint64_t interp = interp_l > 0 ? interp_l : 1U;
+  const uint64_t decim = decim_m > 0 ? decim_m : 1U;
+  // ceil(offset * interp / decim) without forming the product.
+  const uint64_t whole = tag.offset / decim;
+  const uint64_t rest = tag.offset % decim;
+  tag.offset = whole * interp + (rest * interp + decim - 1) / decim;
   return tag;
 }
 
@@ -268,6 +274,20 @@ public:
       uint64_t end_offset,
       std::span<stream_tag_t> out) const noexcept -> std::size_t
   {
+    uint64_t cursor = 0;
+    return query_range(start_offset, end_offset, out, cursor);
+  }
+
+  // As above, resuming the scan at `cursor` and leaving it just past the last
+  // slot examined. Start it at 0; while a call fills `out`, call again with the
+  // same cursor for the rest, so a window holding more tags than `out` has
+  // room for loses none.
+  [[nodiscard]] auto query_range(
+      uint64_t start_offset,
+      uint64_t end_offset,
+      std::span<stream_tag_t> out,
+      uint64_t& cursor) const noexcept -> std::size_t
+  {
     if (out.empty() || end_offset <= start_offset)
     {
       return 0;
@@ -277,7 +297,8 @@ public:
     const uint64_t w = m_write_idx.load(std::memory_order_acquire);
 
     std::size_t found = 0;
-    for (uint64_t idx = t; idx < w && found < out.size(); ++idx)
+    uint64_t idx = std::max(cursor, t);
+    for (; idx < w && found < out.size(); ++idx)
     {
       const stream_tag_t tag = m_slots[static_cast<std::size_t>(idx & MASK)];
       if (tag.offset >= start_offset && tag.offset < end_offset)
@@ -285,6 +306,7 @@ public:
         out[found++] = tag;
       }
     }
+    cursor = idx;
     return found;
   }
 

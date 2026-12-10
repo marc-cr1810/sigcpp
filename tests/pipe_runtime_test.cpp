@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include "sig/filter.hpp"
@@ -274,7 +275,7 @@ TEST_CASE("Double-mapped vm_ring_buffer_t provides contiguous wrap-around spans 
   }
 }
 
-TEST_CASE("flowgraph_t executes multi-threaded and deterministic pipelines with rescaled stream tags", "[runtime][flowgraph][tags]")
+TEST_CASE("flowgraph_t executes multi-threaded and deterministic pipelines with position-mapped stream tags", "[runtime][flowgraph][tags]")
 {
   constexpr std::size_t NUM_IN = 12000;
   constexpr std::size_t DECIM = 3;
@@ -326,9 +327,7 @@ TEST_CASE("flowgraph_t executes multi-threaded and deterministic pipelines with 
       "ddc",
       ch_in.reader(),
       ch_out.writer(),
-      std::move(dsp),
-      /*interp_l=*/1,
-      /*decim_m=*/DECIM);
+      std::move(dsp));
 
   std::size_t recv_count = 0;
   std::vector<stream_tag_t> seen_tags;
@@ -361,16 +360,331 @@ TEST_CASE("flowgraph_t executes multi-threaded and deterministic pipelines with 
 
   REQUIRE(recv_count == NUM_IN / DECIM);
   REQUIRE(seen_tags.size() == 3U);
-  REQUIRE(seen_tags[0].offset == 0ULL);
+  // Each tag lands on the first output representing its input sample: the
+  // decimator's 12-sample filter delay taken out, so input j is output
+  // ceil((j + 12) / 3).
+  REQUIRE(seen_tags[0].offset == 4ULL);
   REQUIRE(seen_tags[0].key == tag_key_e::center_freq_hz);
   REQUIRE_THAT(seen_tags[0].value.f64, WithinAbs(915.0e6, 1.0));
-  REQUIRE(seen_tags[1].offset == 600ULL / DECIM);
+  REQUIRE(seen_tags[1].offset == 204ULL);
   REQUIRE(seen_tags[1].key == tag_key_e::burst_start);
   REQUIRE(seen_tags[1].user_id == 77U);
-  REQUIRE(seen_tags[2].offset == 9000ULL / DECIM);
+  REQUIRE(seen_tags[2].offset == 3004ULL);
   REQUIRE(seen_tags[2].label_view() == "PKT_001");
 
   steady_mean /= static_cast<float>(recv_count - 500);
   REQUIRE_THAT(steady_mean.real(), WithinAbs(1.0f, 1e-2f));
   REQUIRE_THAT(steady_mean.imag(), WithinAbs(0.0f, 1e-2f));
+}
+
+namespace
+{
+
+// Square wave that flips at each of `edges`, with a burst_start tag (user_id =
+// edge number) on the first sample of each new level, pushed through `stage`
+// in a flowgraph. Returns the stage's output and the tags as they arrived.
+struct edge_run_t
+{
+  std::vector<std::complex<float>> out;
+  std::vector<stream_tag_t> tags;
+};
+
+template <typename StageT, typename... RateArg>
+auto run_edges(StageT stage, const std::vector<uint64_t>& edges, std::size_t num_in, stage_options_t options, RateArg... rate)
+    -> edge_run_t
+{
+  channel_t<std::complex<float>> ch_in(4096);
+  channel_t<std::complex<float>> ch_out(4096);
+  flowgraph_t fg;
+  edge_run_t run;
+  std::size_t sent = 0;
+  std::size_t next_edge = 0;
+  float level = 0.0f;
+
+  fg.add_source<std::complex<float>, 512>(
+      "edges",
+      ch_in.writer(),
+      [&](auto& w) noexcept -> bool
+      {
+        if (sent >= num_in)
+        {
+          return false;
+        }
+        auto span = w.write_span();
+        const std::size_t n = std::min<std::size_t>({span.size(), num_in - sent, 997U});
+        for (std::size_t i = 0; i < n; ++i)
+        {
+          if (next_edge < edges.size() && sent + i == edges[next_edge])
+          {
+            (void)w.push_tag(stream_tag_t::make_marker(edges[next_edge], tag_key_e::burst_start, static_cast<uint32_t>(next_edge)));
+            level = 1.0f - level;
+            ++next_edge;
+          }
+          span[i] = {level, 0.0f};
+        }
+        w.commit(n);
+        sent += n;
+        return true;
+      });
+
+  fg.add_stage<std::complex<float>, std::complex<float>, 512, 512>(
+      "stage", ch_in.reader(), ch_out.writer(), std::move(stage), rate..., options);
+
+  fg.add_sink<std::complex<float>, 512>(
+      "sink",
+      ch_out.reader(),
+      [&](auto& r) noexcept
+      {
+        const auto span = r.read_span();
+        std::array<stream_tag_t, 8> buf{};
+        uint64_t cursor = 0;
+        std::size_t nt = 0;
+        do
+        {
+          nt = r.read_tags(span.size(), buf, cursor);
+          run.tags.insert(run.tags.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(nt));
+        } while (nt == buf.size());
+        run.out.insert(run.out.end(), span.begin(), span.end());
+        r.commit(span.size());
+      });
+
+  REQUIRE(fg.run_until_done());
+  return run;
+}
+
+auto make_edges() -> std::vector<uint64_t>
+{
+  // 60 edges, unevenly spaced so they fall at every phase of every ratio.
+  std::vector<uint64_t> edges;
+  for (uint64_t i = 0; i < 60; ++i)
+  {
+    edges.push_back(700 + i * 613 + (i * i) % 17);
+  }
+  return edges;
+}
+
+// Every edge's tag arrived, in order, on the output the closed form says:
+// the first one at or after the edge, for a stage whose output k represents
+// input instant k * decim / interp - delay. And the signal agrees: a step on
+// sample T crosses half-way at T - 1/2, so the tagged output is past the
+// crossing and the first output certainly before it (more than half an input
+// sample earlier than T, after allowing a whole output for where the tagged one
+// sits) is not.
+auto check_fixed_ratio(const edge_run_t& run, const std::vector<uint64_t>& edges, double interp, double decim, double delay) -> void
+{
+  REQUIRE(run.tags.size() == edges.size());
+  for (std::size_t i = 0; i < edges.size(); ++i)
+  {
+    const stream_tag_t& tag = run.tags[i];
+    REQUIRE(tag.key == tag_key_e::burst_start);
+    REQUIRE(tag.user_id == i);
+    const double at = (static_cast<double>(edges[i]) + delay) * interp / decim;
+    const auto expect = static_cast<uint64_t>(std::ceil(at - 1e-9));
+    REQUIRE(tag.offset == expect);
+    REQUIRE(tag.offset < run.out.size());
+    const bool rising = (i % 2) == 0;
+    const float here = run.out[tag.offset].real();
+    CHECK((rising ? here > 0.5f : here < 0.5f));
+    const auto back = static_cast<uint64_t>(std::floor(1.0 + 0.5 * interp / decim)) + 1U;
+    if (tag.offset >= back)
+    {
+      const float before = run.out[tag.offset - back].real();
+      CHECK((rising ? before < 0.5f : before > 0.5f));
+    }
+  }
+}
+
+} // namespace
+
+TEST_CASE("flowgraph_t puts each tag on the output that represents its input sample", "[runtime][flowgraph][tags][position]")
+{
+  constexpr std::size_t NUM_IN = 40000;
+  const std::vector<uint64_t> edges = make_edges();
+  constexpr auto T33 = design_fir_lowpass<float, 33>(0.1, window_e::blackman_harris_4);
+  constexpr auto P47 = design_fir_lowpass<float, 47>(0.14, window_e::blackman_harris_4);
+
+  // Default chunks put more than 32 tags in one call; 7-sample chunks cut every
+  // decimator cycle at every phase.
+  const std::size_t chunk = GENERATE(std::size_t{16384}, std::size_t{7});
+  const stage_options_t options{.max_chunk_samples = chunk};
+  CAPTURE(chunk);
+  {
+
+    SECTION("fir_t")
+    {
+      const auto run = run_edges(fir_t<std::complex<float>, float, 33>(T33), edges, NUM_IN, options);
+      check_fixed_ratio(run, edges, 1.0, 1.0, 16.0);
+    }
+    SECTION("fir_decimator_t by 4")
+    {
+      const auto run = run_edges(fir_decimator_t<std::complex<float>, float, 33>(T33, 4), edges, NUM_IN, options);
+      check_fixed_ratio(run, edges, 1.0, 4.0, 16.0);
+    }
+    SECTION("fir_interpolator_t by 3")
+    {
+      const auto run =
+          run_edges(fir_interpolator_t<std::complex<float>, float>(std::span<const float>(P47), 3), edges, NUM_IN, options);
+      check_fixed_ratio(run, edges, 3.0, 1.0, 23.0 / 3.0);
+    }
+    SECTION("polyphase_resampler_t 3/4")
+    {
+      polyphase_resampler_t<std::complex<float>, float> rs(3, 4);
+      const double delay = rs.group_delay();
+      const auto run = run_edges(std::move(rs), edges, NUM_IN, options);
+      check_fixed_ratio(run, edges, 3.0, 4.0, delay);
+    }
+    SECTION("decimator | interpolator chain")
+    {
+      fir_decimator_t<std::complex<float>, float, 33> dec(T33, 4);
+      fir_interpolator_t<std::complex<float>, float> itp(std::span<const float>(P47), 3);
+      // Delay at the chain's input rate: 16, plus 23/3 interpolator-input
+      // samples of 4 inputs each.
+      const auto run = run_edges(dec | itp, edges, NUM_IN, options);
+      check_fixed_ratio(run, edges, 3.0, 4.0, 16.0 + (23.0 / 3.0) * 4.0);
+    }
+    SECTION("arbitrary_resampler_t")
+    {
+      // No closed form: the tag must still sit on the first output past the
+      // edge's crossing, with the output two input samples earlier before it.
+      constexpr double RATE = 0.7317;
+      const auto run = run_edges(arbitrary_resampler_t<std::complex<float>, float>(RATE), edges, NUM_IN, options);
+      REQUIRE(run.tags.size() == edges.size());
+      for (std::size_t i = 0; i < edges.size(); ++i)
+      {
+        const stream_tag_t& tag = run.tags[i];
+        REQUIRE(tag.user_id == i);
+        REQUIRE(tag.offset < run.out.size());
+        const auto expect = static_cast<uint64_t>(std::ceil(static_cast<double>(edges[i]) * RATE));
+        const uint64_t slack = static_cast<uint64_t>(std::ceil(16.0 * RATE)) + 2U;
+        REQUIRE(tag.offset >= expect);
+        REQUIRE(tag.offset <= expect + slack);
+        const bool rising = (i % 2) == 0;
+        const float here = run.out[tag.offset].real();
+        const float before = run.out[tag.offset - 2].real();
+        CHECK((rising ? here > 0.5f : here < 0.5f));
+        CHECK((rising ? before < 0.5f : before > 0.5f));
+      }
+    }
+  }
+}
+
+namespace
+{
+
+// A decimate-by-2 stage that does not report positions.
+struct keep_even_t
+{
+  auto process(std::span<const std::complex<float>> in, std::span<std::complex<float>> out) noexcept -> pipe_io_t
+  {
+    std::size_t c = 0;
+    std::size_t p = 0;
+    for (; c < in.size() && p < out.size(); ++c)
+    {
+      if ((m_seen++ % 2) == 0)
+      {
+        out[p++] = in[c];
+      }
+    }
+    return {c, p};
+  }
+  uint64_t m_seen = 0;
+};
+
+} // namespace
+
+TEST_CASE("flowgraph_t carries tags by an explicit ratio for stages without positions", "[runtime][flowgraph][tags]")
+{
+  STATIC_REQUIRE_FALSE(position_ready_stage_c<keep_even_t>);
+  const std::vector<uint64_t> edges = make_edges();
+  const std::size_t chunk = GENERATE(std::size_t{16384}, std::size_t{7});
+  CAPTURE(chunk);
+  {
+    const auto run = run_edges(keep_even_t{}, edges, 40000, stage_options_t{.max_chunk_samples = chunk}, tag_rate_t{1, 2});
+    REQUIRE(run.out.size() == 20000U);
+    check_fixed_ratio(run, edges, 1.0, 2.0, 0.0);
+  }
+}
+
+TEST_CASE("flowgraph_t forwards every tag when one call holds more than its tag buffer", "[runtime][flowgraph][tags]")
+{
+  constexpr std::size_t NUM_IN = 4000;
+  constexpr std::size_t EVERY = 10;
+  constexpr auto T33 = design_fir_lowpass<float, 33>(0.1, window_e::blackman_harris_4);
+
+  channel_t<std::complex<float>> ch_in(8192);
+  channel_t<std::complex<float>> ch_out(8192);
+  flowgraph_t fg;
+  bool written = false;
+  fg.add_source<std::complex<float>, 512>(
+      "dense",
+      ch_in.writer(),
+      [&](auto& w) noexcept -> bool
+      {
+        if (written)
+        {
+          return false;
+        }
+        auto span = w.write_span();
+        if (span.size() < NUM_IN)
+        {
+          return true;
+        }
+        for (std::size_t i = 0; i < NUM_IN; ++i)
+        {
+          span[i] = {1.0f, 0.0f};
+          if (i % EVERY == 0)
+          {
+            (void)w.push_tag(stream_tag_t::make_marker(i, tag_key_e::frame_id, static_cast<uint32_t>(i / EVERY)));
+          }
+        }
+        w.commit(NUM_IN);
+        written = true;
+        return true;
+      });
+  fg.add_stage<std::complex<float>, std::complex<float>, 512, 512>(
+      "fir", ch_in.reader(), ch_out.writer(), fir_t<std::complex<float>, float, 33>(T33));
+
+  std::vector<stream_tag_t> seen;
+  std::size_t got = 0;
+  fg.add_sink<std::complex<float>, 512>(
+      "sink",
+      ch_out.reader(),
+      [&](auto& r) noexcept
+      {
+        const auto span = r.read_span();
+        std::array<stream_tag_t, 512> buf{};
+        const std::size_t nt = r.read_tags(span.size(), buf);
+        seen.insert(seen.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(nt));
+        got += span.size();
+        r.commit(span.size());
+      });
+  REQUIRE(fg.run_until_done());
+
+  REQUIRE(got == NUM_IN);
+  // Tags on the last 16 inputs ride on outputs the filter has not produced
+  // when the stream ends, and go with them.
+  REQUIRE(seen.size() == (NUM_IN - 16 + EVERY - 1) / EVERY);
+  for (std::size_t k = 0; k < seen.size(); ++k)
+  {
+    REQUIRE(seen[k].user_id == k);
+    REQUIRE(seen[k].offset == k * EVERY + 16);
+  }
+}
+
+TEST_CASE("scale_tag_offset rounds onto the first output at or after the tag", "[runtime][tags]")
+{
+  const auto at = [](uint64_t off, std::size_t l, std::size_t m)
+  {
+    return scale_tag_offset(stream_tag_t::make_marker(off, tag_key_e::frame_id), l, m).offset;
+  };
+  STATIC_REQUIRE(scale_tag_offset(stream_tag_t::make_marker(7, tag_key_e::frame_id), 1, 2).offset == 4U);
+  REQUIRE(at(0, 1, 4) == 0U);
+  REQUIRE(at(1, 1, 4) == 1U);
+  REQUIRE(at(4, 1, 4) == 1U);
+  REQUIRE(at(5, 3, 4) == 4U); // 15 / 4 = 3.75
+  REQUIRE(at(4, 3, 4) == 3U);
+  REQUIRE(at(9, 2, 1) == 18U);
+  // No overflow where offset * interp would wrap.
+  constexpr uint64_t BIG = uint64_t{1} << 62;
+  REQUIRE(at(BIG + 1, 3, 4) == BIG / 4 * 3 + 1U);
 }
