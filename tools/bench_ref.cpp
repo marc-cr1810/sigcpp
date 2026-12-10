@@ -283,11 +283,22 @@ auto bench_resampler() -> void
   // the msresamp column would say sigcpp is slow when what it really shows is
   // that sigcpp has no fixed-ratio path.
   std::printf("\nArbitrary-ratio resampler, complex float, microseconds for 65536 input samples\n");
-  std::printf("%-10s %10s %10s %10s %9s %9s\n", "ratio", "sigcpp", "liq-resamp", "liq-msres", "vs resamp", "vs msres");
-  std::printf("%s\n", std::string(64, '-').c_str());
+  std::printf("%-10s %10s %10s %10s %10s %9s %9s\n", "ratio", "sig-arb", "sig-fixed", "liq-resamp", "liq-msres",
+              "vs resamp", "vs msres");
+  std::printf("%s\n", std::string(76, '-').c_str());
 
   constexpr std::size_t IN_LEN = 65536;
-  for (const float rate : {0.5F, 1.0F / 3.0F, 1.5F, 2.0F, 1.2345F})
+  // Each rate carries the L/M it really is, so the fixed-ratio classes can be
+  // measured on it. 1.2345 has no small rational form, which is exactly when
+  // arbitrary_resampler_t is the right tool and the fixed-ratio column is blank.
+  struct ratio_t
+  {
+    float rate;
+    std::size_t l;
+    std::size_t m;
+  };
+  for (const auto [rate, rl, rm] : {ratio_t{0.5F, 1, 2}, ratio_t{1.0F / 3.0F, 1, 3}, ratio_t{1.5F, 3, 2},
+                                    ratio_t{2.0F, 2, 1}, ratio_t{1.2345F, 0, 0}})
   {
     aligned_buffer_t<std::complex<float>> in(IN_LEN);
     prng_t rng(23);
@@ -317,6 +328,32 @@ auto bench_resampler() -> void
       lin[i] = {in[i].real(), in[i].imag()};
     }
 
+    // The fixed-ratio classes. polyphase_resampler_t evaluates one arm dot per
+    // output where the arbitrary resampler evaluates two, blending adjacent
+    // arms so set_rate stays smooth; halfband_interpolator_t goes further at
+    // ratio 2, where one of the two arms is a scaled delay. Choosing the right
+    // one of these is the difference the earlier single-column table hid.
+    double t_fixed = 0.0;
+    if (rl != 0)
+    {
+      if (rl == 2 && rm == 1)
+      {
+        halfband_interpolator_t<std::complex<float>> hbi;
+        if (hbi.configure(16, STOPBAND_DB))
+        {
+          t_fixed = best_us([&] { hbi.reset(); (void)hbi.process(in.span(), out.span()); }, IN_LEN);
+        }
+      }
+      else
+      {
+        polyphase_resampler_t<std::complex<float>> pp;
+        if (pp.configure(rl, rm, 16, STOPBAND_DB))
+        {
+          t_fixed = best_us([&] { pp.reset(); (void)pp.process(in.span(), out.span()); }, IN_LEN);
+        }
+      }
+    }
+
     // Matched to sigcpp: 64 arms, and a semi-length of 8 symbols gives
     // 2*8*64+1 = 1025 prototype taps against sigcpp's 16 * 64 = 1024.
     resamp_crcf ar = resamp_crcf_create(rate, 8, 0.45F * std::min(1.0F, rate),
@@ -334,8 +371,19 @@ auto bench_resampler() -> void
         IN_LEN);
     msresamp_crcf_destroy(ms);
 
-    std::printf("%-10.4f %10.2f %10.2f %10.2f %8.2fx %8.2fx\n", static_cast<double>(rate), t_sig, t_ar,
-                t_liq, t_ar / t_sig, t_liq / t_sig);
+    // The ratios compare liquid against whichever sigcpp class suits the rate,
+    // which is the only comparison that says anything about the libraries.
+    const double best_sig = t_fixed > 0.0 ? t_fixed : t_sig;
+    if (t_fixed > 0.0)
+    {
+      std::printf("%-10.4f %10.2f %10.2f %10.2f %10.2f %8.2fx %8.2fx\n", static_cast<double>(rate), t_sig, t_fixed,
+                  t_ar, t_liq, t_ar / best_sig, t_liq / best_sig);
+    }
+    else
+    {
+      std::printf("%-10.4f %10.2f %10s %10.2f %10.2f %8.2fx %8.2fx\n", static_cast<double>(rate), t_sig, "-", t_ar,
+                  t_liq, t_ar / best_sig, t_liq / best_sig);
+    }
   }
 #else
   std::printf("\n  (liquid-dsp not found: install libliquid-dev for the resampler comparison)\n");

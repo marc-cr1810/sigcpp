@@ -288,3 +288,140 @@ TEST_CASE("Butterworth, Chebyshev I/II, RBJ biquads, and dc_blocker_t meet exact
     REQUIRE(std::abs(out.imag()) < 1e-3f);
   }
 }
+
+TEST_CASE("Halfband interpolation equals the general polyphase it specialises", "[filter][resampler][halfband]")
+{
+  // The halfband class exists only to be a faster way of computing exactly what
+  // polyphase_resampler_t(2, 1) computes with the same prototype. That makes it
+  // checkable against the thing it replaces rather than against a tolerance
+  // chosen to fit: a wrong arm assignment, a wrong delay slot or a missing
+  // factor of two all show up as disagreement, where an end-to-end spectral
+  // check would mostly still look like a lowpass.
+  constexpr std::size_t IN_LEN = 4096;
+
+  for (const std::size_t half_taps : {4u, 6u, 8u, 16u, 32u})
+  {
+    aligned_buffer_t<float> proto(2 * half_taps - 1);
+    const double beta = kaiser_beta(60.0);
+    REQUIRE(fill_fir_lowpass<float>(proto.span(), 0.25, window_e::kaiser, beta, true));
+
+    // The property the whole optimisation rests on: at a cutoff of exactly
+    // 0.25, every even non-zero offset from the centre is a null.
+    const std::size_t centre = half_taps - 1;
+    for (std::size_t off = 2; off <= centre; off += 2)
+    {
+      INFO("half_taps=" << half_taps << " offset=" << off);
+      REQUIRE_THAT(proto[centre - off], WithinAbs(0.0f, 1e-7f));
+      REQUIRE_THAT(proto[centre + off], WithinAbs(0.0f, 1e-7f));
+    }
+
+    halfband_interpolator_t<std::complex<float>> hb;
+    REQUIRE(hb.configure(std::span<const float>(proto.span())));
+    REQUIRE(hb.valid());
+    REQUIRE(hb.taps_per_arm() == half_taps);
+
+    polyphase_resampler_t<std::complex<float>> pr;
+    REQUIRE(pr.configure(2, 1, std::span<const float>(proto.span()), true));
+
+    aligned_buffer_t<std::complex<float>> in(IN_LEN);
+    std::mt19937 rng(0x4B17u + static_cast<unsigned>(half_taps));
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    for (std::size_t i = 0; i < IN_LEN; ++i)
+    {
+      in[i] = {dist(rng), dist(rng)};
+    }
+
+    aligned_buffer_t<std::complex<float>> a(2 * IN_LEN);
+    aligned_buffer_t<std::complex<float>> b(2 * IN_LEN);
+    const auto ra = hb.process(in.span(), a.span());
+    const auto rb = pr.process(in.span(), b.span());
+    REQUIRE(ra.consumed == IN_LEN);
+    REQUIRE(ra.produced == 2 * IN_LEN);
+    REQUIRE(rb.produced == ra.produced);
+    for (std::size_t i = 0; i < ra.produced; ++i)
+    {
+      INFO("half_taps=" << half_taps << " i=" << i);
+      REQUIRE_THAT(a[i].real(), WithinAbs(b[i].real(), 1e-6f));
+      REQUIRE_THAT(a[i].imag(), WithinAbs(b[i].imag(), 1e-6f));
+    }
+
+    // In steady state the free arm is a scaled delay, so every odd output is an
+    // input sample scaled by twice the centre tap. Stating it this way is what
+    // catches an off-by-one in the delay slot, which the comparison above would
+    // also catch but not localise.
+    const float g = 2.0f * proto[centre];
+    for (std::size_t n = half_taps; n < IN_LEN; ++n)
+    {
+      INFO("half_taps=" << half_taps << " n=" << n);
+      REQUIRE_THAT(a[2 * n + 1].real(), WithinAbs(g * in[n - (half_taps / 2 - 1)].real(), 1e-6f));
+    }
+  }
+
+  SECTION("streaming in uneven chunks matches one pass, and a split pair resumes")
+  {
+    aligned_buffer_t<float> proto(31);
+    REQUIRE(fill_fir_lowpass<float>(proto.span(), 0.25, window_e::kaiser, kaiser_beta(60.0), true));
+    halfband_interpolator_t<std::complex<float>> one;
+    halfband_interpolator_t<std::complex<float>> many;
+    REQUIRE(one.configure(std::span<const float>(proto.span())));
+    REQUIRE(many.configure(std::span<const float>(proto.span())));
+
+    aligned_buffer_t<std::complex<float>> in(1024);
+    std::mt19937 rng(0x99u);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    for (std::size_t i = 0; i < in.size(); ++i)
+    {
+      in[i] = {dist(rng), dist(rng)};
+    }
+    aligned_buffer_t<std::complex<float>> ref(2048);
+    aligned_buffer_t<std::complex<float>> inc(2048);
+    REQUIRE(one.process(in.span(), ref.span()).produced == 2048);
+
+    // Odd output chunk sizes split a pair across calls on purpose.
+    std::size_t ci = 0;
+    std::size_t co = 0;
+    for (const std::size_t chunk : {1u, 7u, 3u, 64u, 5u})
+    {
+      while (ci < in.size() && co < inc.size())
+      {
+        const std::size_t ni = std::min(chunk, in.size() - ci);
+        const std::size_t no = std::min(chunk, inc.size() - co);
+        const auto r = many.process(in.span().subspan(ci, ni), inc.span().subspan(co, no));
+        if (r.consumed == 0 && r.produced == 0)
+        {
+          break;
+        }
+        ci += r.consumed;
+        co += r.produced;
+      }
+    }
+    // The free arm needs no input, so the second output of a pair can still be
+    // drained after the last sample has been consumed.
+    if (co < inc.size())
+    {
+      const auto r = many.process({}, inc.span().subspan(co));
+      REQUIRE(r.consumed == 0);
+      REQUIRE(r.produced == 1);
+      co += r.produced;
+    }
+    REQUIRE(co == 2048);
+    for (std::size_t i = 0; i < 2048; ++i)
+    {
+      INFO("i=" << i);
+      REQUIRE_THAT(inc[i].real(), WithinAbs(ref[i].real(), 1e-6f));
+      REQUIRE_THAT(inc[i].imag(), WithinAbs(ref[i].imag(), 1e-6f));
+    }
+  }
+
+  SECTION("argument checking")
+  {
+    halfband_interpolator_t<std::complex<float>> hb;
+    REQUIRE_FALSE(hb.configure(2));   // below the minimum arm length
+    REQUIRE_FALSE(hb.configure(7));   // odd arm length has no halfband prototype
+    REQUIRE(hb.configure(8));
+    aligned_buffer_t<float> bad(30);  // 4N-1 only
+    REQUIRE_FALSE(hb.configure(std::span<const float>(bad.span())));
+    aligned_buffer_t<float> tiny(3);
+    REQUIRE_FALSE(hb.configure(std::span<const float>(tiny.span())));
+  }
+}

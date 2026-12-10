@@ -208,6 +208,154 @@ private:
   bool m_valid = false;
 };
 
+// Halfband interpolate-by-2.
+//
+// A general L=2 polyphase resampler evaluates one arm dot product per output
+// sample, which is already the right structure -- but a halfband prototype
+// makes one of those two arms free. Designed at a cutoff of exactly 0.25, the
+// windowed sinc is sinc(0.5 * m) at offset m from the centre, which vanishes at
+// every even non-zero offset. So one polyphase arm holds a single non-zero tap
+// and is a scaled delay, and the other holds all the work. Per pair of outputs
+// that is one dot product instead of two.
+//
+// This is where `polyphase_resampler_t` lost to liquid's multi-stage resampler
+// at rate 2.0 (3230 us against 2827 for 65536 samples): liquid cascades
+// halfband stages there, and a general rational resampler cannot match that
+// however well its arms are written. Decimation needed no such path -- at rate
+// 0.5 the general resampler was already 1.46x ahead.
+//
+// Only the ratio 2 is specialised, deliberately. The whole saving comes from
+// the even-offset taps being zero, which is a property of the halfband design
+// and not of rational resampling in general.
+template <sample_c SampleT, real_sample_c TapT = real_of_t<SampleT>>
+class halfband_interpolator_t
+{
+public:
+  halfband_interpolator_t() noexcept = default;
+
+  explicit halfband_interpolator_t(std::size_t half_taps, double stopband_atten_db = 80.0) noexcept
+  {
+    (void)configure(half_taps, stopband_atten_db);
+  }
+
+  // `half_taps` is the number of non-zero taps in the working arm, and must be
+  // even; the prototype is 2 * half_taps - 1 long, the 4N-1 a halfband needs.
+  [[nodiscard]] auto configure(std::size_t half_taps = 16, double stopband_atten_db = 80.0) noexcept
+      -> result_t<void>
+      requires real_sample_c<TapT>
+  {
+    m_valid = false;
+    if (half_taps < 4 || (half_taps % 2) != 0)
+    {
+      return std::unexpected(error_e::invalid_argument);
+    }
+    if (!m_proto.resize(2 * half_taps - 1, TapT{}))
+    {
+      return std::unexpected(error_e::out_of_memory);
+    }
+    const double beta = kaiser_beta(stopband_atten_db);
+    if (const auto r = fill_fir_lowpass<TapT>(m_proto.span(), 0.25, window_e::kaiser, beta, true); !r)
+    {
+      return r;
+    }
+    return configure(std::span<const TapT>(m_proto.span()));
+  }
+
+  // Configure from an explicit prototype, whose length must be 4N-1. Taps at
+  // even offsets from the centre are not checked for being zero: a prototype
+  // that is not halfband will simply have them ignored, which is why the
+  // designing overload above is the one to prefer.
+  [[nodiscard]] auto configure(std::span<const TapT> prototype) noexcept -> result_t<void>
+  {
+    m_valid = false;
+    const std::size_t len = prototype.size();
+    if (len < 7 || (len % 4) != 3)
+    {
+      return std::unexpected(error_e::invalid_argument);
+    }
+    const std::size_t w = (len + 1) / 2;
+    if (!m_even_rev.resize(w, TapT{}) || !m_delay.configure(w))
+    {
+      return std::unexpected(error_e::out_of_memory);
+    }
+    // Reversed, so eval_fir_dot's chronological window lines up: the dot wants
+    // tap i against x[n - i], and window()[j] holds x[n - (w - 1 - j)].
+    for (std::size_t i = 0; i < w; ++i)
+    {
+      m_even_rev[w - 1 - i] = static_cast<TapT>(2) * prototype[2 * i];
+    }
+    m_center = static_cast<TapT>(2) * prototype[w - 1];
+    m_center_slot = w / 2;
+    m_delay.reset();
+    m_phase = 0;
+    m_valid = true;
+    return {};
+  }
+
+  auto reset() noexcept -> void
+  {
+    m_delay.reset();
+    m_phase = 0;
+  }
+
+  [[nodiscard]] auto valid() const noexcept -> bool
+  {
+    return m_valid;
+  }
+
+  [[nodiscard]] auto taps_per_arm() const noexcept -> std::size_t
+  {
+    return m_even_rev.size();
+  }
+
+  struct resample_count_t
+  {
+    std::size_t consumed = 0;
+    std::size_t produced = 0;
+  };
+
+  // Two outputs per input. Returns {inputs consumed, outputs produced}; stops on
+  // whichever side runs out, and a pair split across calls resumes correctly.
+  auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> resample_count_t
+  {
+    if (!m_valid)
+    {
+      return {0, 0};
+    }
+    std::size_t in_idx = 0;
+    std::size_t out_idx = 0;
+    while (out_idx < out.size())
+    {
+      if (m_phase == 0)
+      {
+        if (in_idx >= in.size())
+        {
+          break;
+        }
+        m_delay.push(in[in_idx++]);
+        out[out_idx++] = detail::eval_fir_dot<SampleT, TapT>(m_delay.window(), m_even_rev.span());
+        m_phase = 1;
+      }
+      else
+      {
+        // The free arm: one tap, so a scaled read of the delay line.
+        out[out_idx++] = m_delay.window()[m_center_slot] * m_center;
+        m_phase = 0;
+      }
+    }
+    return {in_idx, out_idx};
+  }
+
+private:
+  aligned_buffer_t<TapT> m_proto;
+  aligned_buffer_t<TapT> m_even_rev;
+  mirrored_delay_t<SampleT, std::dynamic_extent> m_delay;
+  TapT m_center{};
+  std::size_t m_center_slot = 0;
+  unsigned m_phase = 0;
+  bool m_valid = false;
+};
+
 // Continuous arbitrary-rate polyphase resampler (`rate = fs_out / fs_in` > 0).
 //
 // Uses an N_arms-branch (default 64) Kaiser polyphase bank plus derivative
