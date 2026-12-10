@@ -357,6 +357,10 @@ public:
   // before the event it marks; it trails it by at most one output. Positions
   // count from the stage's last reset, so hand the node a fresh stage.
   //
+  // A sample_rate_hz tag's value is rescaled to the rate at its output -- the
+  // stage's output samples per input sample there, recovered exactly when the
+  // stage has a fixed ratio -- so it states the rate of the stream it is on.
+  //
   // A tag whose output the stage never produces (one in the last group-delay's
   // worth of input when the stream ends) is dropped with that input.
   //
@@ -390,6 +394,16 @@ public:
           const int64_t k = detail::first_output_at_or_after(at);
           return k > 0 ? static_cast<uint64_t>(k) : 0U;
         },
+        [](const stage_t& st, uint64_t out_index, const stream_tag_t& tag) noexcept -> stream_tag_t
+        {
+          // Spacing measured over SPAN outputs, so the fraction's rounding is
+          // spread thin enough for a fixed ratio to be recognised exactly.
+          constexpr double SPAN = 1024.0;
+          const sample_pos_t k{static_cast<int64_t>(out_index), 0.0};
+          const double in_per_out =
+              (detail::stage_input_position(st, k + SPAN) - detail::stage_input_position(st, k)) / SPAN;
+          return detail::scale_tag_rate_by(tag, in_per_out);
+        },
         options);
   }
 
@@ -399,6 +413,7 @@ public:
   // stage's delay -- a filter's tags land group_delay() inputs early -- so
   // prefer giving the stage input_position(). A stage that has one must use
   // the overload without a ratio, so there is one answer per stage.
+  // sample_rate_hz values are scaled by interp / decim.
   template <typename InT, typename OutT, std::size_t InTagCap, std::size_t OutTagCap, typename StageT>
   auto add_stage(
       std::string_view name,
@@ -423,6 +438,8 @@ public:
           at.offset = in_index;
           return scale_tag_offset(at, rate.interp, rate.decim).offset;
         },
+        [rate](const stage_t&, uint64_t, const stream_tag_t& tag) noexcept -> stream_tag_t
+        { return scale_tag_rate(tag, rate.interp, rate.decim); },
         options);
   }
 
@@ -592,13 +609,22 @@ private:
   // returns the stage-output index that should carry a tag on stage-input
   // index j, with `produced` outputs made so far; both counted from the node's
   // first call, and mapped onto the channels' absolute offsets here.
-  template <typename InT, typename OutT, std::size_t InTagCap, std::size_t OutTagCap, typename StageT, typename TagOutFn>
+  // `tag_rate(stage, k, tag)` returns the tag as it should read on output k,
+  // which changes the value of a sample_rate_hz tag only.
+  template <typename InT,
+            typename OutT,
+            std::size_t InTagCap,
+            std::size_t OutTagCap,
+            typename StageT,
+            typename TagOutFn,
+            typename TagRateFn>
   auto add_stage_node(
       std::string_view name,
       typename channel_t<InT, InTagCap>::reader_t in,
       typename channel_t<OutT, OutTagCap>::writer_t out,
       StageT&& stage,
       TagOutFn tag_out,
+      TagRateFn tag_rate,
       stage_options_t options) -> std::size_t
   {
     const std::size_t max_chunk_samples = options.max_chunk_samples > 0 ? options.max_chunk_samples : 1U;
@@ -610,6 +636,7 @@ private:
          out,
          st = std::forward<StageT>(stage),
          tag_out,
+         tag_rate,
          max_chunk_samples,
          in_origin,
          out_origin,
@@ -676,6 +703,10 @@ private:
                 // Tags leave in input order; keep their output offsets in that
                 // order too, which pruning the output tag ring relies on.
                 last_tag = std::max(last_tag, tag_out(std::as_const(st), fwd.offset - in_origin, produced));
+                if (fwd.key == tag_key_e::sample_rate_hz)
+                {
+                  fwd = tag_rate(std::as_const(st), last_tag, fwd);
+                }
                 fwd.offset = out_origin + last_tag;
                 (void)out.push_tag(fwd);
               }

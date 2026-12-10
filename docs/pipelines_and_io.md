@@ -125,7 +125,9 @@ fg.run_threaded();
 
 **Tags follow the samples they mark.** `add_stage` moves each tag with the stage's own sample positions (see *Sample positions through rate changes* above): a tag on input sample `j` lands on the first output that represents an instant at or after `j`, with every filter's delay taken out, through decimators, interpolators, resamplers and symbol syncs, and however the runtime happens to chunk the stream. A tag therefore never arrives before the event it marks and trails it by less than one output. A tag on the last group delay's worth of input, whose output the stage never produces before the stream ends, is dropped along with that input. Positions count from the stage's last reset, so give each node a fresh stage.
 
-A custom stage that changes the rate without providing `input_position()` is a compile-time error here, as it is for `chain.input_position()`. Either give it `input_position()` (and `group_delay()`, if it delays), or state its ratio, which places tags by `j * interp / decim` and ignores any delay:
+A `sample_rate_hz` tag's value is rescaled on the way through, so it always states the rate of the stream it is on: 1 MHz through a 3/25 resampler arrives as exactly 120000, not 119999.99999999999. For fixed-ratio stages the flowgraph recovers the exact ratio from the stage's positions; for the arbitrary resampler and the symbol syncs it uses their current spacing (a symbol sync's output rate is its symbol rate). Integer payloads round to the nearest Hz. `sig::scale_tag_rate(tag, interp, decim)` does the same for code moving tags by hand.
+
+A custom stage that changes the rate without providing `input_position()` is a compile-time error here, as it is for `chain.input_position()`. Either give it `input_position()` (and `group_delay()`, if it delays), or state its ratio, which places tags by `j * interp / decim` (ignoring any delay) and scales `sample_rate_hz` by `interp / decim`:
 
 ```cpp
 fg.add_stage<cf, cf, 512, 512>("mine", in, out, my_decimator, sig::tag_rate_t{.interp = 1, .decim = 2});

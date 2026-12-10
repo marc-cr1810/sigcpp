@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "alloc_guard.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <numbers>
 #include <thread>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
@@ -687,4 +689,133 @@ TEST_CASE("scale_tag_offset rounds onto the first output at or after the tag", "
   // No overflow where offset * interp would wrap.
   constexpr uint64_t BIG = uint64_t{1} << 62;
   REQUIRE(at(BIG + 1, 3, 4) == BIG / 4 * 3 + 1U);
+}
+
+TEST_CASE("sample_rate_hz tags state the rate of the stream they are on", "[runtime][flowgraph][tags][rate]")
+{
+  SECTION("scale_tag_rate")
+  {
+    STATIC_REQUIRE(scale_tag_rate(stream_tag_t::make_f64(0, tag_key_e::sample_rate_hz, 48000.0), 3, 4).value.f64 == 36000.0);
+    REQUIRE(scale_tag_rate(stream_tag_t::make_u64(0, tag_key_e::sample_rate_hz, 1000), 1, 3).value.u64 == 333U);
+    REQUIRE(scale_tag_rate(stream_tag_t::make_u64(0, tag_key_e::sample_rate_hz, 1001), 1, 2).value.u64 == 501U);
+    REQUIRE(scale_tag_rate(stream_tag_t::make_i64(0, tag_key_e::sample_rate_hz, 2000000), 5, 4).value.i64 == 2500000);
+    // Other keys are left alone, whatever their payload.
+    REQUIRE(scale_tag_rate(stream_tag_t::make_f64(0, tag_key_e::center_freq_hz, 915e6), 1, 4).value.f64 == 915e6);
+  }
+
+  SECTION("exact_ratio recovers fixed ratios and refuses the rest")
+  {
+    uint64_t n = 0;
+    uint64_t d = 0;
+    REQUIRE(detail::exact_ratio(4.0, n, d));
+    REQUIRE((n == 4U && d == 1U));
+    REQUIRE(detail::exact_ratio(1.0 / 3.0, n, d));
+    REQUIRE((n == 1U && d == 3U));
+    REQUIRE(detail::exact_ratio(4.0 / 3.0, n, d));
+    REQUIRE((n == 4U && d == 3U));
+    REQUIRE(detail::exact_ratio(1.0 / 0.7317, n, d));
+    REQUIRE((n == 10000U && d == 7317U));
+    REQUIRE_FALSE(detail::exact_ratio(std::numbers::pi, n, d));
+    REQUIRE_FALSE(detail::exact_ratio(0.0, n, d));
+  }
+
+  // A 1 MHz stream whose first sample carries its rate, plus a mid-stream
+  // retune at 1000, through each stage.
+  const auto run = [](auto stage, auto... rate) -> std::vector<stream_tag_t>
+  {
+    channel_t<std::complex<float>> ch_in(4096);
+    channel_t<std::complex<float>> ch_out(4096);
+    flowgraph_t fg;
+    bool sent = false;
+    fg.add_source<std::complex<float>, 512>(
+        "src",
+        ch_in.writer(),
+        [&](auto& w) noexcept -> bool
+        {
+          if (sent)
+          {
+            return false;
+          }
+          auto span = w.write_span();
+          (void)w.push_tag(stream_tag_t::make_f64(0, tag_key_e::sample_rate_hz, 1e6));
+          (void)w.push_tag(stream_tag_t::make_u64(1000, tag_key_e::sample_rate_hz, 1000000U));
+          (void)w.push_tag(stream_tag_t::make_f64(1000, tag_key_e::center_freq_hz, 915e6));
+          std::fill(span.begin(), span.begin() + 3000, std::complex<float>{1.0f, 0.0f});
+          w.commit(3000);
+          sent = true;
+          return true;
+        });
+    fg.add_stage<std::complex<float>, std::complex<float>, 512, 512>(
+        "stage", ch_in.reader(), ch_out.writer(), std::move(stage), rate...);
+    std::vector<stream_tag_t> seen;
+    fg.add_sink<std::complex<float>, 512>(
+        "sink",
+        ch_out.reader(),
+        [&](auto& r) noexcept
+        {
+          const auto span = r.read_span();
+          std::array<stream_tag_t, 16> buf{};
+          const std::size_t nt = r.read_tags(span.size(), buf);
+          seen.insert(seen.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(nt));
+          r.commit(span.size());
+        });
+    REQUIRE(fg.run_until_done());
+    REQUIRE(seen.size() == 3U);
+    REQUIRE(seen[2].key == tag_key_e::center_freq_hz);
+    REQUIRE(seen[2].value.f64 == 915e6);
+    return seen;
+  };
+  constexpr auto T33 = design_fir_lowpass<float, 33>(0.1, window_e::blackman_harris_4);
+  constexpr auto P47 = design_fir_lowpass<float, 47>(0.14, window_e::blackman_harris_4);
+
+  SECTION("1:1 stage leaves it alone")
+  {
+    const auto seen = run(fir_t<std::complex<float>, float, 33>(T33));
+    REQUIRE(seen[0].value.f64 == 1e6);
+    REQUIRE(seen[1].value.u64 == 1000000U);
+  }
+  SECTION("decimator by 4")
+  {
+    const auto seen = run(fir_decimator_t<std::complex<float>, float, 33>(T33, 4));
+    REQUIRE(seen[0].value.f64 == 250000.0);
+    REQUIRE(seen[1].value.u64 == 250000U);
+  }
+  SECTION("interpolator by 3")
+  {
+    const auto seen = run(fir_interpolator_t<std::complex<float>, float>(std::span<const float>(P47), 3));
+    REQUIRE(seen[0].value.f64 == 3e6);
+    REQUIRE(seen[1].value.u64 == 3000000U);
+  }
+  SECTION("polyphase 3/4, exactly")
+  {
+    const auto seen = run(polyphase_resampler_t<std::complex<float>, float>(3, 4));
+    REQUIRE(seen[0].value.f64 == 750000.0);
+    REQUIRE(seen[1].value.u64 == 750000U);
+  }
+  SECTION("polyphase 3/25, where dividing by the measured spacing is not exact")
+  {
+    // 1e6 / (25 / 3.0) is 119999.99999999999; the ratio is recovered instead.
+    const auto seen = run(polyphase_resampler_t<std::complex<float>, float>(3, 25));
+    REQUIRE(seen[0].value.f64 == 120000.0);
+    REQUIRE(seen[1].value.u64 == 120000U);
+  }
+  SECTION("decimator | interpolator chain")
+  {
+    fir_decimator_t<std::complex<float>, float, 33> dec(T33, 4);
+    fir_interpolator_t<std::complex<float>, float> itp(std::span<const float>(P47), 3);
+    const auto seen = run(dec | itp);
+    REQUIRE(seen[0].value.f64 == 750000.0);
+  }
+  SECTION("arbitrary resampler")
+  {
+    const auto seen = run(arbitrary_resampler_t<std::complex<float>, float>(0.7317));
+    REQUIRE(seen[0].value.f64 == 731700.0);
+    REQUIRE(seen[1].value.u64 == 731700U);
+  }
+  SECTION("stage given only a ratio")
+  {
+    const auto seen = run(keep_even_t{}, tag_rate_t{1, 2});
+    REQUIRE(seen[0].value.f64 == 500000.0);
+    REQUIRE(seen[1].value.u64 == 500000U);
+  }
 }

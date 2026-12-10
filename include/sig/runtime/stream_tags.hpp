@@ -226,6 +226,149 @@ static_assert(sizeof(stream_tag_t) == 24, "stream_tag_t expected to pack cleanly
   return tag;
 }
 
+// Carry a `sample_rate_hz` tag's value across a stage making `interp_l`
+// outputs for every `decim_m` inputs: the rate times interp_l / decim_m,
+// exact wherever the result is representable, rounded to nearest for integer
+// payloads. Any other tag comes back unchanged.
+[[nodiscard]] constexpr auto scale_tag_rate(
+    stream_tag_t tag,
+    std::size_t interp_l,
+    std::size_t decim_m) noexcept -> stream_tag_t
+{
+  if (tag.key != tag_key_e::sample_rate_hz)
+  {
+    return tag;
+  }
+  const uint64_t interp = interp_l > 0 ? interp_l : 1U;
+  const uint64_t decim = decim_m > 0 ? decim_m : 1U;
+  const auto scale_magnitude = [interp, decim](uint64_t v) noexcept -> uint64_t
+  {
+    // round(v * interp / decim) without forming the product.
+    const uint64_t whole = v / decim;
+    const uint64_t rest = v % decim;
+    return whole * interp + (rest * interp + decim / 2) / decim;
+  };
+  switch (tag.value_kind)
+  {
+  case tag_value_kind_e::f64:
+    tag.value.f64 = tag.value.f64 * static_cast<double>(interp) / static_cast<double>(decim);
+    break;
+  case tag_value_kind_e::u64:
+    tag.value.u64 = scale_magnitude(tag.value.u64);
+    break;
+  case tag_value_kind_e::i64:
+  {
+    const bool negative = tag.value.i64 < 0;
+    const uint64_t mag = negative ? uint64_t{0} - static_cast<uint64_t>(tag.value.i64)
+                                  : static_cast<uint64_t>(tag.value.i64);
+    const uint64_t scaled = scale_magnitude(mag);
+    tag.value.i64 = negative ? -static_cast<int64_t>(scaled) : static_cast<int64_t>(scaled);
+    break;
+  }
+  default:
+    break;
+  }
+  return tag;
+}
+
+namespace detail
+{
+
+// The ratio num / den, with den at most 2^20, that `x` is within 1e-13 of
+// (relative), if there is one -- the fixed ratio a measured rate came from.
+// Found among the continued-fraction convergents, which are the best
+// approximations for their denominator size. A rate that is not such a ratio
+// is occasionally this close to one anyway; snapping it then moves it by at
+// most 1e-13 of itself.
+[[nodiscard]] constexpr auto exact_ratio(double x, uint64_t& num, uint64_t& den) noexcept -> bool
+{
+  constexpr uint64_t MAX_DEN = uint64_t{1} << 20;
+  constexpr double MAX_TERM = 4503599627370496.0; // 2^52
+  if (!(x > 0.0) || !(x < MAX_TERM))
+  {
+    return false;
+  }
+  uint64_t h_prev = 0;
+  uint64_t h = 1;
+  uint64_t k_prev = 1;
+  uint64_t k = 0;
+  double r = x;
+  for (int i = 0; i < 64; ++i)
+  {
+    const auto a = static_cast<uint64_t>(r); // r > 0, so truncation is floor.
+    // Stop before either term can overflow; past these the denominator is
+    // over MAX_DEN, or the numerator over 2^62, anyway.
+    if ((k != 0 && a > MAX_DEN / k) || (a != 0 && h > ((uint64_t{1} << 62) - h_prev) / a))
+    {
+      break;
+    }
+    const uint64_t h_next = a * h + h_prev;
+    const uint64_t k_next = a * k + k_prev;
+    if (k_next > MAX_DEN)
+    {
+      break;
+    }
+    h_prev = h;
+    h = h_next;
+    k_prev = k;
+    k = k_next;
+    const double err = x - static_cast<double>(h) / static_cast<double>(k);
+    if ((err < 0.0 ? -err : err) <= 1e-13 * x)
+    {
+      num = h;
+      den = k;
+      return h > 0;
+    }
+    const double frac = r - static_cast<double>(a);
+    if (!(frac > 0.0))
+    {
+      break;
+    }
+    r = 1.0 / frac;
+    if (!(r < MAX_TERM))
+    {
+      break;
+    }
+  }
+  return false;
+}
+
+// scale_tag_rate() for a stage reporting `in_per_out` input samples per
+// output, as its positions measure it: exact when that is a fixed ratio.
+[[nodiscard]] constexpr auto scale_tag_rate_by(stream_tag_t tag, double in_per_out) noexcept -> stream_tag_t
+{
+  if (tag.key != tag_key_e::sample_rate_hz || !(in_per_out > 0.0))
+  {
+    return tag;
+  }
+  uint64_t num = 0;
+  uint64_t den = 0;
+  if (exact_ratio(in_per_out, num, den))
+  {
+    return scale_tag_rate(tag, static_cast<std::size_t>(den), static_cast<std::size_t>(num));
+  }
+  switch (tag.value_kind)
+  {
+  case tag_value_kind_e::f64:
+    tag.value.f64 /= in_per_out;
+    break;
+  case tag_value_kind_e::u64:
+    tag.value.u64 = static_cast<uint64_t>(static_cast<double>(tag.value.u64) / in_per_out + 0.5);
+    break;
+  case tag_value_kind_e::i64:
+  {
+    const double v = static_cast<double>(tag.value.i64) / in_per_out;
+    tag.value.i64 = static_cast<int64_t>(v < 0.0 ? v - 0.5 : v + 0.5);
+    break;
+  }
+  default:
+    break;
+  }
+  return tag;
+}
+
+} // namespace detail
+
 // Lock-free, zero-allocation SPSC/SPMC sideband ring buffer for `stream_tag_t`.
 template <std::size_t Capacity = 512>
 class tag_ring_t
