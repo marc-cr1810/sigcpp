@@ -40,6 +40,10 @@
 #endif
 
 #if SIGCPP_HAVE_POCKETFFT
+// pocketfft defaults POCKETFFT_CACHE_SIZE to 0, which rebuilds the twiddle
+// plan on every c2c call. Timing that against sigcpp's and FFTW's reused plans
+// made pocketfft look 6 to 9x slower than it is; this compares transforms.
+#define POCKETFFT_CACHE_SIZE 10
 #include "pocketfft_hdronly.h"
 #endif
 
@@ -264,9 +268,16 @@ auto bench_fft() -> void
 auto bench_resampler() -> void
 {
 #if SIGCPP_HAVE_LIQUID
+  // Two liquid objects, because they are not the same algorithm. msresamp is a
+  // multi-stage halfband cascade, which is cheaper than any arbitrary
+  // resampler can be at ratios near a power of two and is the right choice
+  // there; resamp is liquid's arbitrary polyphase resampler, and is what
+  // sigcpp's arbitrary_resampler_t is actually comparable to. Reporting only
+  // the msresamp column would say sigcpp is slow when what it really shows is
+  // that sigcpp has no fixed-ratio path.
   std::printf("\nArbitrary-ratio resampler, complex float, microseconds for 65536 input samples\n");
-  std::printf("%-12s %12s %12s %10s\n", "ratio", "sigcpp", "liquid", "ratio");
-  std::printf("%s\n", std::string(50, '-').c_str());
+  std::printf("%-10s %10s %10s %10s %9s %9s\n", "ratio", "sigcpp", "liq-resamp", "liq-msres", "vs resamp", "vs msres");
+  std::printf("%s\n", std::string(64, '-').c_str());
 
   constexpr std::size_t IN_LEN = 65536;
   for (const float rate : {0.5F, 1.0F / 3.0F, 1.5F, 2.0F, 1.2345F})
@@ -280,31 +291,44 @@ auto bench_resampler() -> void
     const std::size_t out_cap = static_cast<std::size_t>(static_cast<double>(IN_LEN) * rate) + 64;
     aligned_buffer_t<std::complex<float>> out(out_cap);
 
-    resampler_t<std::complex<float>> rs;
-    if (!rs.configure(rate))
+    // Both sides are asked for the same 60 dB stopband. sigcpp's default is 80,
+    // and leaving it there would have measured the extra filter length rather
+    // than the implementation -- the same equal-quality rule the FEC rows use.
+    constexpr double STOPBAND_DB = 60.0;
+    arbitrary_resampler_t<std::complex<float>> rs;
+    if (!rs.configure(static_cast<double>(rate), 16, 64, STOPBAND_DB))
     {
       std::printf("%-12.4f configure failed\n", static_cast<double>(rate));
       continue;
     }
     const double t_sig = best_us([&] { (void)rs.process(in.span(), out.span()); }, IN_LEN);
 
-    // Matched as closely as the two APIs allow: same rate, comparable filter
-    // length and stopband. Comparing a 64-tap filter against a 32-tap one would
-    // measure the filter length, not the implementation.
-    msresamp_crcf ms = msresamp_crcf_create(rate, 60.0F);
     std::vector<liquid_float_complex> lin(IN_LEN);
     std::vector<liquid_float_complex> lout(out_cap);
     for (std::size_t i = 0; i < IN_LEN; ++i)
     {
       lin[i] = {in[i].real(), in[i].imag()};
     }
+
+    // Matched to sigcpp: 64 arms, and a semi-length of 8 symbols gives
+    // 2*8*64+1 = 1025 prototype taps against sigcpp's 16 * 64 = 1024.
+    resamp_crcf ar = resamp_crcf_create(rate, 8, 0.45F * std::min(1.0F, rate),
+                                        static_cast<float>(STOPBAND_DB), 64);
+    unsigned int ar_out = 0;
+    const double t_ar = best_us(
+        [&] { resamp_crcf_execute_block(ar, lin.data(), static_cast<unsigned>(IN_LEN), lout.data(), &ar_out); },
+        IN_LEN);
+    resamp_crcf_destroy(ar);
+
+    msresamp_crcf ms = msresamp_crcf_create(rate, static_cast<float>(STOPBAND_DB));
     unsigned int produced = 0;
     const double t_liq = best_us(
         [&] { msresamp_crcf_execute(ms, lin.data(), static_cast<unsigned>(IN_LEN), lout.data(), &produced); },
         IN_LEN);
     msresamp_crcf_destroy(ms);
 
-    std::printf("%-12.4f %12.2f %12.2f %9.2fx\n", static_cast<double>(rate), t_sig, t_liq, t_liq / t_sig);
+    std::printf("%-10.4f %10.2f %10.2f %10.2f %8.2fx %8.2fx\n", static_cast<double>(rate), t_sig, t_ar,
+                t_liq, t_ar / t_sig, t_liq / t_sig);
   }
 #else
   std::printf("\n  (liquid-dsp not found: install libliquid-dev for the resampler comparison)\n");

@@ -194,6 +194,14 @@ endif()
 if(SIGCPP_BENCH_REFERENCE)
   add_executable(sigcpp-bench-ref tools/bench_ref.cpp)
   target_link_libraries(sigcpp-bench-ref PRIVATE sigcpp)
+  # pocketfft is header-only and leans on the auto-vectorizer rather than
+  # intrinsics, so without this it is held to baseline SSE2 while sigcpp's
+  # kernels get AVX2 from their own per-target translation units -- that
+  # measures the flags, not the libraries. FFTW is a prebuilt shared library
+  # with its own runtime dispatch and is unaffected.
+  if(NOT MSVC)
+    target_compile_options(sigcpp-bench-ref PRIVATE -march=native)
+  endif()
   list(APPEND SIGCPP_WARNING_TARGETS sigcpp-bench-ref)
 
   set(SIGCPP_REF_FOUND "")
