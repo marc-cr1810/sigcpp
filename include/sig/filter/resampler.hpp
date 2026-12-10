@@ -413,6 +413,8 @@ public:
     aligned_buffer_t<TapT> proto(proto_len);
     if (!m_bank_rev.resize((num_arms + 1) * taps_per_arm, TapT{}) ||
         !m_diff_rev.resize(num_arms * taps_per_arm, TapT{}) ||
+        !m_bank_dup.resize(2 * (num_arms + 1) * taps_per_arm, TapT{}) ||
+        !m_diff_dup.resize(2 * num_arms * taps_per_arm, TapT{}) ||
         !m_delay.configure(taps_per_arm) ||
         proto.empty())
     {
@@ -457,6 +459,17 @@ public:
       {
         dh[j] = h1[j] - h0[j];
       }
+    }
+
+    for (std::size_t i = 0; i < m_bank_rev.size(); ++i)
+    {
+      m_bank_dup[2 * i] = m_bank_rev[i];
+      m_bank_dup[2 * i + 1] = m_bank_rev[i];
+    }
+    for (std::size_t i = 0; i < m_diff_rev.size(); ++i)
+    {
+      m_diff_dup[2 * i] = m_diff_rev[i];
+      m_diff_dup[2 * i + 1] = m_diff_rev[i];
     }
 
     reset();
@@ -533,8 +546,39 @@ private:
     std::size_t in_idx = 0;
     std::size_t out_idx = 0;
     const double arms_d = static_cast<double>(m_num_arms);
+    const std::size_t taps = m_taps_per_arm;
+    std::size_t pushed = 0;
 
-    while (out_idx < out.size())
+    // Phase of one output, as the block kernel wants it.
+    const auto arm_and_frac = [&](double scaled) noexcept
+    {
+      std::size_t idx = 0;
+      TapT fr{};
+      if constexpr (Blend == arm_blend_e::nearest)
+      {
+        idx = static_cast<std::size_t>(scaled + 0.5);
+        if (idx > m_num_arms)
+        {
+          idx = m_num_arms;
+        }
+      }
+      else
+      {
+        idx = static_cast<std::size_t>(scaled);
+        if (idx >= m_num_arms)
+        {
+          idx = m_num_arms - 1;
+        }
+        fr = static_cast<TapT>(scaled - static_cast<double>(idx));
+      }
+      return std::pair<std::size_t, TapT>{idx, fr};
+    };
+
+    // Per-sample prologue, for as long as a window would reach back into the
+    // previous call's samples. Once `taps` samples of this call have been
+    // consumed every window lies wholly inside `in`, and the block path can
+    // index it directly instead of going through the delay line.
+    while (out_idx < out.size() && in_idx < taps)
     {
       if (m_in_needed > 0)
       {
@@ -543,34 +587,17 @@ private:
           break;
         }
         m_delay.push(in[in_idx++]);
+        ++pushed;
         --m_in_needed;
         continue;
       }
 
       const double scaled = m_mu * arms_d;
-      std::size_t arm_idx = 0;
-      TapT frac{};
-      if constexpr (Blend == arm_blend_e::nearest)
-      {
-        // Rounded rather than truncated. The bank already carries a guard arm
-        // at phase 1.0 for the interpolated mode to reach, so index
-        // `m_num_arms` is valid here and rounding halves the worst-case phase
-        // error for the same single dot product.
-        arm_idx = static_cast<std::size_t>(scaled + 0.5);
-        if (arm_idx > m_num_arms)
-        {
-          arm_idx = m_num_arms;
-        }
-      }
-      else
-      {
-        arm_idx = static_cast<std::size_t>(scaled);
-        if (arm_idx >= m_num_arms)
-        {
-          arm_idx = m_num_arms - 1;
-        }
-        frac = static_cast<TapT>(scaled - static_cast<double>(arm_idx));
-      }
+      // Rounding rather than truncating in the nearest mode: the bank already
+      // carries a guard arm at phase 1.0 for the interpolated mode to reach, so
+      // index `m_num_arms` is valid and rounding halves the worst-case phase
+      // error for the same single dot product.
+      const auto [arm_idx, frac] = arm_and_frac(scaled);
 
       const auto win = m_delay.window();
       const auto h0 = m_bank_rev.span().subspan(arm_idx * m_taps_per_arm, m_taps_per_arm);
@@ -593,11 +620,91 @@ private:
       m_mu -= static_cast<double>(whole);
     }
 
+    // Block path: one dispatched kernel call per batch of outputs instead of
+    // one or two per output. The triples are cheap scalar bookkeeping; what
+    // this buys is not doing a cross-translation-unit indirect call for every
+    // 16-tap dot product.
+    constexpr std::size_t BLOCK = 256;
+    std::array<uint32_t, BLOCK> pos{};
+    std::array<uint32_t, BLOCK> arm{};
+    std::array<float, BLOCK> frc{};
+    while (out_idx < out.size() && in_idx >= taps)
+    {
+      std::size_t nb = 0;
+      std::size_t bi = in_idx;
+      double mu = m_mu;
+      std::size_t needed = m_in_needed;
+      bool starved = false;
+
+      const std::size_t room = std::min(BLOCK, out.size() - out_idx);
+      while (nb < room)
+      {
+        while (needed > 0)
+        {
+          if (bi >= in.size())
+          {
+            starved = true;
+            break;
+          }
+          ++bi;
+          --needed;
+        }
+        if (starved)
+        {
+          break;
+        }
+        const auto [a, f] = arm_and_frac(mu * arms_d);
+        // The newest sample of this window is in[bi - 1], so the oldest is
+        // in[bi - taps].
+        pos[nb] = static_cast<uint32_t>(bi - taps);
+        arm[nb] = static_cast<uint32_t>(a);
+        frc[nb] = static_cast<float>(f);
+        ++nb;
+
+        mu += m_step;
+        const auto whole = static_cast<std::size_t>(mu);
+        needed = whole;
+        mu -= static_cast<double>(whole);
+      }
+
+      if (nb == 0)
+      {
+        in_idx = bi;
+        m_mu = mu;
+        m_in_needed = needed;
+        break;
+      }
+
+      simd::resamp_arb_block(in.data(), m_bank_dup.data(), m_diff_dup.data(), pos.data(), arm.data(), frc.data(), nb,
+                             taps, Blend == arm_blend_e::interpolated, out.data() + out_idx);
+      out_idx += nb;
+      in_idx = bi;
+      m_mu = mu;
+      m_in_needed = needed;
+      if (starved)
+      {
+        break;
+      }
+    }
+
+    // The delay line is the state the next call's prologue reads, so every
+    // sample the block path consumed without pushing is pushed now. Two stores
+    // per input sample against two dot products per output: it does not show up.
+    for (; pushed < in_idx; ++pushed)
+    {
+      m_delay.push(in[pushed]);
+    }
+
     return {in_idx, out_idx};
   }
 
   aligned_buffer_t<TapT> m_bank_rev;
   aligned_buffer_t<TapT> m_diff_rev;
+  // The same two banks with every tap stored twice, which is the layout the
+  // block kernel needs; see resamp_arb_block_impl for why it earns the extra
+  // memory.
+  aligned_buffer_t<TapT> m_bank_dup;
+  aligned_buffer_t<TapT> m_diff_dup;
   mirrored_delay_t<SampleT, std::dynamic_extent> m_delay;
   double m_rate = 1.0;
   double m_step = 1.0;

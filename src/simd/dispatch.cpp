@@ -648,6 +648,24 @@ auto turbo_lte_siso_batch_f32(
   }
 }
 
+auto resamp_arb_block(
+    const std::complex<float>* in,
+    const float* bank_rev,
+    const float* diff_rev,
+    const uint32_t* pos,
+    const uint32_t* arm,
+    const float* frac,
+    std::size_t count,
+    std::size_t taps,
+    bool interpolated,
+    std::complex<float>* out) noexcept -> void
+{
+  if (count > 0 && taps > 0)
+  {
+    active_table().resamp_arb_block_cf32(in, bank_rev, diff_rev, pos, arm, frac, count, taps, interpolated, out);
+  }
+}
+
 auto turbo_lte_tail_beta_i16(const int16_t* tail6, std::size_t batch, int16_t* beta_out) noexcept -> void
 {
   // Three trellis steps over eight states: no ISA variant would pay for itself,

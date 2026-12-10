@@ -298,6 +298,23 @@ auto turbo_lte_siso_batch_i16(
 // `batch` must be exactly 16.
 auto turbo_lte_tail_beta_i16(const int16_t* tail6, std::size_t batch, int16_t* beta_out) noexcept -> void;
 
+// Arbitrary-ratio resampler output block, one dispatched call for `count`
+// outputs rather than one or two per output. `pos[j]` indexes the oldest sample
+// of output j's window; `arm[j]` and `frac[j]` select and blend the polyphase
+// arms. With `interpolated` false, `diff_rev` and `frac` are unused and each
+// output costs a single dot product.
+auto resamp_arb_block(
+    const std::complex<float>* in,
+    const float* bank_rev,
+    const float* diff_rev,
+    const uint32_t* pos,
+    const uint32_t* arm,
+    const float* frac,
+    std::size_t count,
+    std::size_t taps,
+    bool interpolated,
+    std::complex<float>* out) noexcept -> void;
+
 // Transpose `rows` frames of `n` LLRs into the batch layout, element `j` of
 // frame `b` landing at `j * batch + b`. Lanes at or past `rows` are zeroed.
 auto polar_batch_interleave(

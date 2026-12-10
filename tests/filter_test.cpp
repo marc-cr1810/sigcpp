@@ -473,11 +473,22 @@ TEST_CASE("Nearest-arm resampling is exact on arm-commensurate rates and trades 
       const auto rb = rn.process(in.span(), b.span());
       REQUIRE(rb.produced == ra.produced);
       REQUIRE(rb.consumed == ra.consumed);
+      // To rounding, not to the bit. The kernel computes the interpolated
+      // output as dot(w, h + f * d) through one accumulator rather than as two
+      // dots blended, so at f = 0 the two modes evaluate the same quantity by
+      // different expressions and land within float rounding of each other.
+      //
+      // The bound is absolute, not relative: the inputs are unit-variance and
+      // the taps sum to about one, so rounding noise is a fixed ~1e-7 on the
+      // output scale, while an individual output can be near zero through
+      // cancellation and make any relative bound meaningless. Every structural
+      // error this section exists to catch -- wrong arm, wrong window offset,
+      // wrong taps -- moves the output by order 0.1 or more.
       for (std::size_t i = 0; i < ra.produced; ++i)
       {
         INFO("rate=" << rate << " i=" << i);
-        REQUIRE(a[i].real() == b[i].real());
-        REQUIRE(a[i].imag() == b[i].imag());
+        REQUIRE_THAT(a[i].real(), WithinAbs(b[i].real(), 2e-6f));
+        REQUIRE_THAT(a[i].imag(), WithinAbs(b[i].imag(), 2e-6f));
       }
     }
   }

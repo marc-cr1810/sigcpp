@@ -845,6 +845,21 @@ auto neon64_polar_batch_interleave_f32(
   polar_batch_interleave_generic(src, src_stride, dst, 0, n, batch, rows);
 }
 
+auto neon64_resamp_arb_block_cf32(
+    const std::complex<float>* in,
+    const float* bank_rev,
+    const float* diff_rev,
+    const uint32_t* pos,
+    const uint32_t* arm,
+    const float* frac,
+    std::size_t count,
+    std::size_t taps,
+    bool interpolated,
+    std::complex<float>* out) noexcept -> void
+{
+  resamp_arb_block_generic(in, bank_rev, diff_rev, pos, arm, frac, count, taps, interpolated, out);
+}
+
 auto neon64_turbo_lte_siso_batch_i16(
     const int16_t* sys,
     const int16_t* apriori,
@@ -924,6 +939,7 @@ const target_table_t NEON64_TABLE = {
     neon64_polar_batch_interleave_f32,
     neon64_turbo_lte_siso_batch_f32,
     neon64_turbo_lte_siso_batch_i16,
+    neon64_resamp_arb_block_cf32,
     false,
 };
 
