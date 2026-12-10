@@ -2,6 +2,7 @@
 #include "simd/x86_fft_kernels.hpp"
 #include "simd/x86_polar_kernels.hpp"
 #include "simd/target_table.hpp"
+#include "simd/fft_stockham_simd.hpp"
 #include "simd/x86_fec_kernels.hpp"
 #include "simd/turbo_batch_kernels.hpp"
 #include "simd/turbo_batch_i16_kernels.hpp"
@@ -557,81 +558,6 @@ auto avx512_fft_dit_cf32(
   sig::detail::fft_dit::execute<avx512_dit>(in, out, layout, first_dest, tw, inverse, scratch);
 }
 
-// Vectorized odd-radix Stockham stage, k-major. See the AVX2 copy in
-// src/simd/target_avx2.cpp for the derivation; the symmetric butterfly itself is
-// `scalar::odd_radix_butterfly`. For `sub_len >= 8` each leg is contiguous
-// along k, so every step is lane-wise and both loads and stores stay unit-stride.
-//
-// Out of line on purpose: inlining it into the stage kernel next to the
-// radix-2/3/4/5 blocks doubles that kernel and slows the 5-smooth sizes that
-// never reach here.
-template <std::size_t P>
-SIG_NOINLINE auto avx512_fft_stockham_odd_stage(
-    const std::complex<float>* src,
-    std::complex<float>* dst,
-    const std::complex<float>* twiddles,
-    std::size_t l,
-    std::size_t next_stride,
-    bool inverse) noexcept -> void
-{
-  constexpr std::size_t H = (P - 1) / 2;
-  using consts_t = scalar::odd_radix_consts_t<P>;
-
-  const __m512 swap_neg = inverse
-      ? _mm512_setr_ps(-0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f,
-                       -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f)
-      : _mm512_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f,
-                       0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
-  const auto* tw_base = reinterpret_cast<const float*>(twiddles);
-
-  for (std::size_t q = 0; q < next_stride; ++q)
-  {
-    auto* d_base = reinterpret_cast<float*>(dst + q * P * l);
-    std::size_t k = 0;
-    for (; k + 8 <= l; k += 8)
-    {
-      __m512 z[P];
-      z[0] = _mm512_loadu_ps(reinterpret_cast<const float*>(src + q * l) + 2 * k);
-      for (std::size_t j = 1; j < P; ++j)
-      {
-        const __m512 v = _mm512_loadu_ps(reinterpret_cast<const float*>(src + (q + j * next_stride) * l) + 2 * k);
-        const __m512 w = _mm512_loadu_ps(tw_base + 2 * (j - 1) * l + 2 * k);
-        z[j] = inverse ? cconj_mul_avx512(v, w) : cmul_avx512(v, w);
-      }
-
-      __m512 sum[H + 1];
-      __m512 dif[H + 1];
-      __m512 total = z[0];
-      for (std::size_t j = 1; j <= H; ++j)
-      {
-        sum[j] = _mm512_add_ps(z[j], z[P - j]);
-        dif[j] = _mm512_sub_ps(z[j], z[P - j]);
-        total = _mm512_add_ps(total, sum[j]);
-      }
-      _mm512_storeu_ps(d_base + 2 * k, total);
-
-      for (std::size_t u = 1; u <= H; ++u)
-      {
-        __m512 r = z[0];
-        __m512 q_raw = _mm512_setzero_ps();
-        for (std::size_t j = 1; j <= H; ++j)
-        {
-          const std::size_t m = (j * u) % P;
-          const bool lower = (2 * m) < P;
-          const std::size_t idx = (lower ? m : P - m) - 1;
-          r = _mm512_fmadd_ps(_mm512_set1_ps(consts_t::COS[idx]), sum[j], r);
-          const __m512 sv = _mm512_set1_ps(consts_t::SIN[idx]);
-          q_raw = lower ? _mm512_fmadd_ps(sv, dif[j], q_raw) : _mm512_fnmadd_ps(sv, dif[j], q_raw);
-        }
-        // Multiply by sgn * i: swap re/im, then flip the sign of one of them.
-        const __m512 rot = _mm512_xor_ps(_mm512_permute_ps(q_raw, 0xB1), swap_neg);
-        _mm512_storeu_ps(d_base + 2 * u * l + 2 * k, _mm512_add_ps(r, rot));
-        _mm512_storeu_ps(d_base + 2 * (P - u) * l + 2 * k, _mm512_sub_ps(r, rot));
-      }
-    }
-    scalar::fft_stockham_odd_tail<P>(src, dst, twiddles, l, next_stride, k, q, inverse);
-  }
-}
 
 auto avx512_fft_stockham_stage_cf32(
     const std::complex<float>* src,
@@ -642,171 +568,7 @@ auto avx512_fft_stockham_stage_cf32(
     std::size_t next_stride,
     bool inverse) noexcept -> void
 {
-  const std::size_t l = sub_len;
-  const std::size_t rl = radix * l;
-
-  // The stage template is generic in the radix, so every odd radix with a
-  // constant table gets the vectorized path. Leaving 13 out sent lengths with a
-  // factor of 13 down the scalar tail: N = 1183 = 7 * 13^2 ran at 79 MSPS where
-  // comparable 7- and 11-smooth lengths ran at 400 to 500.
-  if (l >= 8 && (radix == 7 || radix == 11 || radix == 13))
-  {
-    if (radix == 7)
-    {
-      avx512_fft_stockham_odd_stage<7>(src, dst, twiddles, l, next_stride, inverse);
-    }
-    else if (radix == 11)
-    {
-      avx512_fft_stockham_odd_stage<11>(src, dst, twiddles, l, next_stride, inverse);
-    }
-    else
-    {
-      avx512_fft_stockham_odd_stage<13>(src, dst, twiddles, l, next_stride, inverse);
-    }
-    return;
-  }
-
-  const auto* tw_base = reinterpret_cast<const float*>(twiddles);
-  const __m512i j_sgn_xor = inverse
-                                ? _mm512_set_epi32(0, static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U),
-                                                   0, static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U),
-                                                   0, static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U),
-                                                   0, static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U))
-                                : _mm512_set_epi32(static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U), 0,
-                                                   static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U), 0,
-                                                   static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U), 0,
-                                                   static_cast<int32_t>(0x80000000U), 0, static_cast<int32_t>(0x80000000U), 0);
-  const __m512 half_v = _mm512_set1_ps(0.5f);
-  const __m512 sin120_v = _mm512_set1_ps(0.86602540378443864676f);
-  const __m512 c5_1 = _mm512_set1_ps(0.30901699437494742410f);
-  const __m512 c5_2 = _mm512_set1_ps(-0.80901699437494742410f);
-  const __m512 s5_1 = _mm512_set1_ps(0.95105651629515357212f);
-  const __m512 s5_2 = _mm512_set1_ps(0.58778525229247312917f);
-
-  auto mul_tw = [&](__m512 z, const float* pw) noexcept -> __m512
-  {
-    const __m512 w = _mm512_loadu_ps(pw);
-    return inverse ? cconj_mul_avx512(z, w) : cmul_avx512(z, w);
-  };
-  auto mul_j_sgn = [&](__m512 v) noexcept -> __m512
-  {
-    const __m512 sw = _mm512_permute_ps(v, 0xB1);
-    return _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(sw), j_sgn_xor));
-  };
-
-  for (std::size_t q = 0; q < next_stride; ++q)
-  {
-    std::size_t k = 0;
-    if (l >= 8)
-    {
-      if (radix == 2)
-      {
-        const float* s0 = reinterpret_cast<const float*>(src + q * l);
-        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
-        float* d0 = reinterpret_cast<float*>(dst + q * rl);
-        float* d1 = d0 + 2 * l;
-        for (; k + 8 <= l; k += 8)
-        {
-          const __m512 z0 = _mm512_loadu_ps(s0 + 2 * k);
-          const __m512 z1 = mul_tw(_mm512_loadu_ps(s1 + 2 * k), tw_base + 2 * k);
-          _mm512_storeu_ps(d0 + 2 * k, _mm512_add_ps(z0, z1));
-          _mm512_storeu_ps(d1 + 2 * k, _mm512_sub_ps(z0, z1));
-        }
-      }
-      else if (radix == 3)
-      {
-        const float* s0 = reinterpret_cast<const float*>(src + q * l);
-        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
-        const float* s2 = reinterpret_cast<const float*>(src + (q + 2 * next_stride) * l);
-        const float* tw1 = tw_base;
-        const float* tw2 = tw_base + 2 * l;
-        float* d0 = reinterpret_cast<float*>(dst + q * rl);
-        float* d1 = d0 + 2 * l;
-        float* d2 = d0 + 4 * l;
-        for (; k + 8 <= l; k += 8)
-        {
-          const __m512 z0 = _mm512_loadu_ps(s0 + 2 * k);
-          const __m512 z1 = mul_tw(_mm512_loadu_ps(s1 + 2 * k), tw1 + 2 * k);
-          const __m512 z2 = mul_tw(_mm512_loadu_ps(s2 + 2 * k), tw2 + 2 * k);
-          const __m512 sum12 = _mm512_add_ps(z1, z2);
-          const __m512 dif12 = _mm512_sub_ps(z1, z2);
-          const __m512 center = _mm512_fnmadd_ps(half_v, sum12, z0);
-          const __m512 rot = mul_j_sgn(_mm512_mul_ps(sin120_v, dif12));
-          _mm512_storeu_ps(d0 + 2 * k, _mm512_add_ps(z0, sum12));
-          _mm512_storeu_ps(d1 + 2 * k, _mm512_add_ps(center, rot));
-          _mm512_storeu_ps(d2 + 2 * k, _mm512_sub_ps(center, rot));
-        }
-      }
-      else if (radix == 4)
-      {
-        const float* s0 = reinterpret_cast<const float*>(src + q * l);
-        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
-        const float* s2 = reinterpret_cast<const float*>(src + (q + 2 * next_stride) * l);
-        const float* s3 = reinterpret_cast<const float*>(src + (q + 3 * next_stride) * l);
-        const float* tw1 = tw_base;
-        const float* tw2 = tw_base + 2 * l;
-        const float* tw3 = tw_base + 4 * l;
-        float* d0 = reinterpret_cast<float*>(dst + q * rl);
-        float* d1 = d0 + 2 * l;
-        float* d2 = d0 + 4 * l;
-        float* d3 = d0 + 6 * l;
-        for (; k + 8 <= l; k += 8)
-        {
-          const __m512 z0 = _mm512_loadu_ps(s0 + 2 * k);
-          const __m512 z1 = mul_tw(_mm512_loadu_ps(s1 + 2 * k), tw1 + 2 * k);
-          const __m512 z2 = mul_tw(_mm512_loadu_ps(s2 + 2 * k), tw2 + 2 * k);
-          const __m512 z3 = mul_tw(_mm512_loadu_ps(s3 + 2 * k), tw3 + 2 * k);
-          const __m512 a0 = _mm512_add_ps(z0, z2);
-          const __m512 a1 = _mm512_sub_ps(z0, z2);
-          const __m512 a2 = _mm512_add_ps(z1, z3);
-          const __m512 t3 = mul_j_sgn(_mm512_sub_ps(z1, z3));
-          _mm512_storeu_ps(d0 + 2 * k, _mm512_add_ps(a0, a2));
-          _mm512_storeu_ps(d1 + 2 * k, _mm512_add_ps(a1, t3));
-          _mm512_storeu_ps(d2 + 2 * k, _mm512_sub_ps(a0, a2));
-          _mm512_storeu_ps(d3 + 2 * k, _mm512_sub_ps(a1, t3));
-        }
-      }
-      else if (radix == 5)
-      {
-        const float* s0 = reinterpret_cast<const float*>(src + q * l);
-        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
-        const float* s2 = reinterpret_cast<const float*>(src + (q + 2 * next_stride) * l);
-        const float* s3 = reinterpret_cast<const float*>(src + (q + 3 * next_stride) * l);
-        const float* s4 = reinterpret_cast<const float*>(src + (q + 4 * next_stride) * l);
-        const float* tw1 = tw_base;
-        const float* tw2 = tw_base + 2 * l;
-        const float* tw3 = tw_base + 4 * l;
-        const float* tw4 = tw_base + 6 * l;
-        float* d0 = reinterpret_cast<float*>(dst + q * rl);
-        float* d1 = d0 + 2 * l;
-        float* d2 = d0 + 4 * l;
-        float* d3 = d0 + 6 * l;
-        float* d4 = d0 + 8 * l;
-        for (; k + 8 <= l; k += 8)
-        {
-          const __m512 z0 = _mm512_loadu_ps(s0 + 2 * k);
-          const __m512 z1 = mul_tw(_mm512_loadu_ps(s1 + 2 * k), tw1 + 2 * k);
-          const __m512 z2 = mul_tw(_mm512_loadu_ps(s2 + 2 * k), tw2 + 2 * k);
-          const __m512 z3 = mul_tw(_mm512_loadu_ps(s3 + 2 * k), tw3 + 2 * k);
-          const __m512 z4 = mul_tw(_mm512_loadu_ps(s4 + 2 * k), tw4 + 2 * k);
-          const __m512 s14 = _mm512_add_ps(z1, z4);
-          const __m512 s23 = _mm512_add_ps(z2, z3);
-          const __m512 d14 = _mm512_sub_ps(z1, z4);
-          const __m512 d23 = _mm512_sub_ps(z2, z3);
-          const __m512 r1 = _mm512_add_ps(z0, _mm512_fmadd_ps(c5_1, s14, _mm512_mul_ps(c5_2, s23)));
-          const __m512 r2 = _mm512_add_ps(z0, _mm512_fmadd_ps(c5_2, s14, _mm512_mul_ps(c5_1, s23)));
-          const __m512 q1 = mul_j_sgn(_mm512_fmadd_ps(s5_1, d14, _mm512_mul_ps(s5_2, d23)));
-          const __m512 q2 = mul_j_sgn(_mm512_fmsub_ps(s5_2, d14, _mm512_mul_ps(s5_1, d23)));
-          _mm512_storeu_ps(d0 + 2 * k, _mm512_add_ps(z0, _mm512_add_ps(s14, s23)));
-          _mm512_storeu_ps(d1 + 2 * k, _mm512_add_ps(r1, q1));
-          _mm512_storeu_ps(d2 + 2 * k, _mm512_add_ps(r2, q2));
-          _mm512_storeu_ps(d3 + 2 * k, _mm512_sub_ps(r2, q2));
-          _mm512_storeu_ps(d4 + 2 * k, _mm512_sub_ps(r1, q1));
-        }
-      }
-    }
-    scalar::fft_stockham_tail(src, dst, twiddles, radix, l, next_stride, k, q, inverse);
-  }
+  fft_stockham_simd<avx2_fft_ops>::stage(src, dst, twiddles, radix, sub_len, next_stride, inverse);
 }
 
 auto avx512_viterbi_acs_i16(
@@ -978,7 +740,7 @@ auto avx512_fft_stockham_l1_cf32(
     std::size_t next_stride,
     bool inverse) noexcept -> void
 {
-  fft_stockham_l1_avx2(src, dst, radix, next_stride, inverse);
+  fft_stockham_simd<avx2_fft_ops>::stage(src, dst, nullptr, radix, 1, next_stride, inverse);
 }
 
 

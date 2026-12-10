@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+// Vector kernels for the Stockham auto-sort FFT that `fft_plan_t` runs on
+// lengths the decimation-in-time path does not cover: odd and twice-odd
+// lengths whose factors are 2, 3, 5, 7, 11 and 13 (radix 9 for pairs of 3s).
+//
+// Written once against the same operations struct as fft_dit_simd.hpp, so
+// SSE4.1, AVX2, AVX-512 and NEON run one algorithm. A stage of radix R at
+// sub-length L reads, for group q < M = N / (R L) and column k < L,
+//
+//   z_j = src[(q + j M) L + k] * w^(j k),   w = exp(-+2 pi i / (R L))
+//
+// and writes the R-point DFT of z to dst[q R L + u L + k], u < R.
+//
+// Two shapes, because one of them always has unit-stride legs:
+//
+// * L >= K: vectorize along k. Each leg and each output row is contiguous.
+//   When K does not divide L, the last vector starts at L - K and recomputes
+//   up to K - 1 columns. That is safe because every stage is out of place
+//   (src != dst), and it replaces what used to be a scalar loop over the
+//   remainder: at L = 5 on AVX2 that loop was a fifth of the stage.
+//
+// * L == 1: every twiddle is 1 and k has one value, so vectorize across the
+//   groups q instead, which are contiguous in every leg. The K groups' outputs
+//   are R contiguous values each, so K x K transposes turn lanes back into
+//   runs. Until this kernel, only radix 2 and 4 had a vector form here, and an
+//   odd length's whole first pass ran scalar.
+//
+// What is left scalar: groups past the last whole vector at L == 1, and
+// stages with 1 < L < K, which no length the planner emits reaches on a
+// K <= 4 target except N = 6.
+//
+// `Ops` needs, beyond what fft_dit_simd uses: dup_re / dup_im (the real or
+// imaginary part of each complex, duplicated over its pair) and
+// madd(acc, x, s) = acc + x * s.
+
+#include "sig/fft/fft_dit.hpp"
+
+#include <array>
+#include <complex>
+#include <cstddef>
+
+namespace sig::simd::detail
+{
+
+namespace
+{
+
+// Portable reference for one butterfly, natural order in and out. Used for the
+// scalar remainders and by the scalar target, so every path computes the same
+// arithmetic in the same order up to vector width.
+template <unsigned R>
+SIG_ALWAYS_INLINE auto stockham_dft_scalar(std::complex<float>* x, bool inverse) noexcept -> void
+{
+  sig::detail::fft_dit::dft<R>(x, inverse);
+}
+
+template <unsigned R>
+auto stockham_stage_scalar(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    const std::complex<float>* tw,
+    std::size_t l,
+    std::size_t m,
+    std::size_t q_begin,
+    bool inverse) noexcept -> void
+{
+  std::array<std::complex<float>, R> x{};
+  for (std::size_t q = q_begin; q < m; ++q)
+  {
+    for (std::size_t k = 0; k < l; ++k)
+    {
+      x[0] = src[q * l + k];
+      for (std::size_t j = 1; j < R; ++j)
+      {
+        const std::complex<float> v = src[(q + j * m) * l + k];
+        const std::complex<float> w = (l == 1) ? std::complex<float>{1.0F, 0.0F} : tw[(j - 1) * l + k];
+        x[j] = inverse ? v * std::conj(w) : v * w;
+      }
+      stockham_dft_scalar<R>(x.data(), inverse);
+      for (std::size_t u = 0; u < R; ++u)
+      {
+        dst[q * R * l + u * l + k] = x[u];
+      }
+    }
+  }
+}
+
+template <class Ops>
+struct fft_stockham_simd
+{
+  using v = typename Ops::v;
+  static constexpr std::size_t K = Ops::K;
+
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto cmul(v x, v w) noexcept -> v
+  {
+    return Ops::template tw_mul<Inv>(x, Ops::dup_re(w), Ops::dup_im(w));
+  }
+
+  // Lane-wise natural-order DFT of R vectors, in place.
+  template <bool Inv, unsigned R>
+  SIG_ALWAYS_INLINE static auto dft(v* x) noexcept -> void
+  {
+    if constexpr (R == 2)
+    {
+      const v a = x[0];
+      x[0] = Ops::add(a, x[1]);
+      x[1] = Ops::sub(a, x[1]);
+    }
+    else if constexpr (R == 4)
+    {
+      const v a0 = Ops::add(x[0], x[2]);
+      const v a1 = Ops::sub(x[0], x[2]);
+      const v b0 = Ops::add(x[1], x[3]);
+      const v b1 = Ops::sub(x[1], x[3]);
+      x[0] = Ops::add(a0, b0);
+      x[2] = Ops::sub(a0, b0);
+      Ops::template pm_rot<Inv>(a1, b1, x[1], x[3]);
+    }
+    else
+    {
+      // Symmetric butterfly (fft_dit::dft_odd): pairing z_j with z_{R-j}
+      // leaves (R-1)/2 sums and differences scaled by reals. Holds for any
+      // odd R, prime or not, so radix 9 needs nothing of its own.
+      static_assert(R % 2 == 1, "radix must be 2, 4 or odd");
+      constexpr unsigned H = (R - 1) / 2;
+      using c = sig::detail::fft_dit::odd_consts<float, R>;
+      v sum[H + 1];
+      v dif[H + 1];
+      v total = x[0];
+      for (unsigned j = 1; j <= H; ++j)
+      {
+        sum[j] = Ops::add(x[j], x[R - j]);
+        dif[j] = Ops::sub(x[j], x[R - j]);
+        total = Ops::add(total, sum[j]);
+      }
+      const v z0 = x[0];
+      x[0] = total;
+      for (unsigned u = 1; u <= H; ++u)
+      {
+        v r = Ops::madd(z0, sum[1], c::COS[u - 1]);
+        v q = Ops::scale(dif[1], c::SIN[u - 1]);
+        for (unsigned j = 2; j <= H; ++j)
+        {
+          // For a composite R, j * u can be a multiple of R (3 * 3 for 9):
+          // cos 0 = 1 and sin 0 = 0 there.
+          const unsigned mm = (j * u) % R;
+          r = (mm == 0) ? Ops::add(r, sum[j]) : Ops::madd(r, sum[j], c::COS[mm - 1]);
+          q = (mm == 0) ? q : Ops::madd(q, dif[j], c::SIN[mm - 1]);
+        }
+        Ops::template pm_rot<Inv>(r, q, x[u], x[R - u]);
+      }
+    }
+  }
+
+  // L >= K, vectorized along k.
+  template <bool Inv, unsigned R>
+  SIG_NOINLINE static auto stage_k(
+      const std::complex<float>* src,
+      std::complex<float>* dst,
+      const std::complex<float>* tw,
+      std::size_t l,
+      std::size_t m) noexcept -> void
+  {
+    for (std::size_t q = 0; q < m; ++q)
+    {
+      const std::complex<float>* s = src + q * l;
+      std::complex<float>* d = dst + q * R * l;
+      std::size_t k = 0;
+      while (true)
+      {
+        v x[R];
+        x[0] = Ops::load(s + k);
+        for (unsigned j = 1; j < R; ++j)
+        {
+          x[j] = cmul<Inv>(Ops::load(s + j * m * l + k), Ops::load(tw + (j - 1) * l + k));
+        }
+        dft<Inv, R>(x);
+        for (unsigned u = 0; u < R; ++u)
+        {
+          Ops::store(d + u * l + k, x[u]);
+        }
+        if (k + K == l)
+        {
+          break;
+        }
+        k += K;
+        // The last vector overlaps the one before it rather than running the
+        // remainder scalar; see the header comment.
+        k = (k + K > l) ? l - K : k;
+      }
+    }
+  }
+
+  // L == 1, vectorized across groups.
+  template <bool Inv, unsigned R>
+  SIG_NOINLINE static auto stage_l1(const std::complex<float>* src, std::complex<float>* dst, std::size_t m) noexcept
+      -> void
+  {
+    std::size_t q = 0;
+    for (; q + K <= m; q += K)
+    {
+      v x[R];
+      for (unsigned j = 0; j < R; ++j)
+      {
+        x[j] = Ops::load(src + j * m + q);
+      }
+      dft<Inv, R>(x);
+      // Lane i of x[u] is output u of group q + i, which belongs at
+      // dst[(q + i) R + u]. Transpose rows u0 .. u0 + K - 1 so a register
+      // holds K consecutive outputs of one group. A last block of fewer than K
+      // rows still stores K values: the extra ones land in the next group's
+      // outputs, which the next lane's store (or the next iteration) rewrites.
+      // Only the final group of the stage has no next group, so the very last
+      // vector writes its short block through a buffer instead.
+      const bool spill_ok = q + K < m;
+      v blocks[(R + K - 1) / K][K];
+      for (unsigned u0 = 0; u0 < R; u0 += K)
+      {
+        v rows[K];
+        for (std::size_t t = 0; t < K; ++t)
+        {
+          rows[t] = (u0 + t < R) ? x[u0 + t] : Ops::sub(x[0], x[0]);
+        }
+        Ops::transpose(rows, blocks[u0 / K]);
+      }
+      for (std::size_t i = 0; i < K; ++i)
+      {
+        std::complex<float>* out = dst + (q + i) * R;
+        for (unsigned u0 = 0; u0 < R; u0 += K)
+        {
+          const std::size_t count = (R - u0 < K) ? R - u0 : K;
+          if (count == K || spill_ok || i + 1 < K)
+          {
+            Ops::store(out + u0, blocks[u0 / K][i]);
+          }
+          else
+          {
+            alignas(64) std::complex<float> tmp[K];
+            Ops::store(tmp, blocks[u0 / K][i]);
+            for (std::size_t t = 0; t < count; ++t)
+            {
+              out[u0 + t] = tmp[t];
+            }
+          }
+        }
+      }
+    }
+    stockham_stage_scalar<R>(src, dst, nullptr, 1, m, q, Inv);
+  }
+
+  template <bool Inv, unsigned R>
+  static auto run(
+      const std::complex<float>* src,
+      std::complex<float>* dst,
+      const std::complex<float>* tw,
+      std::size_t l,
+      std::size_t m) noexcept -> void
+  {
+    if (l == 1)
+    {
+      stage_l1<Inv, R>(src, dst, m);
+    }
+    else if (l >= K)
+    {
+      stage_k<Inv, R>(src, dst, tw, l, m);
+    }
+    else
+    {
+      stockham_stage_scalar<R>(src, dst, tw, l, m, 0, Inv);
+    }
+  }
+
+  template <bool Inv>
+  static auto run(
+      const std::complex<float>* src,
+      std::complex<float>* dst,
+      const std::complex<float>* tw,
+      std::size_t radix,
+      std::size_t l,
+      std::size_t m) noexcept -> void
+  {
+    switch (radix)
+    {
+    case 2:
+      run<Inv, 2>(src, dst, tw, l, m);
+      return;
+    case 3:
+      run<Inv, 3>(src, dst, tw, l, m);
+      return;
+    case 4:
+      run<Inv, 4>(src, dst, tw, l, m);
+      return;
+    case 5:
+      run<Inv, 5>(src, dst, tw, l, m);
+      return;
+    case 7:
+      run<Inv, 7>(src, dst, tw, l, m);
+      return;
+    case 9:
+      run<Inv, 9>(src, dst, tw, l, m);
+      return;
+    case 11:
+      run<Inv, 11>(src, dst, tw, l, m);
+      return;
+    case 13:
+      run<Inv, 13>(src, dst, tw, l, m);
+      return;
+    default:
+      // The planner emits no other radix; produce nothing rather than a
+      // different transform than the plan intends.
+      return;
+    }
+  }
+
+  static auto stage(
+      const std::complex<float>* src,
+      std::complex<float>* dst,
+      const std::complex<float>* tw,
+      std::size_t radix,
+      std::size_t l,
+      std::size_t m,
+      bool inverse) noexcept -> void
+  {
+    inverse ? run<true>(src, dst, tw, radix, l, m) : run<false>(src, dst, tw, radix, l, m);
+  }
+};
+
+// The scalar target's Stockham stage: the same plan and order of operations,
+// one column at a time.
+inline auto stockham_stage_portable(
+    const std::complex<float>* src,
+    std::complex<float>* dst,
+    const std::complex<float>* tw,
+    std::size_t radix,
+    std::size_t l,
+    std::size_t m,
+    bool inverse) noexcept -> void
+{
+  switch (radix)
+  {
+  case 2:
+    stockham_stage_scalar<2>(src, dst, tw, l, m, 0, inverse);
+    return;
+  case 3:
+    stockham_stage_scalar<3>(src, dst, tw, l, m, 0, inverse);
+    return;
+  case 4:
+    stockham_stage_scalar<4>(src, dst, tw, l, m, 0, inverse);
+    return;
+  case 5:
+    stockham_stage_scalar<5>(src, dst, tw, l, m, 0, inverse);
+    return;
+  case 7:
+    stockham_stage_scalar<7>(src, dst, tw, l, m, 0, inverse);
+    return;
+  case 9:
+    stockham_stage_scalar<9>(src, dst, tw, l, m, 0, inverse);
+    return;
+  case 11:
+    stockham_stage_scalar<11>(src, dst, tw, l, m, 0, inverse);
+    return;
+  case 13:
+    stockham_stage_scalar<13>(src, dst, tw, l, m, 0, inverse);
+    return;
+  default:
+    return;
+  }
+}
+
+} // namespace
+
+} // namespace sig::simd::detail

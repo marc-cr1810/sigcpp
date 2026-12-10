@@ -4,7 +4,7 @@
 // AVX2 FFT micro-kernels shared by the AVX2 and AVX-512 translation units.
 // Internal linkage keeps a wider copy out of narrower code paths.
 
-#include "simd/fft_kernels.hpp"
+#include "simd/target_table.hpp"
 #include "simd/fft_dit_simd.hpp"
 
 #include <immintrin.h>
@@ -80,6 +80,20 @@ struct avx2_fft_ops
   {
     return _mm256_permute_ps(x, 0xB1);
   }
+  // Real or imaginary part of each complex, duplicated over its pair.
+  SIG_ALWAYS_INLINE static auto dup_re(v x) noexcept -> v
+  {
+    return _mm256_moveldup_ps(x);
+  }
+  SIG_ALWAYS_INLINE static auto dup_im(v x) noexcept -> v
+  {
+    return _mm256_movehdup_ps(x);
+  }
+  // acc + x * s.
+  SIG_ALWAYS_INLINE static auto madd(v acc, v x, float s) noexcept -> v
+  {
+    return _mm256_fmadd_ps(x, _mm256_set1_ps(s), acc);
+  }
   // wr and wi arrive duplicated over each (re, im) pair, so the product needs
   // one shuffle of the data rather than three.
   template <bool Inv>
@@ -120,77 +134,6 @@ struct avx2_fft_ops
   }
 };
 
-// `sub_len == 1` Stockham radix-4 stage: four unit-stride loads over `q`, one
-// transpose, and a contiguous 16-complex store per vector of groups.
-inline auto fft_stockham_l1_avx2(
-    const std::complex<float>* src,
-    std::complex<float>* dst,
-    std::size_t radix,
-    std::size_t next_stride,
-    bool inverse) noexcept -> void
-{
-  if (radix != 4 && radix != 2)
-  {
-    fft_stockham_l1_generic(src, dst, radix, next_stride, 0, inverse);
-    return;
-  }
-
-  const __m256 rot = inverse
-                         ? _mm256_setr_ps(-0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f)
-                         : _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
-  (void)rot;
-  std::size_t q = 0;
-
-  if (radix == 4)
-  {
-    for (; q + 4 <= next_stride; q += 4)
-    {
-      const __m256 z0 = _mm256_loadu_ps(reinterpret_cast<const float*>(src + q));
-      const __m256 z1 = _mm256_loadu_ps(reinterpret_cast<const float*>(src + q + next_stride));
-      const __m256 z2 = _mm256_loadu_ps(reinterpret_cast<const float*>(src + q + 2 * next_stride));
-      const __m256 z3 = _mm256_loadu_ps(reinterpret_cast<const float*>(src + q + 3 * next_stride));
-
-      const __m256 a0 = _mm256_add_ps(z0, z2);
-      const __m256 a1 = _mm256_sub_ps(z0, z2);
-      const __m256 a2 = _mm256_add_ps(z1, z3);
-      const __m256 t3 = _mm256_xor_ps(_mm256_permute_ps(_mm256_sub_ps(z1, z3), 0xB1), rot);
-
-      __m256d w0;
-      __m256d w1;
-      __m256d w2;
-      __m256d w3;
-      transpose4x4_cf32(
-          _mm256_add_ps(a0, a2),
-          _mm256_add_ps(a1, t3),
-          _mm256_sub_ps(a0, a2),
-          _mm256_sub_ps(a1, t3),
-          w0, w1, w2, w3);
-
-      auto* d = reinterpret_cast<double*>(dst + 4 * q);
-      _mm256_storeu_pd(d + 0, w0);
-      _mm256_storeu_pd(d + 4, w1);
-      _mm256_storeu_pd(d + 8, w2);
-      _mm256_storeu_pd(d + 12, w3);
-    }
-  }
-  else
-  {
-    for (; q + 4 <= next_stride; q += 4)
-    {
-      const __m256 z0 = _mm256_loadu_ps(reinterpret_cast<const float*>(src + q));
-      const __m256 z1 = _mm256_loadu_ps(reinterpret_cast<const float*>(src + q + next_stride));
-      const __m256d sum = _mm256_castps_pd(_mm256_add_ps(z0, z1));
-      const __m256d dif = _mm256_castps_pd(_mm256_sub_ps(z0, z1));
-      const __m256d lo = _mm256_unpacklo_pd(sum, dif);
-      const __m256d hi = _mm256_unpackhi_pd(sum, dif);
-      auto* d = reinterpret_cast<double*>(dst + 2 * q);
-      _mm256_storeu_pd(d + 0, _mm256_permute2f128_pd(lo, hi, 0x20));
-      _mm256_storeu_pd(d + 4, _mm256_permute2f128_pd(lo, hi, 0x31));
-    }
-  }
-
-  fft_stockham_l1_generic(src, dst, radix, next_stride, q, inverse);
-}
 
 #endif // __AVX2__
 

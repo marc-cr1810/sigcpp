@@ -389,9 +389,10 @@ constexpr auto dft_odd(std::complex<T>* x, bool inverse) noexcept -> void
     std::complex<T> q{};
     for (unsigned j = 1; j <= H; ++j)
     {
+      // A composite P (9) can give j * u = 0 mod P: cos 0 = 1, sin 0 = 0.
       const unsigned m = (j * u) % P;
-      r = add(r, scale(s[j], c::COS[m - 1]));
-      q = add(q, scale(d[j], c::SIN[m - 1]));
+      r = add(r, (m == 0) ? s[j] : scale(s[j], c::COS[m - 1]));
+      q = (m == 0) ? q : add(q, scale(d[j], c::SIN[m - 1]));
     }
     const auto rq = rot(q, inverse);
     x[u] = add(r, rq);

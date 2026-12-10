@@ -2,6 +2,7 @@
 #include "simd/x86_fft_kernels.hpp"
 #include "simd/x86_polar_kernels.hpp"
 #include "simd/target_table.hpp"
+#include "simd/fft_stockham_simd.hpp"
 #include "simd/x86_fec_kernels.hpp"
 #include "simd/turbo_batch_kernels.hpp"
 #include "simd/turbo_batch_i16_kernels.hpp"
@@ -609,80 +610,6 @@ auto avx2_fft_dit_cf32(
   sig::detail::fft_dit::execute<avx2_dit>(in, out, layout, first_dest, tw, inverse, scratch);
 }
 
-// Vectorized odd-radix Stockham stage, k-major.
-//
-// For `sub_len >= 4` each butterfly leg is contiguous along k, so the whole
-// symmetric butterfly (see `scalar::odd_radix_butterfly`) is lane-wise: sums,
-// differences, real scalings and one multiply by +-i. Both the loads and the
-// stores stay unit-stride, four complex at a time.
-//
-// Out of line on purpose: force-inlining this into the stage kernel alongside
-// the radix-2/3/4/5 blocks doubled that kernel's size and cost the 5-smooth
-// sizes several times their runtime.
-template <std::size_t P>
-SIG_NOINLINE auto avx2_fft_stockham_odd_stage(
-    const std::complex<float>* src,
-    std::complex<float>* dst,
-    const std::complex<float>* twiddles,
-    std::size_t l,
-    std::size_t next_stride,
-    bool inverse) noexcept -> void
-{
-  constexpr std::size_t H = (P - 1) / 2;
-  using consts_t = scalar::odd_radix_consts_t<P>;
-
-  const __m256 swap_neg = inverse ? _mm256_setr_ps(-0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f)
-                                  : _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
-  const auto* tw_base = reinterpret_cast<const float*>(twiddles);
-
-  for (std::size_t q = 0; q < next_stride; ++q)
-  {
-    auto* d_base = reinterpret_cast<float*>(dst + q * P * l);
-    std::size_t k = 0;
-    for (; k + 4 <= l; k += 4)
-    {
-      __m256 z[P];
-      z[0] = _mm256_loadu_ps(reinterpret_cast<const float*>(src + q * l) + 2 * k);
-      for (std::size_t j = 1; j < P; ++j)
-      {
-        const __m256 v = _mm256_loadu_ps(reinterpret_cast<const float*>(src + (q + j * next_stride) * l) + 2 * k);
-        const __m256 w = _mm256_loadu_ps(tw_base + 2 * (j - 1) * l + 2 * k);
-        z[j] = inverse ? cconj_mul_avx2(v, w) : cmul_avx2(v, w);
-      }
-
-      __m256 sum[H + 1];
-      __m256 dif[H + 1];
-      __m256 total = z[0];
-      for (std::size_t j = 1; j <= H; ++j)
-      {
-        sum[j] = _mm256_add_ps(z[j], z[P - j]);
-        dif[j] = _mm256_sub_ps(z[j], z[P - j]);
-        total = _mm256_add_ps(total, sum[j]);
-      }
-      _mm256_storeu_ps(d_base + 2 * k, total);
-
-      for (std::size_t u = 1; u <= H; ++u)
-      {
-        __m256 r = z[0];
-        __m256 q_raw = _mm256_setzero_ps();
-        for (std::size_t j = 1; j <= H; ++j)
-        {
-          const std::size_t m = (j * u) % P;
-          const bool lower = (2 * m) < P;
-          const std::size_t idx = (lower ? m : P - m) - 1;
-          r = _mm256_fmadd_ps(_mm256_set1_ps(consts_t::COS[idx]), sum[j], r);
-          const __m256 sv = _mm256_set1_ps(consts_t::SIN[idx]);
-          q_raw = lower ? _mm256_fmadd_ps(sv, dif[j], q_raw) : _mm256_fnmadd_ps(sv, dif[j], q_raw);
-        }
-        // Multiply by sgn * i: swap re/im then flip the sign of one of them.
-        const __m256 rot = _mm256_xor_ps(_mm256_permute_ps(q_raw, 0xB1), swap_neg);
-        _mm256_storeu_ps(d_base + 2 * u * l + 2 * k, _mm256_add_ps(r, rot));
-        _mm256_storeu_ps(d_base + 2 * (P - u) * l + 2 * k, _mm256_sub_ps(r, rot));
-      }
-    }
-    scalar::fft_stockham_odd_tail<P>(src, dst, twiddles, l, next_stride, k, q, inverse);
-  }
-}
 
 auto avx2_fft_stockham_stage_cf32(
     const std::complex<float>* src,
@@ -693,163 +620,7 @@ auto avx2_fft_stockham_stage_cf32(
     std::size_t next_stride,
     bool inverse) noexcept -> void
 {
-  const std::size_t l = sub_len;
-  const std::size_t rl = radix * l;
-
-  // The stage template is generic in the radix, so every odd radix with a
-  // constant table gets the vectorized path. Leaving 13 out sent lengths with a
-  // factor of 13 down the scalar tail: N = 1183 = 7 * 13^2 ran at 79 MSPS where
-  // comparable 7- and 11-smooth lengths ran at 400 to 500.
-  if (l >= 4 && (radix == 7 || radix == 11 || radix == 13))
-  {
-    if (radix == 7)
-    {
-      avx2_fft_stockham_odd_stage<7>(src, dst, twiddles, l, next_stride, inverse);
-    }
-    else if (radix == 11)
-    {
-      avx2_fft_stockham_odd_stage<11>(src, dst, twiddles, l, next_stride, inverse);
-    }
-    else
-    {
-      avx2_fft_stockham_odd_stage<13>(src, dst, twiddles, l, next_stride, inverse);
-    }
-    return;
-  }
-
-  const auto* tw_base = reinterpret_cast<const float*>(twiddles);
-  const __m256 swap_neg = inverse ? _mm256_setr_ps(-0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f)
-                                  : _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
-  const __m256 half_v = _mm256_set1_ps(0.5f);
-  const __m256 sin120_v = _mm256_set1_ps(0.86602540378443864676f);
-  const __m256 c5_1 = _mm256_set1_ps(0.30901699437494742410f);
-  const __m256 c5_2 = _mm256_set1_ps(-0.80901699437494742410f);
-  const __m256 s5_1 = _mm256_set1_ps(0.95105651629515357212f);
-  const __m256 s5_2 = _mm256_set1_ps(0.58778525229247312917f);
-
-  auto mul_tw = [&](__m256 z, const float* pw) noexcept -> __m256
-  {
-    const __m256 w = _mm256_loadu_ps(pw);
-    return inverse ? cconj_mul_avx2(z, w) : cmul_avx2(z, w);
-  };
-  auto mul_j_sgn = [&](__m256 v) noexcept -> __m256
-  {
-    return _mm256_xor_ps(_mm256_permute_ps(v, 0xB1), swap_neg);
-  };
-
-  for (std::size_t q = 0; q < next_stride; ++q)
-  {
-    std::size_t k = 0;
-    if (l >= 4)
-    {
-      if (radix == 2)
-      {
-        const float* s0 = reinterpret_cast<const float*>(src + q * l);
-        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
-        float* d0 = reinterpret_cast<float*>(dst + q * rl);
-        float* d1 = d0 + 2 * l;
-        for (; k + 4 <= l; k += 4)
-        {
-          const __m256 z0 = _mm256_loadu_ps(s0 + 2 * k);
-          const __m256 z1 = mul_tw(_mm256_loadu_ps(s1 + 2 * k), tw_base + 2 * k);
-          _mm256_storeu_ps(d0 + 2 * k, _mm256_add_ps(z0, z1));
-          _mm256_storeu_ps(d1 + 2 * k, _mm256_sub_ps(z0, z1));
-        }
-      }
-      else if (radix == 3)
-      {
-        const float* s0 = reinterpret_cast<const float*>(src + q * l);
-        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
-        const float* s2 = reinterpret_cast<const float*>(src + (q + 2 * next_stride) * l);
-        const float* tw1 = tw_base;
-        const float* tw2 = tw_base + 2 * l;
-        float* d0 = reinterpret_cast<float*>(dst + q * rl);
-        float* d1 = d0 + 2 * l;
-        float* d2 = d0 + 4 * l;
-        for (; k + 4 <= l; k += 4)
-        {
-          const __m256 z0 = _mm256_loadu_ps(s0 + 2 * k);
-          const __m256 z1 = mul_tw(_mm256_loadu_ps(s1 + 2 * k), tw1 + 2 * k);
-          const __m256 z2 = mul_tw(_mm256_loadu_ps(s2 + 2 * k), tw2 + 2 * k);
-          const __m256 sum12 = _mm256_add_ps(z1, z2);
-          const __m256 dif12 = _mm256_sub_ps(z1, z2);
-          const __m256 center = _mm256_fnmadd_ps(half_v, sum12, z0);
-          const __m256 rot = mul_j_sgn(_mm256_mul_ps(sin120_v, dif12));
-          _mm256_storeu_ps(d0 + 2 * k, _mm256_add_ps(z0, sum12));
-          _mm256_storeu_ps(d1 + 2 * k, _mm256_add_ps(center, rot));
-          _mm256_storeu_ps(d2 + 2 * k, _mm256_sub_ps(center, rot));
-        }
-      }
-      else if (radix == 4)
-      {
-        const float* s0 = reinterpret_cast<const float*>(src + q * l);
-        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
-        const float* s2 = reinterpret_cast<const float*>(src + (q + 2 * next_stride) * l);
-        const float* s3 = reinterpret_cast<const float*>(src + (q + 3 * next_stride) * l);
-        const float* tw1 = tw_base;
-        const float* tw2 = tw_base + 2 * l;
-        const float* tw3 = tw_base + 4 * l;
-        float* d0 = reinterpret_cast<float*>(dst + q * rl);
-        float* d1 = d0 + 2 * l;
-        float* d2 = d0 + 4 * l;
-        float* d3 = d0 + 6 * l;
-        for (; k + 4 <= l; k += 4)
-        {
-          const __m256 z0 = _mm256_loadu_ps(s0 + 2 * k);
-          const __m256 z1 = mul_tw(_mm256_loadu_ps(s1 + 2 * k), tw1 + 2 * k);
-          const __m256 z2 = mul_tw(_mm256_loadu_ps(s2 + 2 * k), tw2 + 2 * k);
-          const __m256 z3 = mul_tw(_mm256_loadu_ps(s3 + 2 * k), tw3 + 2 * k);
-          const __m256 a0 = _mm256_add_ps(z0, z2);
-          const __m256 a1 = _mm256_sub_ps(z0, z2);
-          const __m256 a2 = _mm256_add_ps(z1, z3);
-          const __m256 t3 = mul_j_sgn(_mm256_sub_ps(z1, z3));
-          _mm256_storeu_ps(d0 + 2 * k, _mm256_add_ps(a0, a2));
-          _mm256_storeu_ps(d1 + 2 * k, _mm256_add_ps(a1, t3));
-          _mm256_storeu_ps(d2 + 2 * k, _mm256_sub_ps(a0, a2));
-          _mm256_storeu_ps(d3 + 2 * k, _mm256_sub_ps(a1, t3));
-        }
-      }
-      else if (radix == 5)
-      {
-        const float* s0 = reinterpret_cast<const float*>(src + q * l);
-        const float* s1 = reinterpret_cast<const float*>(src + (q + next_stride) * l);
-        const float* s2 = reinterpret_cast<const float*>(src + (q + 2 * next_stride) * l);
-        const float* s3 = reinterpret_cast<const float*>(src + (q + 3 * next_stride) * l);
-        const float* s4 = reinterpret_cast<const float*>(src + (q + 4 * next_stride) * l);
-        const float* tw1 = tw_base;
-        const float* tw2 = tw_base + 2 * l;
-        const float* tw3 = tw_base + 4 * l;
-        const float* tw4 = tw_base + 6 * l;
-        float* d0 = reinterpret_cast<float*>(dst + q * rl);
-        float* d1 = d0 + 2 * l;
-        float* d2 = d0 + 4 * l;
-        float* d3 = d0 + 6 * l;
-        float* d4 = d0 + 8 * l;
-        for (; k + 4 <= l; k += 4)
-        {
-          const __m256 z0 = _mm256_loadu_ps(s0 + 2 * k);
-          const __m256 z1 = mul_tw(_mm256_loadu_ps(s1 + 2 * k), tw1 + 2 * k);
-          const __m256 z2 = mul_tw(_mm256_loadu_ps(s2 + 2 * k), tw2 + 2 * k);
-          const __m256 z3 = mul_tw(_mm256_loadu_ps(s3 + 2 * k), tw3 + 2 * k);
-          const __m256 z4 = mul_tw(_mm256_loadu_ps(s4 + 2 * k), tw4 + 2 * k);
-          const __m256 s14 = _mm256_add_ps(z1, z4);
-          const __m256 s23 = _mm256_add_ps(z2, z3);
-          const __m256 d14 = _mm256_sub_ps(z1, z4);
-          const __m256 d23 = _mm256_sub_ps(z2, z3);
-          const __m256 r1 = _mm256_add_ps(z0, _mm256_fmadd_ps(c5_1, s14, _mm256_mul_ps(c5_2, s23)));
-          const __m256 r2 = _mm256_add_ps(z0, _mm256_fmadd_ps(c5_2, s14, _mm256_mul_ps(c5_1, s23)));
-          const __m256 q1 = mul_j_sgn(_mm256_fmadd_ps(s5_1, d14, _mm256_mul_ps(s5_2, d23)));
-          const __m256 q2 = mul_j_sgn(_mm256_fmsub_ps(s5_2, d14, _mm256_mul_ps(s5_1, d23)));
-          _mm256_storeu_ps(d0 + 2 * k, _mm256_add_ps(z0, _mm256_add_ps(s14, s23)));
-          _mm256_storeu_ps(d1 + 2 * k, _mm256_add_ps(r1, q1));
-          _mm256_storeu_ps(d2 + 2 * k, _mm256_add_ps(r2, q2));
-          _mm256_storeu_ps(d3 + 2 * k, _mm256_sub_ps(r2, q2));
-          _mm256_storeu_ps(d4 + 2 * k, _mm256_sub_ps(r1, q1));
-        }
-      }
-    }
-    scalar::fft_stockham_tail(src, dst, twiddles, radix, l, next_stride, k, q, inverse);
-  }
+  fft_stockham_simd<avx2_fft_ops>::stage(src, dst, twiddles, radix, sub_len, next_stride, inverse);
 }
 
 auto avx2_viterbi_acs_i16(
@@ -1158,7 +929,7 @@ auto avx2_fft_stockham_l1_cf32(
     std::size_t next_stride,
     bool inverse) noexcept -> void
 {
-  fft_stockham_l1_avx2(src, dst, radix, next_stride, inverse);
+  fft_stockham_simd<avx2_fft_ops>::stage(src, dst, nullptr, radix, 1, next_stride, inverse);
 }
 
 

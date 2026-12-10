@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-#include "simd/fft_kernels.hpp"
 #include "simd/fft_dit_simd.hpp"
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
+#include "simd/fft_stockham_simd.hpp"
 #include "simd/turbo_batch_kernels.hpp"
 #include "simd/turbo_batch_i16_kernels.hpp"
 
@@ -552,6 +552,20 @@ struct neon64_fft_ops
   {
     return vrev64q_f32(x);
   }
+  // Real or imaginary part of each complex, duplicated over its pair.
+  SIG_ALWAYS_INLINE static auto dup_re(v x) noexcept -> v
+  {
+    return vtrn1q_f32(x, x);
+  }
+  SIG_ALWAYS_INLINE static auto dup_im(v x) noexcept -> v
+  {
+    return vtrn2q_f32(x, x);
+  }
+  // acc + x * s.
+  SIG_ALWAYS_INLINE static auto madd(v acc, v x, float s) noexcept -> v
+  {
+    return vfmaq_n_f32(acc, x, s);
+  }
   // Sign flip of the real (even) or imaginary (odd) lanes.
   SIG_ALWAYS_INLINE static auto flip_re(v x) noexcept -> v
   {
@@ -611,10 +625,7 @@ auto neon64_fft_stockham_stage_cf32(
     std::size_t next_stride,
     bool inverse) noexcept -> void
 {
-  for (std::size_t q = 0; q < next_stride; ++q)
-  {
-    scalar::fft_stockham_tail(src, dst, twiddles, radix, sub_len, next_stride, 0, q, inverse);
-  }
+  fft_stockham_simd<neon64_fft_ops>::stage(src, dst, twiddles, radix, sub_len, next_stride, inverse);
 }
 
 auto neon64_viterbi_acs_i16(
@@ -797,7 +808,7 @@ auto neon64_fft_stockham_l1_cf32(
     std::size_t next_stride,
     bool inverse) noexcept -> void
 {
-  fft_stockham_l1_generic(src, dst, radix, next_stride, 0, inverse);
+  fft_stockham_simd<neon64_fft_ops>::stage(src, dst, nullptr, radix, 1, next_stride, inverse);
 }
 
 

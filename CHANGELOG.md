@@ -84,6 +84,10 @@ is a compile error at the old call site, not a silent change of meaning.
   polling every 25 us (sources still poll, every 50 us). An idle-heavy
   ten-node graph used 61% less CPU. `run_threaded(n)` and `start(n)` run the
   graph on a pool of `n` workers.
+- FFT, odd and twice-odd lengths: the Stockham path vectorizes every stage
+  on every target, NEON included, with one shared kernel, and runs pairs of
+  3s as one radix-9 stage. From 30 points up 1.4-3.2x faster than before,
+  and from 45 points up 1.1-2.3x faster than FFTW (1183: 8.7 to 2.7 us).
 - [docs/stability.md](docs/stability.md): what is tested where, what is
   stable, and what each part guarantees.
 

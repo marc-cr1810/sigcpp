@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
-#include "simd/fft_kernels.hpp"
 #include "sig/fft/fft_dit.hpp"
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
+#include "simd/fft_stockham_simd.hpp"
 #include "simd/turbo_batch_kernels.hpp"
 #include "simd/turbo_batch_i16_kernels.hpp"
 
@@ -291,10 +291,7 @@ auto scalar_fft_stockham_stage_cf32(
     std::size_t next_stride,
     bool inverse) noexcept -> void
 {
-  for (std::size_t q = 0; q < next_stride; ++q)
-  {
-    scalar::fft_stockham_tail(src, dst, twiddles, radix, sub_len, next_stride, 0, q, inverse);
-  }
+  stockham_stage_portable(src, dst, twiddles, radix, sub_len, next_stride, inverse);
 }
 
 auto scalar_viterbi_acs_i16(
@@ -408,7 +405,7 @@ auto scalar_fft_stockham_l1_cf32(
     std::size_t next_stride,
     bool inverse) noexcept -> void
 {
-  fft_stockham_l1_generic(src, dst, radix, next_stride, 0, inverse);
+  stockham_stage_portable(src, dst, nullptr, radix, 1, next_stride, inverse);
 }
 
 

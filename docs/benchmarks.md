@@ -37,7 +37,7 @@ taskset -c 2 ./build/sigcpp-bench-ref blocks chains   # or any of: fft resampler
 | 2156 | 11-smooth | 3.53 | 6.15 | 1.74× | 2.38× | 5.9× |
 | 4032 | 7-smooth | 6.09 | 7.75 | 1.27× | 2.20× | 6.8× |
 | 6300 | 7-smooth | 13.7 | 14.2 | 1.04× | 1.95× | 2.1× |
-| 1183 | odd, 13-smooth | 8.70 | 5.89 | **0.68×** | 0.68× | 1.2× |
+| 1183 | odd, 13-smooth | 2.71 | 5.86 | 2.17× | 2.2× | 3.8× |
 | 1009 | prime | 6.50 | 21.1 | 3.25× | 3.31× | 2.2× |
 | 2039 | prime | 13.4 | 20.1 | 1.50× | 2.45× | 7.2× |
 | 4093 | prime | 36.8 | 50.4 | 1.37× | 2.42× | 5.6× |
@@ -46,8 +46,19 @@ The "FFTW estimate" and "pocketfft" columns are ratios against sigcpp. In short:
 - Against FFTW's `MEASURE` plans, sigcpp is 7–17% behind on small powers of two.
 - It is level from 4096 up, and ahead on most lengths with factors of 7, 11 and 13.
 - It is 1.4–3.3× faster on primes.
-- It is behind on odd composite lengths (1183), which still go through the Stockham path.
-- Against FFTW's `ESTIMATE` plans, which need no planning time, it is ahead everywhere except odd lengths.
+- It is 1.1–2.3× faster on odd and twice-odd lengths from 45 points up (table below).
+- Against FFTW's `ESTIMATE` plans, which need no planning time, it is ahead everywhere from 45 points up.
+
+**Odd and twice-odd lengths.** These go through the Stockham path. Until 0.2 it ran the first stage of every odd length, and the columns past the last whole vector of every other stage, in scalar code, and NEON had no vector Stockham kernel at all. Now one kernel vectorizes every stage on every target, and pairs of 3s run as one radix-9 stage. µs per transform:
+
+| N | 45 | 125 | 243 | 486 | 729 | 1183 | 1890 | 2187 | 3125 | 4374 | 19683 | 59049 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sigcpp before | 0.163 | 0.391 | 1.14 | 2.35 | 3.55 | 8.66 | 7.57 | 11.5 | 11.4 | 25.1 | 127 | 412 |
+| sigcpp now | 0.099 | 0.209 | 0.503 | 0.960 | 1.34 | 2.71 | 3.96 | 4.77 | 6.88 | 10.9 | 53.2 | 170 |
+| FFTW measure | 0.112 | 0.358 | 0.820 | 1.50 | 2.71 | 5.86 | 6.11 | 10.1 | 14.8 | 17.7 | 116 | 373 |
+| FFTW / sigcpp | 1.13× | 1.72× | 1.63× | 1.56× | 2.02× | 2.17× | 1.55× | 2.13× | 2.15× | 1.61× | 2.18× | 2.19× |
+
+Below about 30 points FFTW stays ahead, by up to 2× (N = 9: 0.046 against 0.026 µs): there the cost is per call, not per butterfly.
 
 **Buffers off a 64-byte boundary.** A sub-span of a larger capture, or a `std::vector`, is often only 8- or 16-byte aligned. With input and output 8 bytes off a boundary (FFTW planned with `FFTW_UNALIGNED` on the same offset arrays):
 

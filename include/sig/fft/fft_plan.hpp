@@ -332,6 +332,16 @@ private:
       m_stages[m_stage_count++].radix = 11;
       rem /= 11;
     }
+    // Pairs of 3s as one radix-9 stage: one pass over the data instead of
+    // two, and for a power of three the second stage no longer runs at
+    // sub-length 3, narrower than a vector. Not below 28 points, where too few
+    // groups fill a vector and a scalar 9-point butterfly costs more than two
+    // 3-point ones (N = 18: 0.128 us against 0.089).
+    while (n > 27 && (rem % 9) == 0)
+    {
+      m_stages[m_stage_count++].radix = 9;
+      rem /= 9;
+    }
     while ((rem % 7) == 0)
     {
       m_stages[m_stage_count++].radix = 7;
@@ -781,7 +791,7 @@ private:
       }
       else
       {
-        // Odd radices 7, 11 and 13 share one symmetric butterfly: pairing leg j
+        // Odd radices 7, 9, 11 and 13 share one symmetric butterfly: pairing leg j
         // with leg r - j turns the r^2 complex products into (r-1)/2 sums and
         // differences scaled by cos/sin(2*pi*j*u/r), built once per stage here
         // rather than per butterfly. The float path uses the compile-time
@@ -828,6 +838,12 @@ private:
               for (std::size_t j = 1; j <= h; ++j)
               {
                 const std::size_t mm = (j * u) % r;
+                if (mm == 0)
+                {
+                  // Radix 9 at j = u = 3: cos 0 = 1, sin 0 = 0.
+                  acc += sum[j];
+                  continue;
+                }
                 const bool lower = (2 * mm) < r;
                 const std::size_t idx = (lower ? mm : r - mm) - 1;
                 acc += cs[idx] * sum[j];

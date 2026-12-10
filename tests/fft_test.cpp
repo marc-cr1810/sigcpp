@@ -988,3 +988,69 @@ TEST_CASE("A misaligned output gives the aligned output's bits, staged or not", 
     }
   }
 }
+
+TEST_CASE("Odd and twice-odd plans match an independent reference on every target", "[fft][stockham]")
+{
+  // The Stockham path, for lengths not divisible by four. Chosen to reach each
+  // case of its vector kernels:
+  //   radix 9 first, later, and repeated (9, 27, 81, 243, 729, 2187, 19683);
+  //   radix 9 with other factors (45, 63, 99, 117, 1215) and twice odd (18, 162, 4374);
+  //   sub-length-1 stages whose group count leaves a remainder below a vector
+  //   (35: 5 groups of 7) or is exactly one vector (45: radix 9 first, 5 groups);
+  //   sub-lengths that are not a multiple of the vector, so the last vector
+  //   overlaps (125, 625, 1183, 3125);
+  //   radix 2 last at an odd sub-length (30, 250, 1890, 6250);
+  //   tiny lengths where every stage is narrower than a vector (3, 6, 9, 15, 25).
+  constexpr std::array<std::size_t, 37> SIZES = {
+      3, 5, 6, 7, 9, 11, 13, 15, 18, 25, 27, 30, 35, 45, 63, 81, 99, 117, 121, 125, 143,
+      162, 169, 243, 250, 625, 729, 1183, 1215, 1890, 2187, 3125, 4374, 6250, 15015, 19683, 3 * 5 * 7 * 9 * 11 * 13};
+  std::mt19937 rng(0x5709u);
+  std::uniform_real_distribution<double> dist(-1.0, 1.0);
+  const auto norm = fft_norm_e::none;
+
+  for (const std::size_t n : SIZES)
+  {
+    std::vector<std::complex<double>> src(n);
+    for (auto& x : src)
+    {
+      x = {dist(rng), dist(rng)};
+    }
+    fft_plan_t<double> plan_d(n);
+    fft_plan_t<float> plan_f(n);
+    REQUIRE(plan_d.valid());
+    REQUIRE(plan_f.valid());
+
+    for (const bool inverse : {false, true})
+    {
+      INFO("n=" << n << " inverse=" << inverse);
+      const auto ref = ref_dft_any(src, inverse);
+
+      aligned_buffer_t<std::complex<double>> in_d(n);
+      aligned_buffer_t<std::complex<double>> out_d(n);
+      std::copy_n(src.data(), n, in_d.data());
+      REQUIRE((inverse ? plan_d.inverse(in_d.span(), out_d.span(), norm) : plan_d.forward(in_d.span(), out_d.span(), norm)));
+      REQUIRE(rel_rms_error(out_d.data(), ref) < 1e-12);
+
+      aligned_buffer_t<std::complex<float>> in_f(n);
+      aligned_buffer_t<std::complex<float>> out_f(n + 1);
+      for (const auto arch : simd::supported_archs())
+      {
+        INFO("arch=" << simd::to_string(arch));
+        REQUIRE(simd::select_arch(arch));
+        for (std::size_t i = 0; i < n; ++i)
+        {
+          in_f[i] = {static_cast<float>(src[i].real()), static_cast<float>(src[i].imag())};
+        }
+        // A guard value past the end catches a vector store that runs over.
+        out_f[n] = {12345.0F, -6789.0F};
+        const auto out = out_f.span().first(n);
+        REQUIRE((inverse ? plan_f.inverse(in_f.span(), out, norm) : plan_f.forward(in_f.span(), out, norm)));
+        REQUIRE(rel_rms_error(out_f.data(), ref) < 2e-6);
+        REQUIRE(out_f[n] == std::complex<float>(12345.0F, -6789.0F));
+        REQUIRE((inverse ? plan_f.inverse(in_f.span(), in_f.span(), norm) : plan_f.forward(in_f.span(), in_f.span(), norm)));
+        REQUIRE(rel_rms_error(in_f.data(), ref) < 2e-6);
+      }
+      (void)simd::reset_arch();
+    }
+  }
+}
