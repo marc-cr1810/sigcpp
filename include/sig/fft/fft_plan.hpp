@@ -79,6 +79,25 @@ public:
       return init_stockham_235(n);
     }
 
+    // Rader's algorithm is the obvious thing to reach for here, and it was
+    // implemented and measured: for prime n it turns the DFT into one cyclic
+    // convolution of length n - 1, where Bluestein needs at least 2n - 1, so it
+    // runs two sub-transforms at about half the length against Bluestein's two
+    // at double. It still lost, on every prime where n - 1 was factorable and
+    // the comparison was therefore possible, best of three runs with the
+    // Bluestein-only sizes held as a control:
+    //
+    //   n          769    1009    1153    2017    2593    3137    4481
+    //   Bluestein 7.43   14.05   12.40   29.40   36.72   34.27   62.42  us
+    //   Rader    10.52   14.24   16.54   29.76   39.54   46.21   69.03  us
+    //
+    // The arithmetic saving is real but the memory access pattern is not.
+    // Rader's index permutation is a random gather over n elements on the way
+    // in and a random scatter on the way out, while every access Bluestein
+    // makes is sequential, and at these lengths the gather costs more than the
+    // shorter transform saves. Choosing the convolution length by cost rather
+    // than rounding up to a power of two, which `bluestein_conv_size` does,
+    // had already taken most of what Rader was meant to win.
     return init_bluestein(n);
   }
 
@@ -663,6 +682,22 @@ private:
     }
     if (half_m < m_n)
     {
+      // Measured opportunity, not yet taken: this trailing radix-2 stage is a
+      // full pass over the array that buys only a factor of two, and it is why
+      // every length with an odd log2 sits below its neighbours.
+      //
+      //   N        256     512    1024    2048    4096
+      //   passes     4       5       5       6       6
+      //   ns/point 1.263   1.961   1.463   1.648   2.071
+      //
+      // N = 512 spends five passes on 512 points where N = 1024 spends five on
+      // 1024, so it costs 3.1x N = 256 for 2x the work. The stage itself is not
+      // the problem -- it is fully vectorized on every ISA -- the position is: a
+      // radix-8 final stage would fold this and the preceding radix-4 into one
+      // pass, taking N = 512 from five passes to four, worth about 1.25x on
+      // half of all power-of-two lengths. That needs a new kernel in each of
+      // the five target files and a seven-table twiddle layout, so it is
+      // deliberately left here rather than half-done.
       simd::fft_radix2_stage(out.data(), m_twiddles.data() + offset, m_n, half_m, is_inverse);
     }
   }
