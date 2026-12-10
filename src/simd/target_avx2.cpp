@@ -869,15 +869,23 @@ auto avx2_fft_stockham_stage_cf32(
   const std::size_t l = sub_len;
   const std::size_t rl = radix * l;
 
-  if (l >= 4 && (radix == 7 || radix == 11))
+  // The stage template is generic in the radix, so every odd radix with a
+  // constant table gets the vectorized path. Leaving 13 out sent lengths with a
+  // factor of 13 down the scalar tail: N = 1183 = 7 * 13^2 ran at 79 MSPS where
+  // comparable 7- and 11-smooth lengths ran at 400 to 500.
+  if (l >= 4 && (radix == 7 || radix == 11 || radix == 13))
   {
     if (radix == 7)
     {
       avx2_fft_stockham_odd_stage<7>(src, dst, twiddles, l, next_stride, inverse);
     }
-    else
+    else if (radix == 11)
     {
       avx2_fft_stockham_odd_stage<11>(src, dst, twiddles, l, next_stride, inverse);
+    }
+    else
+    {
+      avx2_fft_stockham_odd_stage<13>(src, dst, twiddles, l, next_stride, inverse);
     }
     return;
   }

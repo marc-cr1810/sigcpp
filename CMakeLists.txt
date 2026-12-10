@@ -23,6 +23,9 @@ include(FetchContent)
 option(SIGCPP_BUILD_TESTS       "Build unit tests and freestanding/noexcept gates" ON)
 option(SIGCPP_BUILD_BENCHMARKS  "Build throughput micro-benchmarks"                ON)
 option(SIGCPP_INSTALL           "Generate CMake and pkg-config install rules"      ON)
+# Off by default: it needs third-party libraries, and a fresh clone must
+# configure without them.
+option(SIGCPP_BENCH_REFERENCE   "Build the reference-library comparison benchmark"  OFF)
 
 set(SIGCPP_PUBLIC_HEADERS
   include/sig/sig.hpp
@@ -182,6 +185,65 @@ if(SIGCPP_BUILD_BENCHMARKS)
   add_executable(sigcpp-bench tools/bench_m1.cpp)
   target_link_libraries(sigcpp-bench PRIVATE sigcpp)
   list(APPEND SIGCPP_WARNING_TARGETS sigcpp-bench)
+endif()
+
+# Comparison against established implementations. Every reference is optional
+# and probed independently, so this target builds with any subset of them --
+# including none, in which case it reports sigcpp alone and names what was
+# missing. Nothing here is a hard dependency and nothing is downloaded.
+if(SIGCPP_BENCH_REFERENCE)
+  add_executable(sigcpp-bench-ref tools/bench_ref.cpp)
+  target_link_libraries(sigcpp-bench-ref PRIVATE sigcpp)
+  list(APPEND SIGCPP_WARNING_TARGETS sigcpp-bench-ref)
+
+  set(SIGCPP_REF_FOUND "")
+  set(SIGCPP_REF_MISSING "")
+
+  # FFTW 3, single precision. Also used as a correctness oracle, not only a
+  # speed reference.
+  find_path(FFTW3_INCLUDE_DIR fftw3.h)
+  find_library(FFTW3F_LIBRARY NAMES fftw3f)
+  if(FFTW3_INCLUDE_DIR AND FFTW3F_LIBRARY)
+    target_include_directories(sigcpp-bench-ref SYSTEM PRIVATE "${FFTW3_INCLUDE_DIR}")
+    target_link_libraries(sigcpp-bench-ref PRIVATE "${FFTW3F_LIBRARY}")
+    target_compile_definitions(sigcpp-bench-ref PRIVATE SIGCPP_HAVE_FFTW=1)
+    list(APPEND SIGCPP_REF_FOUND "fftw3f")
+  else()
+    target_compile_definitions(sigcpp-bench-ref PRIVATE SIGCPP_HAVE_FFTW=0)
+    list(APPEND SIGCPP_REF_MISSING "fftw3f (libfftw3-dev)")
+  endif()
+
+  # pocketfft is header-only and not packaged, so point POCKETFFT_INCLUDE_DIR at
+  # a checkout: -DPOCKETFFT_INCLUDE_DIR=/path/to/pocketfft
+  find_path(POCKETFFT_INCLUDE_DIR pocketfft_hdronly.h)
+  if(POCKETFFT_INCLUDE_DIR)
+    target_include_directories(sigcpp-bench-ref SYSTEM PRIVATE "${POCKETFFT_INCLUDE_DIR}")
+    target_compile_definitions(sigcpp-bench-ref PRIVATE SIGCPP_HAVE_POCKETFFT=1)
+    list(APPEND SIGCPP_REF_FOUND "pocketfft")
+  else()
+    target_compile_definitions(sigcpp-bench-ref PRIVATE SIGCPP_HAVE_POCKETFFT=0)
+    list(APPEND SIGCPP_REF_MISSING "pocketfft (-DPOCKETFFT_INCLUDE_DIR=...)")
+  endif()
+
+  # liquid-dsp, for the resampler comparison.
+  find_path(LIQUID_INCLUDE_DIR liquid/liquid.h)
+  find_library(LIQUID_LIBRARY NAMES liquid)
+  if(LIQUID_INCLUDE_DIR AND LIQUID_LIBRARY)
+    target_include_directories(sigcpp-bench-ref SYSTEM PRIVATE "${LIQUID_INCLUDE_DIR}")
+    target_link_libraries(sigcpp-bench-ref PRIVATE "${LIQUID_LIBRARY}")
+    target_compile_definitions(sigcpp-bench-ref PRIVATE SIGCPP_HAVE_LIQUID=1)
+    list(APPEND SIGCPP_REF_FOUND "liquid")
+  else()
+    target_compile_definitions(sigcpp-bench-ref PRIVATE SIGCPP_HAVE_LIQUID=0)
+    list(APPEND SIGCPP_REF_MISSING "liquid (libliquid-dev)")
+  endif()
+
+  if(SIGCPP_REF_FOUND)
+    message(STATUS "sigcpp reference bench: found ${SIGCPP_REF_FOUND}")
+  endif()
+  if(SIGCPP_REF_MISSING)
+    message(STATUS "sigcpp reference bench: not found ${SIGCPP_REF_MISSING}")
+  endif()
 endif()
 
 if(SIGCPP_BUILD_TESTS)

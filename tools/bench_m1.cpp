@@ -577,6 +577,201 @@ auto main() -> int
                 pipe_msps, ring_msps);
   }
 
+  // ---------------------------------------------------------------------------
+  // Awkward FFT lengths.
+  //
+  // Benchmarking powers of two alone hides precisely the cases a mixed-radix
+  // implementation gets wrong. Each row below names how the length is routed,
+  // so a regression points at the stage that caused it, and the per-point cost
+  // is what to compare across rows -- not the microseconds, which scale with N.
+  // ---------------------------------------------------------------------------
+  {
+    struct fft_case_t
+    {
+      std::size_t n;
+      const char* routing;
+    };
+    constexpr std::array<fft_case_t, 18> CASES{{
+        {256, "pow2, 4 radix-4"},
+        {512, "pow2 + radix-2 tail"},
+        {1024, "pow2, 5 radix-4"},
+        {2048, "pow2 + radix-2 tail"},
+        {4096, "pow2, 6 radix-4"},
+        {1200, "5-smooth"},
+        {3840, "5-smooth"},
+        {1400, "radix-7"},
+        {3584, "radix-7"},
+        {2016, "63 * 32, radix-7"},
+        {4032, "63 * 64, radix-7"},
+        {1408, "radix-11"},
+        {2156, "radix-7 and 11"},
+        {1183, "radix-7 and 13"},
+        {1536, "LTE K, 5-smooth"},
+        {6144, "LTE K, 5-smooth"},
+        {1009, "prime, Bluestein"},
+        {2039, "prime, rough n-1"},
+    }};
+
+    std::printf("\n");
+    std::printf("FFT across awkward lengths (MSPS, and nanoseconds per point)\n");
+    std::printf("%-7s %-22s", "N", "routing");
+    for (const auto arch : simd::supported_archs())
+    {
+      std::printf(" %14s", simd::to_string(arch).data());
+    }
+    std::printf("\n%s\n", std::string(30 + 15 * simd::supported_archs().size(), '-').c_str());
+
+    for (const auto& fc : CASES)
+    {
+      fft_plan_t<float> plan;
+      if (!plan.configure(fc.n))
+      {
+        std::printf("%-7zu %-22s  configure failed\n", fc.n, fc.routing);
+        continue;
+      }
+      aligned_buffer_t<std::complex<float>> fin(fc.n);
+      aligned_buffer_t<std::complex<float>> fout(fc.n);
+      for (std::size_t i = 0; i < fc.n; ++i)
+      {
+        fin[i] = a[i % N];
+      }
+
+      std::printf("%-7zu %-22s", fc.n, fc.routing);
+      for (const auto arch : simd::supported_archs())
+      {
+        (void)simd::select_arch(arch);
+        const int iters = static_cast<int>(std::max<std::size_t>(200, 4000000 / fc.n));
+        const double msps = measure_msps(fc.n, iters, [&]()
+                                         {
+                                           (void)plan.forward(fin.span(), fout.span());
+                                           sink += fout[1].real();
+                                         });
+        std::printf(" %8.1f/%4.2f", msps, msps > 0.0 ? 1000.0 / msps : 0.0);
+      }
+      std::printf("\n");
+    }
+    (void)simd::reset_arch();
+  }
+
+  // ---------------------------------------------------------------------------
+  // FEC throughput at equal quality.
+  //
+  // A decoder speed with no error rate beside it is not a result: iterating
+  // fewer times, or quantizing harder, buys throughput by giving away coding
+  // gain. So every row here is measured on a real AWGN channel at a fixed
+  // Eb/N0 and reports the bit and block error rate it achieved next to the
+  // megabits it achieved them at. The int16 path exists to be twice as fast,
+  // and the only way to see that it is not also worse is to print both.
+  // ---------------------------------------------------------------------------
+  {
+    constexpr std::size_t K = 512;
+    constexpr std::size_t FRAMES = 32;
+    constexpr std::size_t BLOCK_SETS = 8;
+
+    turbo_encoder_t enc(K);
+    turbo_decoder_t dec;
+    (void)dec.configure_lte(K, /*enable_batch=*/true);
+    const std::size_t n = enc.coded_size();
+    const double rate = static_cast<double>(K) / static_cast<double>(n);
+
+    std::printf("\n");
+    std::printf("LTE turbo at equal quality, K=%zu, 8 iterations, QPSK over AWGN\n", K);
+    std::printf("(real transport blocks: %zu data bits + gCRC24B, which is what makes the\n", K - 24);
+    std::printf(" CRC-aided stop row meaningful -- on blocks carrying no CRC the hook can\n");
+    std::printf(" never fire and measures only its own overhead)\n");
+    std::printf("%-8s %-22s %10s %12s %10s\n", "Eb/N0", "path", "Mbps", "BER", "BLER");
+    std::printf("%s\n", std::string(66, '-').c_str());
+
+    for (const double ebn0 : {0.5, 1.0, 1.5})
+    {
+      const auto n0 = static_cast<float>(eb_n0_to_noise_variance(ebn0, 2.0 * rate));
+
+      // One fixed set of channel realizations, decoded by every path, so the
+      // error rates differ only by the arithmetic.
+      aligned_buffer_t<float> llrs(FRAMES * BLOCK_SETS * n);
+      aligned_buffer_t<uint8_t> tx(FRAMES * BLOCK_SETS * K);
+      {
+        prng_t rng(0xBEEFu);
+        channel_sim_t<float> chan(0xC0DEu);
+        chan.set_noise_variance(n0);
+        psk_modem_t<float, 4> qpsk;
+        aligned_buffer_t<uint8_t> info(K);
+        aligned_buffer_t<uint8_t> coded(n);
+        aligned_buffer_t<std::complex<float>> sym(n / 2);
+        aligned_buffer_t<float> one_llr(n);
+        for (std::size_t f = 0; f < FRAMES * BLOCK_SETS; ++f)
+        {
+          for (std::size_t i = 0; i < K - 24; ++i)
+          {
+            info[i] = static_cast<uint8_t>(rng.next_u64() & 1U);
+          }
+          (void)crc24b_lte_t::attach_bits(info.span().first(K - 24), info.span());
+          for (std::size_t i = 0; i < K; ++i)
+          {
+            tx[f * K + i] = info[i];
+          }
+          (void)enc.encode(info.span(), coded.span());
+          (void)qpsk.modulate_bits(coded.span(), sym.span());
+          (void)chan.apply(sym.span(), sym.span());
+          (void)qpsk.demodulate_llr(sym.span(), n0, one_llr.span());
+          std::copy_n(one_llr.data(), n, llrs.data() + f * n);
+        }
+      }
+
+      aligned_buffer_t<uint8_t> out(FRAMES * BLOCK_SETS * K);
+      const auto report = [&](const char* name, auto&& run)
+      {
+        const double mbps = measure_msps(FRAMES * BLOCK_SETS * K, 8, [&]()
+                                         {
+                                           run();
+                                           sink += static_cast<float>(out[0]);
+                                         });
+        run();
+        std::size_t bit_errors = 0;
+        std::size_t block_errors = 0;
+        for (std::size_t f = 0; f < FRAMES * BLOCK_SETS; ++f)
+        {
+          std::size_t e = 0;
+          for (std::size_t i = 0; i < K; ++i)
+          {
+            e += (tx[f * K + i] != out[f * K + i]) ? 1U : 0U;
+          }
+          bit_errors += e;
+          block_errors += e != 0U ? 1U : 0U;
+        }
+        const double total = static_cast<double>(FRAMES * BLOCK_SETS * K);
+        std::printf("%-8.2f %-22s %10.2f %12.3e %10.4f\n", ebn0, name, mbps,
+                    static_cast<double>(bit_errors) / total,
+                    static_cast<double>(block_errors) / static_cast<double>(FRAMES * BLOCK_SETS));
+      };
+
+      report("single-frame f32", [&]
+             {
+               for (std::size_t f = 0; f < FRAMES * BLOCK_SETS; ++f)
+               {
+                 (void)dec.decode(llrs.span().subspan(f * n, n), out.span().subspan(f * K, K), 8);
+               }
+             });
+      report("batch-8 f32", [&]
+             {
+               (void)dec.decode_batch(llrs.span(), out.span(), FRAMES * BLOCK_SETS, 8, false);
+             });
+      report("batch-16 int16", [&]
+             {
+               (void)dec.decode_batch_i16(llrs.span(), out.span(), FRAMES * BLOCK_SETS, 8);
+             });
+      report("single-frame + CRC stop", [&]
+             {
+               for (std::size_t f = 0; f < FRAMES * BLOCK_SETS; ++f)
+               {
+                 (void)dec.decode(llrs.span().subspan(f * n, n), out.span().subspan(f * K, K), 8, false,
+                                  lte_crc24b_stop_hook());
+               }
+             });
+      std::printf("\n");
+    }
+  }
+
   (void)sink;
   (void)simd::reset_arch();
   return 0;
