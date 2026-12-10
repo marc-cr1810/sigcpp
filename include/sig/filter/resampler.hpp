@@ -198,8 +198,10 @@ public:
 
     // Per-sample while a window still reaches back into the previous call's
     // samples; once `taps` samples of this call are consumed every window lies
-    // inside `in` and the block kernel can index it directly.
-    while (out_idx < out.size() && in_idx < taps)
+    // inside `in` and the block kernel can index it directly. A type with no
+    // block kernel stays here for the whole call: stopping at `taps` there
+    // left everything after it unprocessed, every call.
+    while (out_idx < out.size() && (!detail::resamp_block_available<SampleT, TapT>() || in_idx < taps))
     {
       if (m_in_needed > 0)
       {
@@ -793,8 +795,9 @@ private:
     // Per-sample prologue, for as long as a window would reach back into the
     // previous call's samples. Once `taps` samples of this call have been
     // consumed every window lies wholly inside `in`, and the block path can
-    // index it directly instead of going through the delay line.
-    while (out_idx < out.size() && in_idx < taps)
+    // index it directly instead of going through the delay line. Types with
+    // no block kernel (real, double) run the whole call here.
+    while (out_idx < out.size() && (!detail::resamp_block_available<SampleT, TapT>() || in_idx < taps))
     {
       if (m_in_needed > 0)
       {

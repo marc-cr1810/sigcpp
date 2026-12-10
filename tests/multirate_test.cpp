@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <complex>
+#include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
@@ -274,4 +275,66 @@ TEST_CASE("pfb_channelizer_t and pfb_synthesizer_t demultiplex and multiplex mul
       REQUIRE_THAT(f_rf, WithinAbs(3.0f / static_cast<float>(M), 2e-3f));
     }
   }
+}
+
+// Only complex float has a block kernel; every other sample type runs the
+// per-sample path. That path used to stop once `taps` inputs of a call were
+// consumed -- the point where the block kernel takes over -- so real and
+// double resamplers produced a handful of outputs per call and reported the
+// rest unconsumed. Each type is run over one whole buffer and held to the
+// complex-float result on the same real-valued input.
+TEST_CASE("Resamplers run whole buffers for every sample type, not only complex float", "[filter][resampler]")
+{
+  constexpr std::size_t N = 6000;
+  std::vector<float> x(N);
+  for (std::size_t i = 0; i < N; ++i)
+  {
+    const auto t = static_cast<double>(i);
+    x[i] = static_cast<float>(std::sin(0.05 * t) + 0.3 * std::cos(0.31 * t));
+  }
+
+  const auto check = [&](auto make, const char* name)
+  {
+    // Reference: the complex-float block path, on x + 0j.
+    auto ref = make(std::complex<float>{});
+    std::vector<std::complex<float>> xc(x.begin(), x.end());
+    std::vector<std::complex<float>> yc(2 * N);
+    const auto rio = ref.process(std::span<const std::complex<float>>(xc), std::span<std::complex<float>>(yc));
+    REQUIRE(rio.consumed == N);
+
+    const auto run = [&](auto sample)
+    {
+      using T = decltype(sample);
+      auto r = make(T{});
+      std::vector<T> xt(N);
+      for (std::size_t i = 0; i < N; ++i)
+      {
+        xt[i] = static_cast<T>(x[i]);
+      }
+      std::vector<T> y(2 * N);
+      const auto io = r.process(std::span<const T>(xt), std::span<T>(y));
+      INFO(name << " consumed " << io.consumed << " produced " << io.produced << " vs " << rio.produced);
+      REQUIRE(io.consumed == N);
+      REQUIRE(io.produced == rio.produced);
+      for (std::size_t i = 0; i < io.produced; ++i)
+      {
+        if constexpr (std::is_same_v<T, std::complex<double>>)
+        {
+          REQUIRE_THAT(y[i].real(), WithinAbs(yc[i].real(), 1e-5));
+        }
+        else
+        {
+          REQUIRE_THAT(static_cast<double>(y[i]), WithinAbs(yc[i].real(), 1e-5));
+        }
+      }
+    };
+    run(float{});
+    run(double{});
+    run(std::complex<double>{});
+  };
+
+  check([](auto s) { return polyphase_resampler_t<decltype(s)>(3, 2, 16, 60.0); }, "polyphase 3/2");
+  check([](auto s) { return polyphase_resampler_t<decltype(s)>(1, 5, 16, 60.0); }, "polyphase 1/5");
+  check([](auto s) { return arbitrary_resampler_t<decltype(s)>(0.7183, 16, 64, 60.0); }, "arbitrary 0.7183");
+  check([](auto s) { return arbitrary_resampler_t<decltype(s)>(1.37, 16, 64, 60.0); }, "arbitrary 1.37");
 }
