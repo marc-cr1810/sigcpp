@@ -277,14 +277,22 @@ struct llr8_t
   }
 
   // Saturates to [-127, +127] and rounds half away from zero; a NaN gives -127.
-  // Branch free: demappers call this once per bit, on values whose sign and
-  // range change from bit to bit. Its old range and sign tests, and the
-  // constructor's second clamp after them, were 97% of the 64-QAM soft
-  // demapper's branch mispredictions and 44% of its time.
+  //
+  // Branch free, with no floating-point comparison: the clamp works on the
+  // magnitude's bit pattern, which orders like an unsigned integer. With float
+  // compares GCC either branched (taking the saturated path to a constant) or,
+  // under its default -ftrapping-math, refused to vectorize a loop of these;
+  // demappers call this once per bit, on values whose sign and saturation are
+  // random, and the branches were nearly all of their mispredictions.
   [[nodiscard]] static constexpr auto quantize(float llr, float scale = 16.0f) noexcept -> llr8_t
   {
-    const float s = std::max(-127.0f, std::min(llr * scale, 127.0f));
-    const float half = std::bit_cast<float>((std::bit_cast<uint32_t>(s) & 0x8000'0000U) | 0x3F00'0000U); // +-0.5
+    constexpr uint32_t SIGN = 0x8000'0000U;
+    constexpr uint32_t INF = 0x7F80'0000U;
+    const uint32_t u = std::bit_cast<uint32_t>(llr * scale);
+    const uint32_t mag = u & ~SIGN;
+    const uint32_t sign = (u & SIGN) | (mag > INF ? SIGN : 0U); // a NaN counts as negative
+    const float s = std::bit_cast<float>(sign | std::min(mag, std::bit_cast<uint32_t>(127.0f)));
+    const float half = std::bit_cast<float>(sign | std::bit_cast<uint32_t>(0.5f));
     llr8_t q;
     q.raw = static_cast<int8_t>(static_cast<int32_t>(s + half)); // in range already: skip the constructor's clamp
     return q;

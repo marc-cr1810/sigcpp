@@ -107,6 +107,7 @@ For bulk wire-speed conversions, use [`sig::simd::ci16_to_cf32`](simd_dispatch.m
 
 * Positive values favour bit `0`; negative values favour bit `1` (`llr.hard_bit()`).
 * Excluding `-128` makes unary negation (`-llr`) and SIMD sign-flip instructions (`pshufb`/`psignb`) algebraically closed without `-128` wrapping onto itself.
+* `llr8_t::quantize(llr, scale)` saturates `llr * scale` to `[-127, +127]` and rounds half away from zero; a NaN gives `-127`. The block kernel `sig::simd::quantize_llr8` rounds half to even, so at exact halves the two differ by one.
 
 ```cpp
 auto soft = sig::llr8_t::quantize(-3.2f, /*scale=*/16.0f);

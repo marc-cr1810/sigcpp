@@ -128,12 +128,16 @@ is a compile error at the old call site, not a silent change of meaning.
   to 7 ns). From 2 to 64 points the slowest length against FFTW is now at
   0.89x, where it was at 0.40x (39 points). Double, in scalar kernels for 2 to 24 points: 1.3-8.4x faster.
   The plan's own per-call cost fell from about 9 to 4 ns.
-- Soft demapping to 8-bit LLRs: `llr8_t::quantize` is branch free and no
-  longer clamps twice, and the soft demappers choose Max-Log or Log-MAP at
-  compile time. Found with `perf`: the quantizer's branches were 97% of the
-  64-QAM demapper's mispredictions. 64-QAM 1.8x faster, 16-QAM 1.5x, QPSK
-  1.1x; 64-QAM is now 5.5x faster than liquid-dsp. The output is bit for bit
-  the same, but a NaN LLR now quantizes to -127, where the conversion was
+- Soft demapping to 8-bit LLRs (`demodulate_llr8`): the PSK and QAM demappers
+  demap 64 symbols at a time to float LLRs, then quantize them in one loop,
+  and choose Max-Log or Log-MAP at compile time. `llr8_t::quantize` clamps on
+  the magnitude's bit pattern instead of comparing floats: with float compares
+  GCC branched on saturation (two mispredictions per 64-QAM symbol, found with
+  `perf`) and, under its default `-ftrapping-math`, would not vectorize a loop
+  of them. Cycles per symbol at `-march=native`: QPSK 50 to 1.8, 16-QAM 78 to
+  7.9, 64-QAM 134 to 16; at plain `-O3`, 2.8-12x faster. 64-QAM is now 24x
+  faster than liquid-dsp, where it was 2.3x. The output is bit for bit the
+  same, but a NaN LLR now quantizes to -127, where the conversion was
   undefined.
 - [docs/stability.md](docs/stability.md): what is tested where, what is
   stable, and what each part guarantees.

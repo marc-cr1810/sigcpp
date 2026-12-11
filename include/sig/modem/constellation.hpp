@@ -92,6 +92,19 @@ template <bool Exact, real_sample_c T>
   }
 }
 
+// Soft demappers produce 8-bit LLRs a block at a time: float LLRs for up to
+// this many symbols, then one quantizing loop over them, which vectorizes.
+inline constexpr std::size_t LLR8_BLOCK_SYMBOLS = 64;
+
+template <real_sample_c T>
+SIG_ALWAYS_INLINE auto quantize_llr8_block(const T* in, std::size_t n, float scale, llr8_t* out) noexcept -> void
+{
+  for (std::size_t i = 0; i < n; ++i)
+  {
+    out[i] = llr8_t::quantize(static_cast<float>(in[i]), scale);
+  }
+}
+
 } // namespace detail
 
 // Gray-coded M-PSK modulator and soft/hard demodulator (`Order` = 2, 4, 8, 16, 32, 64).
@@ -266,14 +279,12 @@ public:
     {
       return std::unexpected(error_e::buffer_too_small);
     }
-    for (std::size_t s = 0; s < rx_symbols.size(); ++s)
+    std::array<T, detail::LLR8_BLOCK_SYMBOLS * BITS_PER_SYMBOL> llr{};
+    for (std::size_t s = 0; s < rx_symbols.size(); s += detail::LLR8_BLOCK_SYMBOLS)
     {
-      std::array<T, BITS_PER_SYMBOL> local_llr{};
-      (void)demodulate_llr(rx_symbols.subspan(s, 1), noise_variance, local_llr, log_map_e::max_log);
-      for (std::size_t i = 0; i < BITS_PER_SYMBOL; ++i)
-      {
-        llr_out[s * BITS_PER_SYMBOL + i] = llr8_t::quantize(static_cast<float>(local_llr[i]), static_cast<float>(quant_scale));
-      }
+      const std::size_t n = std::min(detail::LLR8_BLOCK_SYMBOLS, rx_symbols.size() - s);
+      (void)demodulate_llr(rx_symbols.subspan(s, n), noise_variance, llr, log_map_e::max_log);
+      detail::quantize_llr8_block(llr.data(), n * BITS_PER_SYMBOL, static_cast<float>(quant_scale), llr_out.data() + s * BITS_PER_SYMBOL);
     }
     return out_bits;
   }
@@ -448,15 +459,12 @@ public:
     }
     const T inv_var = T{1} / std::max(noise_variance, T{1e-12});
 
-    for (std::size_t s = 0; s < rx_symbols.size(); ++s)
+    std::array<T, detail::LLR8_BLOCK_SYMBOLS * BITS_PER_SYMBOL> llr{};
+    for (std::size_t s = 0; s < rx_symbols.size(); s += detail::LLR8_BLOCK_SYMBOLS)
     {
-      std::array<T, BITS_PER_SYMBOL> local{};
-      demap_rail_llr<false>(rx_symbols[s].real(), inv_var, std::span<T>{local.data(), RAIL_BITS});
-      demap_rail_llr<false>(rx_symbols[s].imag(), inv_var, std::span<T>{local.data() + RAIL_BITS, RAIL_BITS});
-      for (std::size_t i = 0; i < BITS_PER_SYMBOL; ++i)
-      {
-        llr_out[s * BITS_PER_SYMBOL + i] = llr8_t::quantize(static_cast<float>(local[i]), static_cast<float>(quant_scale));
-      }
+      const std::size_t n = std::min(detail::LLR8_BLOCK_SYMBOLS, rx_symbols.size() - s);
+      demap_symbols<false>(rx_symbols.subspan(s, n), inv_var, llr);
+      detail::quantize_llr8_block(llr.data(), n * BITS_PER_SYMBOL, static_cast<float>(quant_scale), llr_out.data() + s * BITS_PER_SYMBOL);
     }
     return out_bits;
   }

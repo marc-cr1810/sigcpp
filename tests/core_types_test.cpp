@@ -2,7 +2,10 @@
 #define SIG_DEFINE_ALLOC_HOOKS
 #include "alloc_guard.hpp"
 
+#include <bit>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
@@ -49,6 +52,54 @@ TEST_CASE("llr8_t excludes INT8_MIN and stays closed under negation", "[core][ty
   REQUIRE(llr8_t::quantize(-1.5f, 10.0f).hard_bit() == 1);
   REQUIRE(llr8_t::sat_add(llr8_t{-90}, llr8_t{-90}).raw == -127);
   REQUIRE(llr8_t::sat_add(llr8_t{90}, llr8_t{90}).raw == 127);
+}
+
+TEST_CASE("llr8_t::quantize saturates and rounds half away from zero, branch free", "[core][types][llr8]")
+{
+  STATIC_REQUIRE(llr8_t::quantize(126.5f, 1.0f).raw == 127);
+  STATIC_REQUIRE(llr8_t::quantize(126.49f, 1.0f).raw == 126);
+  STATIC_REQUIRE(llr8_t::quantize(-126.5f, 1.0f).raw == -127);
+  STATIC_REQUIRE(llr8_t::quantize(0.5f, 1.0f).raw == 1);
+  STATIC_REQUIRE(llr8_t::quantize(-0.5f, 1.0f).raw == -1);
+  STATIC_REQUIRE(llr8_t::quantize(0.49f, 1.0f).raw == 0);
+  STATIC_REQUIRE(llr8_t::quantize(-0.0f, 1.0f).raw == 0);
+  STATIC_REQUIRE(llr8_t::quantize(2.0f).raw == 32);
+
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  REQUIRE(llr8_t::quantize(inf, 1.0f).raw == 127);
+  REQUIRE(llr8_t::quantize(-inf, 1.0f).raw == -127);
+  REQUIRE(llr8_t::quantize(nan, 1.0f).raw == -127);
+  REQUIRE(llr8_t::quantize(-nan, 1.0f).raw == -127);
+
+  // The clamp works on bit patterns. Against the plain branching form, over a
+  // stride through every finite float and at several scales:
+  const auto reference = [](float llr, float scale) -> int
+  {
+    const float s = llr * scale;
+    if (s >= 127.0f)
+    {
+      return 127;
+    }
+    if (s <= -127.0f)
+    {
+      return -127;
+    }
+    return static_cast<int>(s >= 0.0f ? (s + 0.5f) : (s - 0.5f));
+  };
+  std::size_t mismatches = 0;
+  for (const float scale : {1.0f, 16.0f, 0.37f})
+  {
+    for (uint64_t bits = 0; bits < (uint64_t{1} << 32); bits += 65537)
+    {
+      const float x = std::bit_cast<float>(static_cast<uint32_t>(bits));
+      if (!std::isnan(x) && llr8_t::quantize(x, scale).raw != reference(x, scale))
+      {
+        ++mismatches;
+      }
+    }
+  }
+  REQUIRE(mismatches == 0);
 }
 
 TEST_CASE("Static and aligned buffers enforce 64-byte SIMD alignment", "[core][buffer]")

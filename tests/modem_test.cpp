@@ -118,6 +118,40 @@ TEST_CASE("PSK and square QAM constellations have unit average energy and strict
   REQUIRE(verify_qam_energy_and_gray<4096>());
 }
 
+TEST_CASE("8-bit soft demappers equal the quantized float LLRs across block boundaries", "[modem][llr]")
+{
+  const auto check = [](const auto& modem, const char* name)
+  {
+    constexpr std::size_t MAX_SYMS = 200;
+    std::vector<std::complex<float>> rx(MAX_SYMS);
+    for (std::size_t i = 0; i < MAX_SYMS; ++i)
+    {
+      const float t = static_cast<float>(i);
+      rx[i] = {1.3f * std::sin(0.71f * t), 1.1f * std::cos(1.37f * t)};
+    }
+    const std::size_t bps = modem.bits_per_symbol();
+    for (const std::size_t n : {std::size_t{1}, std::size_t{63}, std::size_t{64}, std::size_t{65}, MAX_SYMS})
+    {
+      const std::span<const std::complex<float>> in(rx.data(), n);
+      std::vector<float> llr(n * bps);
+      std::vector<llr8_t> llr8(n * bps);
+      REQUIRE(modem.demodulate_llr(in, 0.05f, std::span<float>(llr)).value() == n * bps);
+      REQUIRE(modem.demodulate_llr8(in, 0.05f, 6.0f, std::span<llr8_t>(llr8)).value() == n * bps);
+      for (std::size_t k = 0; k < n * bps; ++k)
+      {
+        INFO(name << ", " << n << " symbols, LLR " << k);
+        REQUIRE(llr8[k] == llr8_t::quantize(llr[k], 6.0f));
+      }
+    }
+  };
+  check(psk_modem_t<float, 2>{}, "BPSK");
+  check(psk_modem_t<float, 4>{}, "QPSK");
+  check(psk_modem_t<float, 8>{}, "8-PSK");
+  check(qam_modem_t<float, 16>{}, "16-QAM");
+  check(qam_modem_t<float, 64>{}, "64-QAM");
+  check(qam_modem_t<float, 4096>{}, "4096-QAM");
+}
+
 TEST_CASE("QPSK and 16-QAM simulated AWGN BER and soft LLR signs match theoretical erfc curves", "[modem][ber][llr]")
 {
   prng_t bit_rng(20261209ULL);
