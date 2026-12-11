@@ -124,29 +124,29 @@ One decoder object offers five ways to decode. They differ in speed, latency and
 |---|---|---|
 | `decode` (float) | Max-Log-MAP, one frame at a time | the reference: full coding gain, one frame in and out |
 | `decode(..., log_map_e::exact)` | exact Log-MAP | sensitivity-limited links where 0.1–0.2 dB is worth 10–15× the time |
-| `decode_batch` | float Max-Log-MAP, 8 frames in the 8 lanes | throughput: the fastest, with `decode`'s coding gain, when you have 8 frames to hand |
-| `decode_batch_i16` | int16, 16 frames in the 16 lanes | throughput where 16 frames come together; slower than `decode_batch` on AVX2 |
+| `decode_batch` | float Max-Log-MAP, 8 frames in the 8 lanes | throughput with exactly `decode`'s coding gain, when you have 8 frames to hand |
+| `decode_batch_i16` | int16, 16 frames in the 16 lanes | throughput: the fastest on AVX2, about 1.3× `decode_batch`, at nearly `decode`'s coding gain, where 16 frames come together |
 | `decode_windowed` | int16, one frame cut into 16 windows | latency: near batch speed on a single frame, at some coding gain |
 
-All need `configure_lte(k, sig::batch_e::enabled)` except `decode`. Measured on one P-core (AVX2), 6 iterations, 1024 frames per point, BLER (frame error rate) and µs per frame:
+All need `configure_lte(k, sig::batch_e::enabled)` except `decode`. Measured on one P-core (AVX2), 6 iterations, 1024 frames per point, BLER (frame error rate) and µs per frame. The µs/frame column comes from one later run that timed all six on the same 256 frames per point, best of 5 passes:
 
 | K = 1408 | 0.5 dB | 0.75 dB | 1.0 dB | µs/frame |
 |---|---:|---:|---:|---:|
-| `decode` | 0.28 | 0.041 | 0.0010 | 217–267 |
-| `decode`, exact | 0.13 | 0.0098 | 0 | ~3600 |
-| `decode_batch` | 0.28 | 0.036 | 0.0039 | 74–82 |
-| `decode_batch_i16` | 0.28 | 0.044 | 0.0010 | 103–108 |
-| `decode_windowed` | 0.39 | 0.076 | 0.0029 | ~109 |
-| turbofec | 0.77 | 0.34 | 0.061 | 169 |
+| `decode` | 0.28 | 0.041 | 0.0010 | 227–286 |
+| `decode`, exact | 0.13 | 0.0098 | 0 | 3790–3990 |
+| `decode_batch` | 0.28 | 0.036 | 0.0039 | 59–72 |
+| `decode_batch_i16` | 0.28 | 0.044 | 0.0010 | 53–66 |
+| `decode_windowed` | 0.39 | 0.076 | 0.0029 | 72–77 |
+| turbofec | 0.77 | 0.34 | 0.061 | 173–185 |
 
 | K = 6144 | 0.25 dB | 0.5 dB | 0.75 dB | µs/frame |
 |---|---:|---:|---:|---:|
-| `decode` | 0.96 | 0.25 | 0.0020 | 1020–1208 |
-| `decode`, exact | 0.65 | 0.017 | 0 | ~17000 |
-| `decode_batch` | 0.95 | 0.25 | 0.0059 | 384–390 |
-| `decode_batch_i16` | 0.97 | 0.25 | 0.0020 | 466–479 |
-| `decode_windowed` | 0.98 | 0.32 | 0.0029 | ~521 |
-| turbofec | 1.00 | 0.98 | 0.36 | 761 |
+| `decode` | 0.96 | 0.25 | 0.0020 | 1256–1309 |
+| `decode`, exact | 0.65 | 0.017 | 0 | 12600–19900 |
+| `decode_batch` | 0.95 | 0.25 | 0.0059 | 356–371 |
+| `decode_batch_i16` | 0.97 | 0.25 | 0.0020 | 279–283 |
+| `decode_windowed` | 0.98 | 0.32 | 0.0029 | 352–368 |
+| turbofec | 1.00 | 0.98 | 0.36 | 806–820 |
 
 The `decode_batch` error rates come from a separate run with different noise; it runs `decode`'s algorithm, and on the same frames the two agree to within that run's sampling spread (1024 frames). The other rows share one run.
 

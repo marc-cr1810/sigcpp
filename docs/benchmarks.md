@@ -152,11 +152,11 @@ sigcpp works on unpacked bits and liquid on symbol indices; each is timed on its
 |---|---:|---:|---:|
 | CRC-32, 64 × 1500 bytes | 8.5 µs (11 GB/s) | liquid 1293 µs | 152× |
 | Viterbi, K = 7, rate 1/2, 2048 bits | 73 µs (28 Mb/s) | turbofec 38 µs | **0.52×** |
-| LTE turbo decode, K = 6144, 6 iterations | 13.3–14.9 Mb/s (int16 batch) | turbofec 8.0 Mb/s | 1.7–1.9× |
+| LTE turbo decode, K = 6144, 6 iterations | 16.4–19.0 Mb/s (int16 batch) | turbofec 7.2–7.4 Mb/s | 2.2–2.6× |
 
 - **Viterbi:** both encoders produce bit-identical output, and both decoders make the same six bit errors at 4 dB, so this is a straight speed gap.
 - **Turbo encoder:** it matches turbofec bit for bit on all 188 LTE block sizes.
-- **Turbo decoder:** it is also far stronger at low SNR. At K = 6144 and 0.5 dB its BLER is 0.25 against turbofec's 0.98. The float batch decoder, not in this table, is faster still: 15.8–16.0 Mb/s at K = 6144 with the float decoder's coding gain. The five sigcpp decoders trade speed, latency and coding gain differently; [Choosing a turbo decoder](fec_and_framing.md#choosing-a-turbo-decoder) has their error rates side by side.
+- **Turbo decoder:** it is also far stronger at low SNR. At K = 6144 and 0.5 dB its BLER is 0.25 against turbofec's 0.98. The float batch decoder, not in this table, keeps the float decoder's coding gain exactly at about three quarters of the int16 batch decoder's speed. This row comes from a later run than the rest of the table, with turbofec 0.9× as fast as before, so the clock was slower: compare within the row. The five sigcpp decoders trade speed, latency and coding gain differently; [Choosing a turbo decoder](fec_and_framing.md#choosing-a-turbo-decoder) has their error rates side by side.
 
 ## 2. Chains: `sig::pipe` vs block by block vs liquid
 

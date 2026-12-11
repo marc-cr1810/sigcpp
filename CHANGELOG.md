@@ -163,8 +163,10 @@ is a compile error at the old call site, not a silent change of meaning.
   +-inf decoded as coin flips (4120 of 8192 bits wrong). They now clip
   first, with the branch-free quantizer `llr8_t` uses, so every finite
   input below that magnitude decodes bit for bit as before. The sign test
-  it replaces was also a mispredicted branch on every noisy LLR: at 1 dB
-  they are 1.25-1.36x faster (K = 6144 batch: 168 to 124 cycles a bit).
+  it replaces was also a mispredicted branch on every noisy LLR: they are
+  1.3-1.5x faster (K = 6144 int16 batch, 0.25-1.25 dB: 12.0-13.6 Mb/s to
+  16.4-19.0), and `decode_batch_i16` is now faster than the float
+  `decode_batch` on AVX2 (K = 6144: 280 µs a frame against 360).
   The float `decode` still decodes a +-inf channel wrongly; clamp such
   LLRs to a finite value before calling it.
 - **Per-ISA kernels could run another ISA's code.** Several templates and
