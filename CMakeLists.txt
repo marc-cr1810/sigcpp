@@ -55,9 +55,12 @@ set(SIGCPP_PUBLIC_HEADERS
   include/sig/core/window.hpp
   include/sig/core/nco.hpp
   include/sig/core/sample_pos.hpp
+  include/sig/core/create.hpp
+  include/sig/core/version.hpp
   include/sig/simd/dispatch.hpp
   include/sig/simd/kernels.hpp
   include/sig/fft/fft_util.hpp
+  include/sig/fft/fft_dit.hpp
   include/sig/fft/static_fft.hpp
   include/sig/fft/fft_plan.hpp
   include/sig/fft/rfft_plan.hpp
@@ -74,6 +77,7 @@ set(SIGCPP_PUBLIC_HEADERS
   include/sig/modem/constellation.hpp
   include/sig/modem/fsk.hpp
   include/sig/modem/ofdm.hpp
+  include/sig/modem/fm.hpp
   include/sig/sync/agc.hpp
   include/sig/sync/pll.hpp
   include/sig/sync/timing.hpp
@@ -89,6 +93,7 @@ set(SIGCPP_PUBLIC_HEADERS
   include/sig/fec/turbo.hpp
   include/sig/fec/ldpc.hpp
   include/sig/fec/polar.hpp
+  include/sig/fec/rate_match.hpp
   include/sig/pipe/concepts.hpp
   include/sig/pipe/stages.hpp
   include/sig/pipe/chain.hpp
