@@ -88,6 +88,12 @@ is a compile error at the old call site, not a silent change of meaning.
   on every target, NEON included, with one shared kernel, and runs pairs of
   3s as one radix-9 stage. From 30 points up 1.4-3.2x faster than before,
   and from 45 points up 1.1-2.3x faster than FFTW (1183: 8.7 to 2.7 us).
+- FFT, lengths with a prime factor from 17 to 97: each such prime runs as
+  one stage of a runtime-radix butterfly in the decimation-in-time or
+  Stockham path, instead of the whole length going to Bluestein. 1.3-5.4x
+  faster than before, and 2.1-4.6x faster than FFTW (4352 = 17 * 256: 49 to
+  9.2 us). Lengths below four times the prime, and primes above 97, stay on
+  Bluestein, which is faster there.
 - [docs/stability.md](docs/stability.md): what is tested where, what is
   stable, and what each part guarantees.
 

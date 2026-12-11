@@ -31,11 +31,17 @@
 // stages with 1 < L < K, which no length the planner emits reaches on a
 // K <= 4 target except N = 6.
 //
+// A prime radix above 13 has no butterfly of its own: R = 0 in the templates
+// below, the radix comes at run time, and the butterfly is fft_dit_simd's
+// dft_prime. Its constants follow the stage's twiddles in the plan's table,
+// at tw + (p - 1) L, laid out as fft_dit::fill_prime_consts lays them out.
+//
 // `Ops` needs, beyond what fft_dit_simd uses: dup_re / dup_im (the real or
 // imaginary part of each complex, duplicated over its pair) and
 // madd(acc, x, s) = acc + x * s.
 
 #include "sig/fft/fft_dit.hpp"
+#include "simd/fft_dit_simd.hpp"
 
 #include <array>
 #include <complex>
@@ -56,6 +62,14 @@ SIG_ALWAYS_INLINE auto stockham_dft_scalar(std::complex<float>* x, bool inverse)
   sig::detail::fft_dit::dft<R>(x, inverse);
 }
 
+// The constants of a prime-radix stage (R = 0): after its (p - 1) L twiddles.
+SIG_ALWAYS_INLINE auto stockham_prime_consts(const std::complex<float>* tw, unsigned p, std::size_t l) noexcept
+    -> const float*
+{
+  return reinterpret_cast<const float*>(tw + (p - 1) * l);
+}
+
+// R = 0: prime radix `p` at run time.
 template <unsigned R>
 auto stockham_stage_scalar(
     const std::complex<float>* src,
@@ -64,24 +78,33 @@ auto stockham_stage_scalar(
     std::size_t l,
     std::size_t m,
     std::size_t q_begin,
-    bool inverse) noexcept -> void
+    bool inverse,
+    unsigned p = R) noexcept -> void
 {
-  std::array<std::complex<float>, R> x{};
+  const unsigned rr = (R != 0) ? R : p;
+  std::array<std::complex<float>, (R != 0) ? R : sig::detail::fft_dit::MAX_PRIME_RADIX> x{};
   for (std::size_t q = q_begin; q < m; ++q)
   {
     for (std::size_t k = 0; k < l; ++k)
     {
       x[0] = src[q * l + k];
-      for (std::size_t j = 1; j < R; ++j)
+      for (std::size_t j = 1; j < rr; ++j)
       {
         const std::complex<float> v = src[(q + j * m) * l + k];
         const std::complex<float> w = (l == 1) ? std::complex<float>{1.0F, 0.0F} : tw[(j - 1) * l + k];
         x[j] = inverse ? v * std::conj(w) : v * w;
       }
-      stockham_dft_scalar<R>(x.data(), inverse);
-      for (std::size_t u = 0; u < R; ++u)
+      if constexpr (R == 0)
       {
-        dst[q * R * l + u * l + k] = x[u];
+        sig::detail::fft_dit::dft_prime(x.data(), rr, stockham_prime_consts(tw, rr, l), inverse);
+      }
+      else
+      {
+        stockham_dft_scalar<R>(x.data(), inverse);
+      }
+      for (std::size_t u = 0; u < rr; ++u)
+      {
+        dst[q * rr * l + u * l + k] = x[u];
       }
     }
   }
@@ -99,7 +122,20 @@ struct fft_stockham_simd
     return Ops::template tw_mul<Inv>(x, Ops::dup_re(w), Ops::dup_im(w));
   }
 
-  // Lane-wise natural-order DFT of R vectors, in place.
+  // Lane-wise natural-order DFT of R vectors (p when R = 0), in place.
+  template <bool Inv, unsigned R>
+  SIG_ALWAYS_INLINE static auto dft(v* x, unsigned p, const float* c) noexcept -> void
+  {
+    if constexpr (R == 0)
+    {
+      fft_dit_simd<Ops>::template dft_prime<Inv>(x, p, c);
+    }
+    else
+    {
+      dft<Inv, R>(x);
+    }
+  }
+
   template <bool Inv, unsigned R>
   SIG_ALWAYS_INLINE static auto dft(v* x) noexcept -> void
   {
@@ -155,6 +191,12 @@ struct fft_stockham_simd
     }
   }
 
+  // Vectors a radix-R butterfly holds (R = 0: the largest prime radix).
+  static constexpr unsigned slots(unsigned r) noexcept
+  {
+    return (r != 0) ? r : sig::detail::fft_dit::MAX_PRIME_RADIX;
+  }
+
   // L >= K, vectorized along k.
   template <bool Inv, unsigned R>
   SIG_NOINLINE static auto stage_k(
@@ -162,23 +204,26 @@ struct fft_stockham_simd
       std::complex<float>* dst,
       const std::complex<float>* tw,
       std::size_t l,
-      std::size_t m) noexcept -> void
+      std::size_t m,
+      unsigned p) noexcept -> void
   {
+    const unsigned rr = (R != 0) ? R : p;
+    const float* c = (R != 0) ? nullptr : stockham_prime_consts(tw, rr, l);
     for (std::size_t q = 0; q < m; ++q)
     {
       const std::complex<float>* s = src + q * l;
-      std::complex<float>* d = dst + q * R * l;
+      std::complex<float>* d = dst + q * rr * l;
       std::size_t k = 0;
       while (true)
       {
-        v x[R];
+        v x[slots(R)];
         x[0] = Ops::load(s + k);
-        for (unsigned j = 1; j < R; ++j)
+        for (unsigned j = 1; j < rr; ++j)
         {
           x[j] = cmul<Inv>(Ops::load(s + j * m * l + k), Ops::load(tw + (j - 1) * l + k));
         }
-        dft<Inv, R>(x);
-        for (unsigned u = 0; u < R; ++u)
+        dft<Inv, R>(x, rr, c);
+        for (unsigned u = 0; u < rr; ++u)
         {
           Ops::store(d + u * l + k, x[u]);
         }
@@ -196,18 +241,24 @@ struct fft_stockham_simd
 
   // L == 1, vectorized across groups.
   template <bool Inv, unsigned R>
-  SIG_NOINLINE static auto stage_l1(const std::complex<float>* src, std::complex<float>* dst, std::size_t m) noexcept
-      -> void
+  SIG_NOINLINE static auto stage_l1(
+      const std::complex<float>* src,
+      std::complex<float>* dst,
+      const std::complex<float>* tw,
+      std::size_t m,
+      unsigned p) noexcept -> void
   {
+    const unsigned rr = (R != 0) ? R : p;
+    const float* c = (R != 0) ? nullptr : stockham_prime_consts(tw, rr, 1);
     std::size_t q = 0;
     for (; q + K <= m; q += K)
     {
-      v x[R];
-      for (unsigned j = 0; j < R; ++j)
+      v x[slots(R)];
+      for (unsigned j = 0; j < rr; ++j)
       {
         x[j] = Ops::load(src + j * m + q);
       }
-      dft<Inv, R>(x);
+      dft<Inv, R>(x, rr, c);
       // Lane i of x[u] is output u of group q + i, which belongs at
       // dst[(q + i) R + u]. Transpose rows u0 .. u0 + K - 1 so a register
       // holds K consecutive outputs of one group. A last block of fewer than K
@@ -216,22 +267,22 @@ struct fft_stockham_simd
       // Only the final group of the stage has no next group, so the very last
       // vector writes its short block through a buffer instead.
       const bool spill_ok = q + K < m;
-      v blocks[(R + K - 1) / K][K];
-      for (unsigned u0 = 0; u0 < R; u0 += K)
+      v blocks[(slots(R) + K - 1) / K][K];
+      for (unsigned u0 = 0; u0 < rr; u0 += K)
       {
         v rows[K];
         for (std::size_t t = 0; t < K; ++t)
         {
-          rows[t] = (u0 + t < R) ? x[u0 + t] : Ops::sub(x[0], x[0]);
+          rows[t] = (u0 + t < rr) ? x[u0 + t] : Ops::sub(x[0], x[0]);
         }
         Ops::transpose(rows, blocks[u0 / K]);
       }
       for (std::size_t i = 0; i < K; ++i)
       {
-        std::complex<float>* out = dst + (q + i) * R;
-        for (unsigned u0 = 0; u0 < R; u0 += K)
+        std::complex<float>* out = dst + (q + i) * rr;
+        for (unsigned u0 = 0; u0 < rr; u0 += K)
         {
-          const std::size_t count = (R - u0 < K) ? R - u0 : K;
+          const std::size_t count = (rr - u0 < K) ? rr - u0 : K;
           if (count == K || spill_ok || i + 1 < K)
           {
             Ops::store(out + u0, blocks[u0 / K][i]);
@@ -248,7 +299,7 @@ struct fft_stockham_simd
         }
       }
     }
-    stockham_stage_scalar<R>(src, dst, nullptr, 1, m, q, Inv);
+    stockham_stage_scalar<R>(src, dst, tw, 1, m, q, Inv, rr);
   }
 
   template <bool Inv, unsigned R>
@@ -257,19 +308,20 @@ struct fft_stockham_simd
       std::complex<float>* dst,
       const std::complex<float>* tw,
       std::size_t l,
-      std::size_t m) noexcept -> void
+      std::size_t m,
+      unsigned p = R) noexcept -> void
   {
     if (l == 1)
     {
-      stage_l1<Inv, R>(src, dst, m);
+      stage_l1<Inv, R>(src, dst, tw, m, p);
     }
     else if (l >= K)
     {
-      stage_k<Inv, R>(src, dst, tw, l, m);
+      stage_k<Inv, R>(src, dst, tw, l, m, p);
     }
     else
     {
-      stockham_stage_scalar<R>(src, dst, tw, l, m, 0, Inv);
+      stockham_stage_scalar<R>(src, dst, tw, l, m, 0, Inv, p);
     }
   }
 
@@ -309,8 +361,13 @@ struct fft_stockham_simd
       run<Inv, 13>(src, dst, tw, l, m);
       return;
     default:
-      // The planner emits no other radix; produce nothing rather than a
-      // different transform than the plan intends.
+      // A prime above 13 (fft_dit::is_prime_radix): its constants follow
+      // the twiddles, so `tw` is the stage's table even at L == 1.
+      if (sig::detail::fft_dit::is_prime_radix(radix) && radix <= sig::detail::fft_dit::MAX_PRIME_RADIX &&
+          tw != nullptr)
+      {
+        run<Inv, 0>(src, dst, tw, l, m, static_cast<unsigned>(radix));
+      }
       return;
     }
   }
@@ -366,6 +423,11 @@ inline auto stockham_stage_portable(
     stockham_stage_scalar<13>(src, dst, tw, l, m, 0, inverse);
     return;
   default:
+    if (sig::detail::fft_dit::is_prime_radix(radix) && radix <= sig::detail::fft_dit::MAX_PRIME_RADIX &&
+        tw != nullptr)
+    {
+      stockham_stage_scalar<0>(src, dst, tw, l, m, 0, inverse, static_cast<unsigned>(radix));
+    }
     return;
   }
 }

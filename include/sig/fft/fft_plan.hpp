@@ -28,14 +28,16 @@ namespace sig
 // Arbitrary-length complex FFT plan without global state or planner locks.
 //
 // Three execution strategies, selected at construction:
-// 1. Decimation in time (N divisible by 4, other factors 2, 3, 5, 7, 11, 13):
+// 1. Decimation in time (N divisible by 4, other factors 2, 3, 5, 7, 11, 13,
+//    and primes up to fft_dit::MAX_PRIME_RADIX by a runtime-radix stage):
 //    a digit-reversing radix-4 or radix-8 first pass, the odd-radix stages,
 //    then radix-8 stages (sig/fft/fft_dit.hpp). Powers of two need 0 scratch
 //    elements, so even a `const fft_plan_t<T>` runs concurrently across
 //    threads with no external workspace; other lengths need N, and only use
 //    it in place.
-// 2. Remaining factorable lengths (odd, or twice odd, over the same primes):
-//    auto-sorting Stockham mixed-radix stages with unit-stride inner loops.
+// 2. Remaining factorable lengths (odd, or twice odd, over the same primes,
+//    a prime above 13 only when the rest of N is at least 4): auto-sorting
+//    Stockham mixed-radix stages with unit-stride inner loops.
 // 3. Any other length: exact modular-(2N) Bluestein chirp-z, a cyclic
 //    convolution of length M >= 2N - 1 chosen by cost (fft_util.hpp).
 template <real_sample_c T = float>
@@ -78,7 +80,7 @@ public:
       return init_dit(n);
     }
 
-    if (is_fft_stage_factorable(n))
+    if (stockham_covers(n))
     {
       return init_stockham_235(n);
     }
@@ -254,8 +256,28 @@ private:
   static constexpr std::size_t STAGE_MIN_N = 512;
   static constexpr std::size_t STAGE_PAD = SIMD_ALIGN_BYTES / sizeof(std::complex<T>);
 
-  // Largest radix any Stockham stage can be, i.e. max(FFT_STAGE_RADICES).
-  static constexpr std::size_t MAX_ODD_RADIX = 13;
+  // Largest radix any Stockham stage can be.
+  static constexpr std::size_t MAX_ODD_RADIX = detail::fft_dit::MAX_PRIME_RADIX;
+
+  // The Stockham stages factor n: over FFT_STAGE_RADICES, plus primes up to
+  // MAX_PRIME_RADIX by the runtime butterfly when the rest of n is at least 4,
+  // so each of those stages runs at a sub-length a vector fills. Below that
+  // (N = P, 2P, 3P) it would run scalar, and a scalar O(P^2) butterfly loses
+  // to Bluestein from P = 17 up.
+  [[nodiscard]] static constexpr auto stockham_covers(std::size_t n) noexcept -> bool
+  {
+    std::size_t rest = n;
+    for (const std::size_t p : FFT_STAGE_RADICES)
+    {
+      while (rest % p == 0)
+      {
+        rest /= p;
+      }
+    }
+    std::size_t primes = 1;
+    detail::fft_dit::take_prime_radices(rest, [&](unsigned p) noexcept { primes *= p; });
+    return rest == 1 && (primes == 1 || n / primes >= 4);
+  }
 
   struct stockham_stage_t
   {
@@ -362,6 +384,14 @@ private:
       m_stages[m_stage_count++].radix = 2;
       rem /= 2;
     }
+    // Primes above 13 last, at sub-length N / P >= 4 (stockham_covers), where
+    // every vector width vectorizes them along k with no scalar remainder.
+    // First, at sub-length 1, groups past the last whole vector would each
+    // run a scalar O(P^2) butterfly: N = 485 = 5 * 97 took twice Bluestein's
+    // time on AVX2 that way.
+    detail::fft_dit::take_prime_radices(
+        rem,
+        [&](unsigned p) noexcept { m_stages[m_stage_count++].radix = static_cast<uint8_t>(p); });
 
     std::size_t sub_len = 1;
     std::size_t total_tw = 0;
@@ -371,7 +401,8 @@ private:
       m_stages[s].sub_len = sub_len;
       m_stages[s].next_stride = n / (r * sub_len);
       m_stages[s].tw_offset = total_tw;
-      total_tw += (r - 1) * sub_len;
+      // A prime radix's butterfly constants follow its twiddles.
+      total_tw += (r - 1) * sub_len + detail::fft_dit::prime_const_size(r) / 2;
       sub_len *= r;
     }
 
@@ -394,6 +425,11 @@ private:
           const auto sc = cx::sincos_double(base_angle * static_cast<double>(k * p));
           m_twiddles[off + (p - 1) * l + k] = {static_cast<T>(sc.cos), static_cast<T>(sc.sin)};
         }
+      }
+      if (detail::fft_dit::is_prime_radix(r))
+      {
+        // prime_const_size values of T, as complex<T> pairs.
+        detail::fft_dit::fill_prime_consts(reinterpret_cast<T*>(m_twiddles.data() + off + (r - 1) * l), r);
       }
     }
 
@@ -665,7 +701,9 @@ private:
       {
         // `l == 1` has unit twiddles throughout, so it vectorizes across the
         // butterfly groups rather than along the (length-1) sub-transform.
-        if (l == 1)
+        // A prime radix above 13 reads its constants from the table, so it
+        // takes the general entry even at L == 1.
+        if (l == 1 && !detail::fft_dit::is_prime_radix(r))
         {
           simd::fft_stockham_l1(src, dst, r, m_next, is_inverse);
         }
@@ -791,11 +829,40 @@ private:
       }
       else
       {
-        // Odd radices 7, 9, 11 and 13 share one symmetric butterfly: pairing leg j
-        // with leg r - j turns the r^2 complex products into (r-1)/2 sums and
+        // Odd radices from 7 up. The work arrays live outside the loops:
+        // std::complex zeroes an array on construction, and per butterfly
+        // that cost more than the butterfly.
+        std::array<std::complex<T>, MAX_ODD_RADIX> z{};
+        if (detail::fft_dit::is_prime_radix(r))
+        {
+          // A prime above 13: the table-driven butterfly the float kernels
+          // run, on the constants after the stage's twiddles.
+          const T* consts = reinterpret_cast<const T*>(tw + (r - 1) * l);
+          for (std::size_t q = 0; q < m_next; ++q)
+          {
+            for (std::size_t k = 0; k < l; ++k)
+            {
+              z[0] = src[k + l * q];
+              for (std::size_t j = 1; j < r; ++j)
+              {
+                const auto v = src[k + l * (q + j * m_next)];
+                z[j] = (k == 0) ? v : tw_mul(v, tw[(j - 1) * l + k], is_inverse);
+              }
+              detail::fft_dit::dft_prime(z.data(), static_cast<unsigned>(r), consts, is_inverse);
+              for (std::size_t u = 0; u < r; ++u)
+              {
+                dst[k + u * l + rl * q] = z[u];
+              }
+            }
+          }
+          continue_ping_pong(src, dst, buf_a, buf_b, out, s);
+          continue;
+        }
+        // 7, 9, 11 and 13 share one symmetric butterfly: pairing leg j with
+        // leg r - j turns the r^2 complex products into (r-1)/2 sums and
         // differences scaled by cos/sin(2*pi*j*u/r), built once per stage here
-        // rather than per butterfly. The float path uses the compile-time
-        // version of this in src/simd/target_table.hpp.
+        // rather than per butterfly. The float path runs the same butterfly in
+        // src/simd/fft_stockham_simd.hpp.
         constexpr std::size_t MAX_HALF = (MAX_ODD_RADIX - 1) / 2;
         const std::size_t h = (r - 1) / 2;
         std::array<T, MAX_HALF> cs{};
@@ -808,11 +875,12 @@ private:
           sn[m - 1] = static_cast<T>(sc.sin);
         }
 
+        std::array<std::complex<T>, MAX_HALF + 1> sum{};
+        std::array<std::complex<T>, MAX_HALF + 1> dif{};
         for (std::size_t q = 0; q < m_next; ++q)
         {
           for (std::size_t k = 0; k < l; ++k)
           {
-            std::array<std::complex<T>, MAX_ODD_RADIX> z{};
             z[0] = src[k + l * q];
             for (std::size_t j = 1; j < r; ++j)
             {
@@ -820,8 +888,6 @@ private:
               z[j] = (k == 0) ? v : tw_mul(v, tw[(j - 1) * l + k], is_inverse);
             }
 
-            std::array<std::complex<T>, MAX_HALF + 1> sum{};
-            std::array<std::complex<T>, MAX_HALF + 1> dif{};
             auto total = z[0];
             for (std::size_t j = 1; j <= h; ++j)
             {
@@ -857,16 +923,28 @@ private:
         }
       }
 
-      src = dst;
-      const bool next_is_last = (s + 2 == m_stage_count);
-      if (next_is_last)
-      {
-        dst = out.data();
-      }
-      else
-      {
-        dst = (src == buf_a) ? buf_b : buf_a;
-      }
+      continue_ping_pong(src, dst, buf_a, buf_b, out, s);
+    }
+  }
+
+  // After stage s: its output is the next stage's input, and the next output
+  // is the other buffer, or `out` for the last stage.
+  auto continue_ping_pong(
+      const std::complex<T>*& src,
+      std::complex<T>*& dst,
+      std::complex<T>* buf_a,
+      std::complex<T>* buf_b,
+      std::span<std::complex<T>> out,
+      std::size_t s) const noexcept -> void
+  {
+    src = dst;
+    if (s + 2 == m_stage_count)
+    {
+      dst = out.data();
+    }
+    else
+    {
+      dst = (src == buf_a) ? buf_b : buf_a;
     }
   }
 

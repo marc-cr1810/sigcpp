@@ -63,8 +63,63 @@ inline constexpr std::size_t TW_ROW = 8;
 // Enough for any length a 64-bit size can hold: 4 * 3^39 > 2^64.
 inline constexpr std::size_t MAX_STAGES = 42;
 
-// The odd radices a stage implements, largest first.
+// The odd radices a stage implements with a butterfly of their own, largest
+// first.
 inline constexpr std::array<unsigned, 5> ODD_RADICES{13, 11, 7, 5, 3};
+
+// Primes above 13 up to this one run as one stage of a butterfly that takes
+// its radix at run time (`dft_prime`), at O(P^2) per butterfly, rather than
+// sending the whole length to Bluestein. Against Bluestein, with the stage
+// vectorized: P <= 67 ran 2-6x faster on AVX2, SSE4.1 and the scalar target
+// alike; P = 97 from 1.0x (scalar, 4 * 97) to 2x (AVX2); P = 127 still won
+// on AVX2 at large N but lost by 1.2-1.6x on SSE4.1 and scalar code, and on
+// AVX2 at 5 * 127. So 97.
+inline constexpr unsigned MAX_PRIME_RADIX = 97;
+// Odd for the stepping in take_prime_radices; a stage's radix is a uint8_t.
+static_assert(MAX_PRIME_RADIX % 2 == 1 && MAX_PRIME_RADIX < 256);
+
+// A radix with no butterfly of its own: the runtime one serves it.
+[[nodiscard]] constexpr auto is_prime_radix(std::size_t radix) noexcept -> bool
+{
+  return radix > 13;
+}
+
+// Outputs of a prime butterfly computed together (see dft_prime).
+inline constexpr std::size_t PRIME_BLOCK = 4;
+
+// Values of T the constant table of a prime radix P takes after the stage's
+// twiddles. With h = (P - 1) / 2 and theta = 2 pi j u / P, it holds for each
+// block b of PRIME_BLOCK outputs u = PRIME_BLOCK b + 1 + i, and each j = 1 .. h,
+// the four cos(theta) then the four sin(theta): the butterfly reads it in
+// order, with no index arithmetic. Outputs past h get zeros. Padded to 64
+// bytes of float so the next stage's table stays aligned.
+[[nodiscard]] constexpr auto prime_const_size(std::size_t radix) noexcept -> std::size_t
+{
+  if (!is_prime_radix(radix))
+  {
+    return 0;
+  }
+  const std::size_t h = (radix - 1) / 2;
+  const std::size_t blocks = (h + PRIME_BLOCK - 1) / PRIME_BLOCK;
+  return (blocks * h * 2 * PRIME_BLOCK + 15) / 16 * 16;
+}
+
+// Divides `rest` by every prime from 17 to MAX_PRIME_RADIX it holds, largest
+// first, appending each to `out`. Factors 2 to 13 must already be gone.
+template <typename Out>
+constexpr auto take_prime_radices(std::size_t& rest, Out&& out) noexcept -> void
+{
+  for (std::size_t p = MAX_PRIME_RADIX; p >= 17; p -= 2)
+  {
+    // Every composite odd p here has a factor below p that was taken
+    // already, so only primes divide what is left.
+    while (rest % p == 0)
+    {
+      out(static_cast<unsigned>(p));
+      rest /= p;
+    }
+  }
+}
 
 struct stage_t
 {
@@ -94,7 +149,7 @@ struct layout_t
 
 [[nodiscard]] constexpr auto stage_tw_size(std::size_t radix, std::size_t sub_len) noexcept -> std::size_t
 {
-  return (radix - 1) * 4 * sub_len;
+  return (radix - 1) * 4 * sub_len + prime_const_size(radix);
 }
 
 [[nodiscard]] constexpr auto log2_exact(std::size_t n) noexcept -> unsigned
@@ -129,8 +184,22 @@ struct layout_t
     odd /= 2;
     ++bits;
   }
+  // Odd stages largest radix first: primes above 13, then ODD_RADICES.
   std::array<unsigned, MAX_STAGES> odd_stages{};
   std::size_t odd_count = 0;
+  std::size_t rest = odd;
+  for (const unsigned p : ODD_RADICES)
+  {
+    while (rest % p == 0)
+    {
+      rest /= p;
+    }
+  }
+  take_prime_radices(rest, [&](unsigned p) noexcept { odd_stages[odd_count++] = p; });
+  if (rest != 1)
+  {
+    return lay;
+  }
   for (const unsigned p : ODD_RADICES)
   {
     while (odd % p == 0)
@@ -138,10 +207,6 @@ struct layout_t
       odd_stages[odd_count++] = p;
       odd /= p;
     }
-  }
-  if (odd != 1)
-  {
-    return lay;
   }
   lay.pow2 = odd_count == 0;
 
@@ -241,12 +306,49 @@ constexpr auto fill_stage_twiddles(T* tw, std::size_t radix, std::size_t sub_len
   }
 }
 
+// The constant table of a prime radix (see prime_const_size).
+template <typename T>
+constexpr auto fill_prime_consts(T* c, std::size_t radix) noexcept -> void
+{
+  const std::size_t h = (radix - 1) / 2;
+  const std::size_t size = prime_const_size(radix);
+  for (std::size_t i = 0; i < size; ++i)
+  {
+    c[i] = T{0};
+  }
+  for (std::size_t b = 0; b * PRIME_BLOCK < h; ++b)
+  {
+    for (std::size_t j = 1; j <= h; ++j)
+    {
+      T* row = c + (b * h + j - 1) * 2 * PRIME_BLOCK;
+      for (std::size_t i = 0; i < PRIME_BLOCK; ++i)
+      {
+        const std::size_t u = b * PRIME_BLOCK + 1 + i;
+        if (u > h)
+        {
+          continue;
+        }
+        // Reduced modulo P so the phase argument stays small.
+        const std::size_t e = (j * u) % radix;
+        const auto sc = cx::sincos_double(2.0 * PI<double> * static_cast<double>(e) / static_cast<double>(radix));
+        row[i] = static_cast<T>(sc.cos);
+        row[PRIME_BLOCK + i] = static_cast<T>(sc.sin);
+      }
+    }
+  }
+}
+
 template <typename T>
 constexpr auto fill_twiddles(T* tw, const layout_t& lay) noexcept -> void
 {
   for (std::size_t s = 0; s < lay.stage_count; ++s)
   {
-    fill_stage_twiddles(tw + lay.stages[s].tw_offset, lay.stages[s].radix, lay.stages[s].sub_len);
+    const auto& st = lay.stages[s];
+    fill_stage_twiddles(tw + st.tw_offset, st.radix, st.sub_len);
+    if (is_prime_radix(st.radix))
+    {
+      fill_prime_consts(tw + st.tw_offset + (st.radix - 1) * 4 * st.sub_len, st.radix);
+    }
   }
   if (lay.pow2 && lay.first_radix == 8)
   {
@@ -400,6 +502,75 @@ constexpr auto dft_odd(std::complex<T>* x, bool inverse) noexcept -> void
   }
 }
 
+// The same butterfly for a prime P > 13 known only at run time, with its
+// constants from the table fill_prime_consts lays out: PRIME_BLOCK outputs at
+// a time, each pass over j reading one row of the table.
+template <typename T>
+constexpr auto dft_prime(std::complex<T>* x, unsigned p, const T* c, bool inverse) noexcept -> void
+{
+  // Plain T, left uninitialized: std::complex would zero all of them on
+  // every butterfly, which cost more than the butterfly at P = 17.
+  constexpr std::size_t HM = (MAX_PRIME_RADIX + 1) / 2;
+  constexpr std::size_t B = PRIME_BLOCK;
+  const std::size_t h = (p - 1) / 2;
+  T sr[HM];
+  T si[HM];
+  T dr[HM];
+  T di[HM];
+  const T zr = x[0].real();
+  const T zi = x[0].imag();
+  T tr = zr;
+  T ti = zi;
+  for (std::size_t j = 1; j <= h; ++j)
+  {
+    const T ar = x[j].real();
+    const T ai = x[j].imag();
+    const T br = x[p - j].real();
+    const T bi = x[p - j].imag();
+    sr[j] = ar + br;
+    si[j] = ai + bi;
+    dr[j] = ar - br;
+    di[j] = ai - bi;
+    tr += sr[j];
+    ti += si[j];
+  }
+  x[0] = {tr, ti};
+  for (std::size_t b = 0; b * B < h; ++b)
+  {
+    T rr[B];
+    T ri[B];
+    T qr[B];
+    T qi[B];
+    for (std::size_t i = 0; i < B; ++i)
+    {
+      rr[i] = zr;
+      ri[i] = zi;
+      qr[i] = T{0};
+      qi[i] = T{0};
+    }
+    const T* row = c + b * h * 2 * B;
+    for (std::size_t j = 1; j <= h; ++j, row += 2 * B)
+    {
+      for (std::size_t i = 0; i < B; ++i)
+      {
+        rr[i] += sr[j] * row[i];
+        ri[i] += si[j] * row[i];
+        qr[i] += dr[j] * row[B + i];
+        qi[i] += di[j] * row[B + i];
+      }
+    }
+    for (std::size_t i = 0; i < B && b * B + 1 + i <= h; ++i)
+    {
+      const std::size_t u = b * B + 1 + i;
+      // rot(q): -i q forward, +i q inverse.
+      const T or_ = inverse ? -qi[i] : qi[i];
+      const T oi = inverse ? qr[i] : -qr[i];
+      x[u] = {rr[i] + or_, ri[i] + oi};
+      x[p - u] = {rr[i] - or_, ri[i] - oi};
+    }
+  }
+}
+
 template <unsigned R, typename T>
 constexpr auto dft(std::complex<T>* x, bool inverse) noexcept -> void
 {
@@ -530,6 +701,38 @@ constexpr auto dit_stage(
   }
 }
 
+// A prime-radix stage (is_prime_radix), columns [j_begin, L) of every block.
+template <typename T>
+constexpr auto dit_stage_prime(
+    std::complex<T>* data,
+    const T* tw,
+    std::size_t n,
+    std::size_t sub_len,
+    unsigned radix,
+    bool inverse,
+    std::size_t j_begin = 0) noexcept -> void
+{
+  const T* c = tw + (radix - 1) * 4 * sub_len;
+  std::array<std::complex<T>, MAX_PRIME_RADIX> x{};
+  for (std::size_t base = 0; base < n; base += radix * sub_len)
+  {
+    std::complex<T>* p = data + base;
+    for (std::size_t j = j_begin; j < sub_len; ++j)
+    {
+      x[0] = p[j];
+      for (std::size_t q = 1; q < radix; ++q)
+      {
+        x[q] = tw_mul(p[q * sub_len + j], twiddle(tw, radix, j, q), inverse);
+      }
+      dft_prime(x.data(), radix, c, inverse);
+      for (std::size_t q = 0; q < radix; ++q)
+      {
+        p[q * sub_len + j] = x[q];
+      }
+    }
+  }
+}
+
 template <typename T>
 constexpr auto dit_stage(
     std::complex<T>* data,
@@ -566,6 +769,7 @@ constexpr auto dit_stage(
     dit_stage<13>(data, tw, n, sub_len, inverse);
     return;
   default:
+    dit_stage_prime(data, tw, n, sub_len, radix, inverse);
     return;
   }
 }

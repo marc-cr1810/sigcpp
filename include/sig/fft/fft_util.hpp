@@ -64,10 +64,12 @@ enum class fft_norm_e : uint8_t
 // factorization stays inside this set is transformed without Bluestein.
 inline constexpr std::array<std::size_t, 6> FFT_STAGE_RADICES{2, 3, 5, 7, 11, 13};
 
-// True when n factors completely over `FFT_STAGE_RADICES`, i.e. the Stockham
-// path can transform it directly. Broader than `is_smooth_235`: 7-smooth sizes
-// such as 1400 and 3584, and 11/13 multiples such as the LTE K = 1408, are
-// common in SDR and comms and used to fall through to Bluestein.
+// True when n factors completely over `FFT_STAGE_RADICES`, the radices with
+// butterflies of their own. Broader than `is_smooth_235`: 7-smooth sizes such
+// as 1400 and 3584, and 11/13 multiples such as the LTE K = 1408, are common
+// in SDR and comms and used to fall through to Bluestein. `fft_plan_t` also
+// avoids Bluestein for most lengths with a prime factor from 17 to 97
+// (fft_dit::MAX_PRIME_RADIX), which this does not count.
 [[nodiscard]] constexpr auto is_fft_stage_factorable(std::size_t n) noexcept -> bool
 {
   if (n == 0)

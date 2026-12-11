@@ -46,6 +46,7 @@ The "FFTW estimate" and "pocketfft" columns are ratios against sigcpp. In short:
 - Against FFTW's `MEASURE` plans, sigcpp is 7–17% behind on small powers of two.
 - It is level from 4096 up, and ahead on most lengths with factors of 7, 11 and 13.
 - It is 1.4–3.3× faster on primes.
+- It is 2.1–4.6× faster on lengths with a prime factor from 17 to 97 (table below).
 - It is 1.1–2.3× faster on odd and twice-odd lengths from 45 points up (table below).
 - Against FFTW's `ESTIMATE` plans, which need no planning time, it is ahead everywhere from 45 points up.
 
@@ -59,6 +60,18 @@ The "FFTW estimate" and "pocketfft" columns are ratios against sigcpp. In short:
 | FFTW / sigcpp | 1.13× | 1.72× | 1.63× | 1.56× | 2.02× | 2.17× | 1.55× | 2.13× | 2.15× | 1.61× | 2.18× | 2.19× |
 
 Below about 30 points FFTW stays ahead, by up to 2× (N = 9: 0.046 against 0.026 µs): there the cost is per call, not per butterfly.
+
+**Prime factors from 17 to 97.** Until 0.2 any such length went to Bluestein, a convolution at least twice as long: 4352 = 17 · 256 cost 9× a 4096-point transform, and FFTW was 1.5× faster. Now each such prime is one stage of a runtime-radix butterfly inside the decimation-in-time or Stockham path. µs per transform:
+
+| N | 68 | 272 | 1088 | 1530 | 2432 | 3904 | 4352 | 6208 | 17408 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| factors | 4·17 | 16·17 | 64·17 | 90·17 | 128·19 | 64·61 | 256·17 | 64·97 | 1024·17 |
+| sigcpp before | 0.461 | 1.94 | 7.24 | 11.1 | 21.7 | 37.4 | 49.1 | 63.4 | 237 |
+| sigcpp now | 0.111 | 0.451 | 2.06 | 3.94 | 5.49 | 15.0 | 9.18 | 28.4 | 44.2 |
+| FFTW measure | 0.502 | 1.89 | 8.57 | 12.8 | 18.8 | 68.8 | 32.5 | 77.5 | 154 |
+| FFTW / sigcpp | 4.52× | 4.19× | 4.16× | 3.25× | 3.42× | 4.58× | 3.54× | 2.73× | 3.49× |
+
+Lengths below four times the prime (17, 34, 51) and primes above 97 stay on Bluestein: the direct stage would lose to it there (see `MAX_PRIME_RADIX` in `sig/fft/fft_dit.hpp`).
 
 **Buffers off a 64-byte boundary.** A sub-span of a larger capture, or a `std::vector`, is often only 8- or 16-byte aligned. With input and output 8 bytes off a boundary (FFTW planned with `FFTW_UNALIGNED` on the same offset arrays):
 

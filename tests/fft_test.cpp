@@ -1054,3 +1054,71 @@ TEST_CASE("Odd and twice-odd plans match an independent reference on every targe
     }
   }
 }
+
+TEST_CASE("Plans with a prime factor from 17 to 97 match an independent reference on every target", "[fft][prime]")
+{
+  // A prime above 13 runs as one stage of the runtime-radix butterfly, in the
+  // decimation-in-time path when four divides N and in Stockham otherwise.
+  // Chosen to reach:
+  //   DIT after a radix-4 first pass (68, 272, 348, 388 = 4 * 97, the largest
+  //   prime) and a radix-8 one (152, 1952, 4352); two such primes (1292);
+  //   stages run block by block past 16384 points (17408);
+  //   Stockham with the prime last at a sub-length that is not a multiple of
+  //   the vector, so its last vector overlaps (85, 217, 873, 2225), twice odd
+  //   (102, 582), and two such primes (1615);
+  //   the lengths that stay on Bluestein: below four times the prime (17, 34,
+  //   51, 291) and a prime above 97 (404 = 4 * 101).
+  constexpr std::array<std::size_t, 25> SIZES = {
+      17, 34, 51, 68, 85, 102, 152, 217, 272, 291, 348, 388, 404,
+      582, 873, 1292, 1615, 1952, 2225, 4352, 17408, 4 * 5 * 7 * 41, 2 * 3 * 5 * 7 * 43, 9 * 25 * 19, 8 * 3 * 11 * 13 * 23};
+  std::mt19937 rng(0x9717u);
+  std::uniform_real_distribution<double> dist(-1.0, 1.0);
+  const auto norm = fft_norm_e::none;
+
+  for (const std::size_t n : SIZES)
+  {
+    std::vector<std::complex<double>> src(n);
+    for (auto& x : src)
+    {
+      x = {dist(rng), dist(rng)};
+    }
+    fft_plan_t<double> plan_d(n);
+    fft_plan_t<float> plan_f(n);
+    REQUIRE(plan_d.valid());
+    REQUIRE(plan_f.valid());
+
+    for (const bool inverse : {false, true})
+    {
+      INFO("n=" << n << " inverse=" << inverse);
+      const auto ref = ref_dft_any(src, inverse);
+
+      aligned_buffer_t<std::complex<double>> in_d(n);
+      aligned_buffer_t<std::complex<double>> out_d(n);
+      std::copy_n(src.data(), n, in_d.data());
+      REQUIRE((inverse ? plan_d.inverse(in_d.span(), out_d.span(), norm) : plan_d.forward(in_d.span(), out_d.span(), norm)));
+      REQUIRE(rel_rms_error(out_d.data(), ref) < 1e-12);
+      REQUIRE((inverse ? plan_d.inverse(in_d.span(), in_d.span(), norm) : plan_d.forward(in_d.span(), in_d.span(), norm)));
+      REQUIRE(rel_rms_error(in_d.data(), ref) < 1e-12);
+
+      aligned_buffer_t<std::complex<float>> in_f(n);
+      aligned_buffer_t<std::complex<float>> out_f(n + 1);
+      for (const auto arch : simd::supported_archs())
+      {
+        INFO("arch=" << simd::to_string(arch));
+        REQUIRE(simd::select_arch(arch));
+        for (std::size_t i = 0; i < n; ++i)
+        {
+          in_f[i] = {static_cast<float>(src[i].real()), static_cast<float>(src[i].imag())};
+        }
+        out_f[n] = {12345.0F, -6789.0F};
+        const auto out = out_f.span().first(n);
+        REQUIRE((inverse ? plan_f.inverse(in_f.span(), out, norm) : plan_f.forward(in_f.span(), out, norm)));
+        REQUIRE(rel_rms_error(out_f.data(), ref) < 2e-6);
+        REQUIRE(out_f[n] == std::complex<float>(12345.0F, -6789.0F));
+        REQUIRE((inverse ? plan_f.inverse(in_f.span(), in_f.span(), norm) : plan_f.forward(in_f.span(), in_f.span(), norm)));
+        REQUIRE(rel_rms_error(in_f.data(), ref) < 2e-6);
+      }
+      (void)simd::reset_arch();
+    }
+  }
+}

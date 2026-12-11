@@ -209,6 +209,99 @@ struct fft_dit_simd
     }
   }
 
+  // Lane-wise DFT of a prime p > 13 known at run time: the symmetric
+  // butterfly of fft_dit::dft_prime on the same constant table, four outputs
+  // u at a time. That keeps eight multiply-add chains in flight rather than
+  // two, and each pass over j reads one table row in order: an index stepped
+  // modulo p per output cost more than the arithmetic it fed.
+  template <bool Inv>
+  static auto dft_prime(v* x, unsigned p, const float* c) noexcept -> void
+  {
+    constexpr std::size_t HMAX = (sig::detail::fft_dit::MAX_PRIME_RADIX - 1) / 2;
+    constexpr std::size_t B = sig::detail::fft_dit::PRIME_BLOCK;
+    static_assert(B == 4, "the block below is written out for four outputs");
+    const std::size_t h = (p - 1) / 2;
+    v sum[HMAX + 1];
+    v dif[HMAX + 1];
+    v total = x[0];
+    for (std::size_t j = 1; j <= h; ++j)
+    {
+      sum[j] = Ops::add(x[j], x[p - j]);
+      dif[j] = Ops::sub(x[j], x[p - j]);
+      total = Ops::add(total, sum[j]);
+    }
+    const v z0 = x[0];
+    x[0] = total;
+    for (std::size_t b = 0; b * B < h; ++b)
+    {
+      const float* row = c + b * h * 2 * B;
+      v r0 = Ops::madd(z0, sum[1], row[0]);
+      v r1 = Ops::madd(z0, sum[1], row[1]);
+      v r2 = Ops::madd(z0, sum[1], row[2]);
+      v r3 = Ops::madd(z0, sum[1], row[3]);
+      v q0 = Ops::scale(dif[1], row[4]);
+      v q1 = Ops::scale(dif[1], row[5]);
+      v q2 = Ops::scale(dif[1], row[6]);
+      v q3 = Ops::scale(dif[1], row[7]);
+      for (std::size_t j = 2; j <= h; ++j)
+      {
+        row += 2 * B;
+        r0 = Ops::madd(r0, sum[j], row[0]);
+        r1 = Ops::madd(r1, sum[j], row[1]);
+        r2 = Ops::madd(r2, sum[j], row[2]);
+        r3 = Ops::madd(r3, sum[j], row[3]);
+        q0 = Ops::madd(q0, dif[j], row[4]);
+        q1 = Ops::madd(q1, dif[j], row[5]);
+        q2 = Ops::madd(q2, dif[j], row[6]);
+        q3 = Ops::madd(q3, dif[j], row[7]);
+      }
+      // Outputs past h have zero constants; only the real ones are kept.
+      const std::size_t u = b * B + 1;
+      Ops::template pm_rot<Inv>(r0, q0, x[u], x[p - u]);
+      if (u + 1 <= h)
+      {
+        Ops::template pm_rot<Inv>(r1, q1, x[u + 1], x[p - u - 1]);
+      }
+      if (u + 2 <= h)
+      {
+        Ops::template pm_rot<Inv>(r2, q2, x[u + 2], x[p - u - 2]);
+      }
+      if (u + 3 <= h)
+      {
+        Ops::template pm_rot<Inv>(r3, q3, x[u + 3], x[p - u - 3]);
+      }
+    }
+  }
+
+  // A prime-radix stage, K columns per vector.
+  template <bool Inv>
+  static auto stage_prime(std::complex<float>* data, const float* tw, std::size_t n, std::size_t l, unsigned p) noexcept
+      -> void
+  {
+    const float* c = tw + (p - 1) * 4 * l;
+    for (std::size_t base = 0; base < n; base += p * l)
+    {
+      std::complex<float>* d = data + base;
+      for (std::size_t j = 0; j < l; j += K)
+      {
+        const float* group = tw + (j / GROUP) * (p - 1) * 2 * ROW;
+        const std::size_t jj = j % GROUP;
+        v x[sig::detail::fft_dit::MAX_PRIME_RADIX];
+        x[0] = Ops::load(d + j);
+        for (unsigned r = 1; r < p; ++r)
+        {
+          const float* row = group + (r - 1) * 2 * ROW + 2 * jj;
+          x[r] = Ops::template tw_mul<Inv>(Ops::load(d + r * l + j), Ops::load_tw(row), Ops::load_tw(row + ROW));
+        }
+        dft_prime<Inv>(x, p, c);
+        for (unsigned u = 0; u < p; ++u)
+        {
+          Ops::store(d + u * l + j, x[u]);
+        }
+      }
+    }
+  }
+
   // Out-of-place digit-reversing first pass, K groups per vector, over the
   // first `blocks * K` groups; `first` runs any remainder.
   //
@@ -346,6 +439,8 @@ struct fft_dit_simd
       inverse ? stage_odd<true, 13>(data, tw, n, sub_len) : stage_odd<false, 13>(data, tw, n, sub_len);
       return;
     default:
+      inverse ? stage_prime<true>(data, tw, n, sub_len, static_cast<unsigned>(radix))
+              : stage_prime<false>(data, tw, n, sub_len, static_cast<unsigned>(radix));
       return;
     }
   }
