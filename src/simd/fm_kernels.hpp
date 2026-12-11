@@ -3,6 +3,7 @@
 
 #include "sig/core/config.hpp"
 #include "sig/core/math.hpp"
+#include "simd/madd.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -27,6 +28,9 @@ namespace
 // the previous sample is an input, not state, and every step of the atan2 is a
 // select rather than a branch.
 //
+// Its multiply-adds are madd's: fused where the target has FMA, which the
+// result is free to use since it is promised to 2e-6 rad, not bit for bit.
+//
 // The atan2 is fast_atan2's -- octant folding onto [0, 1] and a degree-11
 // minimax polynomial, under 2e-6 rad -- restated in a form the vectorizer can
 // take whole: the zero case is folded into the divide (max(|x|, |y|) floored
@@ -44,19 +48,19 @@ SIG_ALWAYS_INLINE auto fm_angle(float re, float im) noexcept -> float
   const float z = mn / std::max(mx, 1.17549435e-38f);
   const float z2 = z * z;
   float p = -0.01172120f;
-  p = 0.05265332f + p * z2;
-  p = -0.11643287f + p * z2;
-  p = 0.19354346f + p * z2;
-  p = -0.33262347f + p * z2;
-  p = 0.99997726f + p * z2;
+  p = madd(p, z2, 0.05265332f);
+  p = madd(p, z2, -0.11643287f);
+  p = madd(p, z2, 0.19354346f);
+  p = madd(p, z2, -0.33262347f);
+  p = madd(p, z2, 0.99997726f);
   const float a0 = p * z;
   // The quadrant fixes as arithmetic rather than selects: a conditional
   // subtraction is a speculated FP op, which GCC will not if-convert without
   // -fno-trapping-math, and that alone kept SSE4.1 and AVX2 scalar.
   const float steep = ay > ax ? 1.0f : 0.0f;
   const float left = re < 0.0f ? 1.0f : 0.0f;
-  const float a1 = a0 + steep * (HALF_PI<float> - 2.0f * a0);
-  const float a2 = a1 + left * (PI<float> - 2.0f * a1);
+  const float a1 = madd(steep, madd(-2.0f, a0, HALF_PI<float>), a0);
+  const float a2 = madd(left, madd(-2.0f, a1, PI<float>), a1);
   return std::copysign(a2, im);
 }
 
@@ -72,8 +76,8 @@ inline auto fm_discriminate_generic(
     return;
   }
   {
-    const float re = in[0].real() * prev.real() + in[0].imag() * prev.imag();
-    const float im = in[0].imag() * prev.real() - in[0].real() * prev.imag();
+    const float re = madd(in[0].real(), prev.real(), in[0].imag() * prev.imag());
+    const float im = madd(in[0].imag(), prev.real(), -(in[0].real() * prev.imag()));
     out[0] = gain * fm_angle(re, im);
   }
   // Plain float indexing: the vectorizer handles the even/odd interleave of
@@ -86,8 +90,8 @@ inline auto fm_discriminate_generic(
     const float ci = f[2 * k + 1];
     const float pr = f[2 * k - 2];
     const float pi = f[2 * k - 1];
-    const float re = cr * pr + ci * pi;
-    const float im = ci * pr - cr * pi;
+    const float re = madd(cr, pr, ci * pi);
+    const float im = madd(ci, pr, -(cr * pi));
     out[k] = gain * fm_angle(re, im);
   }
 }
