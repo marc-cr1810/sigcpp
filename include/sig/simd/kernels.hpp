@@ -469,7 +469,8 @@ auto fm_modulate(std::span<const float> in, float scale, uint32_t& phase_inout,
                  std::span<std::complex<float>> out) noexcept -> void;
 
 // Transpose `rows` frames of `n` LLRs into the batch layout, element `j` of
-// frame `b` landing at `j * batch + b`. Lanes at or past `rows` are zeroed.
+// frame `b` landing at `j * batch + b`. Lanes at or past `rows` are zeroed,
+// and so is any NaN LLR (an erasure).
 auto polar_batch_interleave(
     const float* src,
     std::size_t src_stride,

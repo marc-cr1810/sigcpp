@@ -266,17 +266,26 @@ namespace detail
 // 0 is the right answer) or from a bug upstream. Read as a bit it would be a
 // confident one, wrong half the time; propagated, it spreads through the
 // decoder's metrics and fails the frame. The turbo, LDPC and polar decoders
-// read their float LLRs through these two functions. (simd::quantize_llr8,
+// read their float LLRs through the functions below. (simd::quantize_llr8,
 // behind the Viterbi decoder's float overload, does not make NaN 0 yet.)
 
+// `s` with a NaN made +0, every other value kept bit for bit. The NaN test is
+// a signed integer compare, `|s| > inf` on the bits: both sides are below
+// 2^31, and plain SSE2 has a vector signed compare but no unsigned one, so
+// this stays four vector operations at the x86-64 baseline.
+[[nodiscard]] constexpr auto nan_to_zero(float s) noexcept -> float
+{
+  const auto u = std::bit_cast<int32_t>(s);
+  return std::bit_cast<float>(u & -static_cast<int32_t>((u & 0x7FFF'FFFF) <= 0x7F80'0000));
+}
+
 // `s` saturated to [-limit, +limit], with a NaN made +0. `limit` must not be
-// NaN; +infinity keeps every non-NaN value as it is.
+// NaN; +infinity keeps every non-NaN value as it is, but nan_to_zero does
+// that for less.
 [[nodiscard]] constexpr auto saturate_llr(float s, float limit) noexcept -> float
 {
   constexpr uint32_t SIGN = 0x8000'0000U;
-  constexpr uint32_t INF = 0x7F80'0000U;
-  const uint32_t u = std::bit_cast<uint32_t>(s);
-  const uint32_t v = u & (static_cast<uint32_t>((u & ~SIGN) > INF) - 1U); // NaN -> +0
+  const uint32_t v = std::bit_cast<uint32_t>(nan_to_zero(s));
   return std::bit_cast<float>((v & SIGN) | std::min(v & ~SIGN, std::bit_cast<uint32_t>(limit)));
 }
 

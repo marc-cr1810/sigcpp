@@ -115,6 +115,28 @@ TEST_CASE("llr8_t::quantize saturates and rounds half away from zero, branch fre
   REQUIRE(mismatches == 0);
 }
 
+TEST_CASE("detail::nan_to_zero makes every NaN +0 and keeps everything else", "[core][types][llr8]")
+{
+  const float inf = std::numeric_limits<float>::infinity();
+  STATIC_REQUIRE(detail::nan_to_zero(-2.5f) == -2.5f);
+  REQUIRE(detail::nan_to_zero(inf) == inf);
+  REQUIRE(detail::nan_to_zero(-inf) == -inf);
+  REQUIRE(std::signbit(detail::nan_to_zero(-0.0f)));
+  std::size_t mismatches = 0;
+  for (uint64_t bits = 0; bits < (uint64_t{1} << 32); bits += 4099)
+  {
+    const auto u = static_cast<uint32_t>(bits);
+    const float x = std::bit_cast<float>(u);
+    const uint32_t want = std::isnan(x) ? 0U : u;
+    mismatches += std::bit_cast<uint32_t>(detail::nan_to_zero(x)) != want ? 1U : 0U;
+  }
+  for (const uint32_t u : {0x7F80'0001U, 0x7FFF'FFFFU, 0xFF80'0001U, 0xFFFF'FFFFU, 0x7FC0'0000U})
+  {
+    mismatches += std::bit_cast<uint32_t>(detail::nan_to_zero(std::bit_cast<float>(u))) != 0U ? 1U : 0U;
+  }
+  REQUIRE(mismatches == 0);
+}
+
 TEST_CASE("detail::saturate_llr clamps like std::clamp and makes a NaN +0", "[core][types][llr8]")
 {
   const float inf = std::numeric_limits<float>::infinity();

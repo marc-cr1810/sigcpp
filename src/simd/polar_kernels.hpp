@@ -16,6 +16,8 @@
 
 #include "simd/target_table.hpp"
 
+#include <sig/core/types.hpp>
+
 #include <bit>
 #include <cstddef>
 #include <cstring>
@@ -300,8 +302,10 @@ inline auto polar_batch_spc_generic(
 // Interleave `rows` frames of `n` LLRs into the batch layout, transposing
 // `rows x n` into `n x batch`. Lanes at or past `rows` are zeroed, which is a
 // legal (maximally uncertain) LLR, so a short tail group needs no branches
-// anywhere in the tree below. `j_begin` lets a vectorized override finish its
-// tail here without recomputing addresses.
+// anywhere in the tree below. A NaN LLR becomes 0 too, an erasure: done here,
+// where every value passes through a register anyway, it costs no extra pass.
+// `j_begin` lets a vectorized override finish its tail here without
+// recomputing addresses.
 inline auto polar_batch_interleave_generic(
     const float* src,
     std::size_t src_stride,
@@ -316,7 +320,7 @@ inline auto polar_batch_interleave_generic(
     float* out = dst + j * batch;
     for (std::size_t b = 0; b < rows; ++b)
     {
-      out[b] = src[b * src_stride + j];
+      out[b] = ::sig::detail::nan_to_zero(src[b * src_stride + j]);
     }
     for (std::size_t b = rows; b < batch; ++b)
     {

@@ -25,18 +25,23 @@ namespace
 
 // Register 8x8 single-precision transpose: eight contiguous loads per frame,
 // twelve shuffles, eight contiguous stores. Replaces 64 strided scalar stores.
+// Each load has its NaNs made 0 (`|x| > inf` on the bits) on the way in.
 inline auto polar_batch_interleave_avx2(
     const float* src,
     std::size_t src_stride,
     float* dst,
     std::size_t n) noexcept -> void
 {
+  const __m256i abs_mask = _mm256_set1_epi32(0x7FFF'FFFF);
+  const __m256i above_inf = _mm256_set1_epi32(0x7F80'0001);
   for (std::size_t j0 = 0; j0 + 8 <= n; j0 += 8)
   {
     __m256 r[8];
     for (std::size_t b = 0; b < 8; ++b)
     {
-      r[b] = _mm256_loadu_ps(src + b * src_stride + j0);
+      const __m256i v = _mm256_castps_si256(_mm256_loadu_ps(src + b * src_stride + j0));
+      const __m256i keep = _mm256_cmpgt_epi32(above_inf, _mm256_and_si256(v, abs_mask));
+      r[b] = _mm256_castsi256_ps(_mm256_and_si256(v, keep));
     }
 
     __m256 t[8];

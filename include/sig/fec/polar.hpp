@@ -7,7 +7,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <numeric>
 #include <span>
 
@@ -532,7 +531,7 @@ public:
     float* root_llr = llr_own(0, m_n);
     for (std::size_t i = 0; i < m_n; ++i)
     {
-      root_llr[i] = detail::saturate_llr(codeword_llrs[i], std::numeric_limits<float>::infinity()); // NaN -> 0, an erasure
+      root_llr[i] = detail::nan_to_zero(codeword_llrs[i]); // an erasure
     }
 
     decode_subtree(code, /*base_idx=*/0, /*len=*/m_n, list_size);
@@ -636,14 +635,9 @@ public:
 
       // Interleave the group's LLRs. Lanes past `nb` are zeroed, which is a
       // legal (maximally uncertain) LLR, so a short tail costs no branches
-      // anywhere below this point.
+      // anywhere below this point; a NaN LLR is zeroed too, an erasure.
       simd::polar_batch_interleave(
           codeword_llrs.data() + f0 * m_n, m_n, batch_llr(m_n), m_n, BATCH_FRAMES, nb);
-      float* const root = batch_llr(m_n);
-      for (std::size_t i = 0; i < m_n * BATCH_FRAMES; ++i)
-      {
-        root[i] = detail::saturate_llr(root[i], std::numeric_limits<float>::infinity()); // NaN -> 0, an erasure
-      }
 
       decode_batch_subtree(code, /*base_idx=*/0, /*len=*/m_n);
 
