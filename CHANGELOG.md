@@ -155,6 +155,15 @@ is a compile error at the old call site, not a silent change of meaning.
 
 ### Fixed
 
+- **The float turbo decoders failed every frame that marked a known bit with
+  a huge LLR.** `decode` and `decode_batch` mark unreachable trellis states
+  with -1e9, and a channel LLR much past 1e7 (+-inf is the usual mark for a
+  known or filler bit) pushed live path metrics beyond it: at 0.5 dB, with
+  one systematic bit in ten known, K = 1408 frames failed 100% of the time
+  against 2% with the known bits marked at +-30. `decode` also turned an
+  all-+-inf channel into inf - inf = NaN and coin flips. Both now clamp
+  their input to +-1e6, an Es/N0 of about 54 dB, so every LLR up to that
+  decodes bit for bit as before.
 - **The int16 turbo decoders turned huge or infinite LLRs into confident
   1s.** `decode_batch_i16` and `decode_windowed` rounded each LLR before
   clipping it, and the conversion of anything beyond +-2^31 / 32 (an LLR of
@@ -167,8 +176,6 @@ is a compile error at the old call site, not a silent change of meaning.
   1.3-1.5x faster (K = 6144 int16 batch, 0.25-1.25 dB: 12.0-13.6 Mb/s to
   16.4-19.0), and `decode_batch_i16` is now faster than the float
   `decode_batch` on AVX2 (K = 6144: 280 µs a frame against 360).
-  The float `decode` still decodes a +-inf channel wrongly; clamp such
-  LLRs to a finite value before calling it.
 - **Per-ISA kernels could run another ISA's code.** Several templates and
   inline functions in the shared kernel headers (the batched turbo decoders,
   the FM modulator, the FIR and resampler block loops, the FFT fallback stages,

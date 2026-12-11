@@ -395,9 +395,9 @@ public:
 
     for (std::size_t i = 0; i < k; ++i)
     {
-      m_sys[i] = coded_llrs[3 * i + 0];
-      m_par1[i] = coded_llrs[3 * i + 1];
-      m_par2[i] = coded_llrs[3 * i + 2];
+      m_sys[i] = clamp_llr(coded_llrs[3 * i + 0]);
+      m_par1[i] = clamp_llr(coded_llrs[3 * i + 1]);
+      m_par2[i] = clamp_llr(coded_llrs[3 * i + 2]);
     }
     (void)m_qpp.interleave(m_sys.span(), m_sys_int.span());
 
@@ -405,8 +405,8 @@ public:
     std::array<float, 6> tail2{};
     for (std::size_t t = 0; t < 6; ++t)
     {
-      tail1[t] = coded_llrs[3 * k + t];
-      tail2[t] = coded_llrs[3 * k + 6 + t];
+      tail1[t] = clamp_llr(coded_llrs[3 * k + t]);
+      tail2[t] = clamp_llr(coded_llrs[3 * k + 6 + t]);
     }
 
     m_ext_2to1.fill(0.0f);
@@ -545,14 +545,14 @@ public:
         const float* src = coded_llrs.data() + (f0 + b) * n_in;
         for (std::size_t i = 0; i < k; ++i)
         {
-          m_bsys[i * B + b] = src[3 * i + 0];
-          m_bpar1[i * B + b] = src[3 * i + 1];
-          m_bpar2[i * B + b] = src[3 * i + 2];
+          m_bsys[i * B + b] = clamp_llr(src[3 * i + 0]);
+          m_bpar1[i * B + b] = clamp_llr(src[3 * i + 1]);
+          m_bpar2[i * B + b] = clamp_llr(src[3 * i + 2]);
         }
         for (std::size_t t = 0; t < 6; ++t)
         {
-          m_btail1[t * B + b] = src[3 * k + t];
-          m_btail2[t * B + b] = src[3 * k + 6 + t];
+          m_btail1[t * B + b] = clamp_llr(src[3 * k + t]);
+          m_btail2[t * B + b] = clamp_llr(src[3 * k + 6 + t]);
         }
       }
 
@@ -998,6 +998,19 @@ public:
   }
 
 private:
+  // The float SISOs mark unreachable trellis states with -1e9. A channel LLR
+  // much past 1e7, as callers mark a known bit (often +-inf), drives real path
+  // metrics beyond that, so pruned states outrank live ones and the frame
+  // decodes as noise; +-inf also gives inf - inf = NaN. The float decoders
+  // clamp their input to +-1e6, an Es/N0 of about 54 dB, so any channel LLR
+  // reaches the SISO exactly as given. The int16 paths saturate at 24 anyway.
+  static constexpr float LLR_LIMIT = 1.0e6f;
+
+  [[nodiscard]] static auto clamp_llr(float v) noexcept -> float
+  {
+    return std::clamp(v, -LLR_LIMIT, LLR_LIMIT);
+  }
+
   // Final hard decisions in natural bit order, from the total LLR of Decoder 1's
   // systematic input plus both extrinsics. The single definition of the
   // decoder's output: the early-stop hook is shown this and nothing else, so a

@@ -513,12 +513,13 @@ TEST_CASE("Fixed-point turbo batch decoding is bit-exact across ISAs and matches
   }
 }
 
-TEST_CASE("Fixed-point turbo decoding saturates infinite and huge LLRs with their sign", "[fec][turbo][i16]")
+TEST_CASE("Turbo decoders keep the sign of infinite and huge LLRs", "[fec][turbo][i16]")
 {
-  // Known bits are often marked with +-inf. The int16 paths used to round
-  // before clipping, and the conversion of anything beyond +-2^31 (here
-  // +-inf * 32) gave INT_MIN on x86: every such LLR became a confident 1, and
-  // a perfect channel decoded as coin flips.
+  // Known bits are often marked with +-inf, and every decoder used to turn a
+  // perfect channel so marked into coin flips. The int16 paths rounded before
+  // clipping, and the conversion of anything beyond +-2^31 (here +-inf * 32)
+  // gave INT_MIN on x86, a confident 1. The float `decode` overflowed its path
+  // metrics to inf - inf = NaN, on +-inf and on values near FLT_MAX alike.
   constexpr std::size_t K = 512;
   constexpr std::size_t FRAMES = 5; // not a multiple of the batch width
   turbo_encoder_t enc;
@@ -541,8 +542,8 @@ TEST_CASE("Fixed-point turbo decoding saturates infinite and huge LLRs with thei
     REQUIRE(enc.encode(std::span<const uint8_t>(info).subspan(f * K, K), coded));
     for (std::size_t i = 0; i < n; ++i)
     {
-      // Alternate infinities with finite values far past 2^31 / 32.
-      const float mag = (i % 2 == 0) ? std::numeric_limits<float>::infinity() : 1.0e12f;
+      // Infinities, values near FLT_MAX, and values far past 2^31 / 32.
+      const float mag = (i % 3 == 0) ? std::numeric_limits<float>::infinity() : (i % 3 == 1) ? 3.0e38f : 1.0e12f;
       llr[f * n + i] = coded[i] != 0U ? -mag : mag;
     }
   }
@@ -556,6 +557,68 @@ TEST_CASE("Fixed-point turbo decoding saturates infinite and huge LLRs with thei
   {
     REQUIRE(dec.decode_windowed(std::span<const float>(llr).subspan(f * n, n), one, 4));
     CHECK(std::equal(one.begin(), one.end(), info.begin() + static_cast<std::ptrdiff_t>(f * K)));
+  }
+
+  for (const auto metric : {log_map_e::max_log, log_map_e::exact})
+  {
+    REQUIRE(dec.decode_batch(llr, out, FRAMES, 4, metric));
+    CHECK(out == info);
+    for (std::size_t f = 0; f < FRAMES; ++f)
+    {
+      REQUIRE(dec.decode(std::span<const float>(llr).subspan(f * n, n), one, 4, metric));
+      CHECK(std::equal(one.begin(), one.end(), info.begin() + static_cast<std::ptrdiff_t>(f * K)));
+    }
+  }
+}
+
+TEST_CASE("Float turbo decoders use known bits marked with huge or infinite LLRs", "[fec][turbo]")
+{
+  // The float SISOs mark unreachable states with -1e9. Known bits marked past
+  // about 1e7 used to push live path metrics beyond that, and every noisy
+  // frame carrying one failed, at any SNR; the decoders now clamp at 1e6.
+  constexpr std::size_t K = 512;
+  constexpr std::size_t FRAMES = 8;
+  turbo_encoder_t enc;
+  REQUIRE(enc.configure_lte(K));
+  turbo_decoder_t dec;
+  REQUIRE(dec.configure_lte(K, batch_e::enabled));
+  const std::size_t n = enc.coded_size();
+
+  prng_t rng(77);
+  std::vector<uint8_t> info(FRAMES * K);
+  std::vector<uint8_t> coded(n);
+  std::vector<float> llr(FRAMES * n);
+  constexpr float SIGMA = 0.8f; // Eb/N0 about 3.7 dB: error-free without the known bits
+  for (const float known_mag : {1.0e8f, 3.0e38f, std::numeric_limits<float>::infinity()})
+  {
+    for (std::size_t f = 0; f < FRAMES; ++f)
+    {
+      for (std::size_t i = 0; i < K; ++i)
+      {
+        info[f * K + i] = static_cast<uint8_t>(rng.next_u64() >> 63);
+      }
+      REQUIRE(enc.encode(std::span<const uint8_t>(info).subspan(f * K, K), coded));
+      for (std::size_t i = 0; i < n; ++i)
+      {
+        const float s = coded[i] != 0U ? -1.0f : 1.0f;
+        const bool known = i < 3 * K && i % 21 == 0; // every 7th systematic bit
+        const float y = s + SIGMA * 1.41421356f * rng.complex_normal_unit<float>().real();
+        llr[f * n + i] = known ? s * known_mag : 2.0f * y / (SIGMA * SIGMA);
+      }
+    }
+
+    std::vector<uint8_t> out(FRAMES * K);
+    std::vector<uint8_t> one(K);
+    for (const auto metric : {log_map_e::max_log, log_map_e::exact})
+    {
+      REQUIRE(dec.decode_batch(llr, out, FRAMES, 6, metric));
+      CHECK(out == info);
+      for (std::size_t f = 0; f < FRAMES; ++f)
+      {
+        REQUIRE(dec.decode(std::span<const float>(llr).subspan(f * n, n), one, 6, metric));
+        CHECK(std::equal(one.begin(), one.end(), info.begin() + static_cast<std::ptrdiff_t>(f * K)));
+      }
+    }
   }
 }
 
