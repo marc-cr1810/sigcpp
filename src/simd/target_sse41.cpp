@@ -3,6 +3,7 @@
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
 #include "simd/fft_stockham_simd.hpp"
+#include "simd/fft_small_simd.hpp"
 #include "simd/x86_fec_kernels.hpp"
 #include "simd/turbo_batch_kernels.hpp"
 #include "simd/turbo_batch_i16_kernels.hpp"
@@ -1030,6 +1031,9 @@ const target_table_t SSE41_TABLE = {
     .polar_transform_u8 = sse41_polar_transform_u8,
     .fft_dit_cf32 = sse41_fft_dit_cf32,
     .fft_stockham_l1_cf32 = sse41_fft_stockham_l1_cf32,
+    // The scalar set (to 24) in one-value registers: CPUs with SSE4.1 but no
+    // AVX2 predate 2013, and the full set would be another 100 KB here.
+    .fft_small_cf32 = &sig::detail::fft_small::KERNELS<x86_small_ops<false>>,
     .polar_batch_hard_u8 = sse41_polar_batch_hard_u8,
     .polar_batch_llr_sum_f32 = sse41_polar_batch_llr_sum_f32,
     .polar_batch_spc_u8 = sse41_polar_batch_spc_u8,

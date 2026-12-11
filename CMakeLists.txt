@@ -61,6 +61,7 @@ set(SIGCPP_PUBLIC_HEADERS
   include/sig/simd/kernels.hpp
   include/sig/fft/fft_util.hpp
   include/sig/fft/fft_dit.hpp
+  include/sig/fft/fft_small.hpp
   include/sig/fft/static_fft.hpp
   include/sig/fft/fft_plan.hpp
   include/sig/fft/rfft_plan.hpp

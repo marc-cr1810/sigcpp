@@ -93,7 +93,16 @@ is a compile error at the old call site, not a silent change of meaning.
   Stockham path, instead of the whole length going to Bluestein. 1.3-5.4x
   faster than before, and 2.1-4.6x faster than FFTW (4352 = 17 * 256: 49 to
   9.2 us). Lengths below four times the prime, and primes above 97, stay on
-  Bluestein, which is faster there.
+  Bluestein, which is faster there (17, 19, 34 and 38 now have short
+  kernels, below).
+- FFT, short lengths: most lengths to 60 run a straight-line kernel of their
+  own, generated at compile time with every twiddle a constant and every
+  value in a register, two complex values per register on AVX2, AVX-512 and
+  NEON (`sig/fft/fft_small.hpp`). Float on AVX2 from 2 to 22 points:
+  1.75-4.8x faster than before and 1.3-2.8x faster than FFTW (8 points: 22
+  to 7 ns). From 2 to 64 points the slowest length against FFTW is now at
+  0.89x, where it was at 0.40x (39 points). Double, in scalar kernels for 2 to 24 points: 1.3-8.4x faster.
+  The plan's own per-call cost fell from about 9 to 4 ns.
 - [docs/stability.md](docs/stability.md): what is tested where, what is
   stable, and what each part guarantees.
 

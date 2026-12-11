@@ -269,6 +269,13 @@ auto scalar_nco_mix_cf32(
   scalar::nco_mix_tail(in_nullable, out, 0, n, phase_inout, phase_inc, sign);
 }
 
+// The short-transform kernels on two floats per complex value. A type of this
+// file's own, so its kernels cannot merge at link time with any other
+// translation unit's, compiled with other instruction sets.
+struct scalar_small_ops : sig::detail::fft_small::scalar_ops<float>
+{
+};
+
 // Decimation-in-time FFT: the portable kernels of sig/fft/fft_dit.hpp.
 auto scalar_fft_dit_cf32(
     const std::complex<float>* in,
@@ -611,6 +618,7 @@ const target_table_t SCALAR_TABLE = {
     .polar_transform_u8 = scalar_polar_transform_u8,
     .fft_dit_cf32 = scalar_fft_dit_cf32,
     .fft_stockham_l1_cf32 = scalar_fft_stockham_l1_cf32,
+    .fft_small_cf32 = &sig::detail::fft_small::KERNELS<scalar_small_ops>,
     .polar_batch_hard_u8 = scalar_polar_batch_hard_u8,
     .polar_batch_llr_sum_f32 = scalar_polar_batch_llr_sum_f32,
     .polar_batch_spc_u8 = scalar_polar_batch_spc_u8,

@@ -133,6 +133,14 @@ auto fft_dit(
     std::complex<float>* scratch,
     bool inverse) noexcept -> void;
 
+// A whole transform of n points, unnormalized, by the active target's
+// straight-line kernel for n (sig/fft/fft_small.hpp: fft_small::covers(n) on
+// the vector targets, fft_small::covers_scalar(n) on the scalar one). `in ==
+// out` runs in place; otherwise they must not overlap. Returns false, having
+// done nothing, when the target has no kernel for n.
+[[nodiscard]] auto fft_small(const std::complex<float>* in, std::complex<float>* out, std::size_t n, bool inverse) noexcept
+    -> bool;
+
 // Vectorized out-of-place Stockham auto-sort butterfly pass for radix r in {2, 3, 4, 5}.
 // `twiddles` holds `(r - 1)` planar blocks of length `sub_len` (leg `p` at `(p - 1) * sub_len`).
 auto fft_stockham_stage(

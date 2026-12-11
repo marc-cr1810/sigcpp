@@ -2,6 +2,7 @@
 #pragma once
 
 #include "sig/fft/fft_dit.hpp"
+#include "sig/fft/fft_small.hpp"
 
 #include <algorithm>
 #include <array>
@@ -90,6 +91,8 @@ struct target_table_t
   void (*polar_transform_u8)(uint8_t* bits, std::size_t n) noexcept;
   void (*fft_dit_cf32)(const std::complex<float>* in, std::complex<float>* out, const sig::detail::fft_dit::layout_t& layout, const uint32_t* first_dest, const float* tw, std::complex<float>* scratch, bool inverse) noexcept;
   void (*fft_stockham_l1_cf32)(const std::complex<float>* src, std::complex<float>* dst, std::size_t radix, std::size_t next_stride, bool inverse) noexcept;
+  // Straight-line short-transform kernels by length (sig/fft/fft_small.hpp).
+  const std::array<sig::detail::fft_small::kernel_t<float>, sig::detail::fft_small::MAX_N + 1>* fft_small_cf32;
   void (*polar_batch_hard_u8)(const float* llr, uint8_t* psum, std::size_t count) noexcept;
   void (*polar_batch_llr_sum_f32)(const float* llr, std::size_t len, std::size_t batch, float* sums) noexcept;
   void (*polar_batch_spc_u8)(const float* llr, uint8_t* psum, std::size_t len, std::size_t batch, uint8_t* parity, uint32_t* argmin) noexcept;
@@ -118,6 +121,9 @@ auto get_sse41_table() noexcept -> const target_table_t&;
 
 #if defined(SIG_HAVE_AVX2)
 auto get_avx2_table() noexcept -> const target_table_t&;
+// The AVX2 short-transform kernels, which the AVX-512 table shares: they use
+// 128-bit registers only, so a 512-bit build of them would be the same code.
+extern const std::array<sig::detail::fft_small::kernel_t<float>, sig::detail::fft_small::MAX_N + 1> AVX2_FFT_SMALL;
 #endif
 
 #if defined(SIG_HAVE_AVX512)

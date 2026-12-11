@@ -59,7 +59,16 @@ The "FFTW estimate" and "pocketfft" columns are ratios against sigcpp. In short:
 | FFTW measure | 0.112 | 0.358 | 0.820 | 1.50 | 2.71 | 5.86 | 6.11 | 10.1 | 14.8 | 17.7 | 116 | 373 |
 | FFTW / sigcpp | 1.13× | 1.72× | 1.63× | 1.56× | 2.02× | 2.17× | 1.55× | 2.13× | 2.15× | 1.61× | 2.18× | 2.19× |
 
-Below about 30 points FFTW stays ahead, by up to 2× (N = 9: 0.046 against 0.026 µs): there the cost is per call, not per butterfly.
+**Short lengths.** Below 64 points the cost was per call, not per butterfly, and FFTW was up to 3× faster (N = 6: 0.030 against 0.015 µs). Most lengths to 60 now have a straight-line kernel of their own, with the plan's call cost cut to about 4 ns. µs per transform:
+
+| N | 3 | 5 | 7 | 8 | 9 | 12 | 13 | 16 | 17 | 24 | 26 | 34 | 39 | 48 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| sigcpp before | 0.013 | 0.019 | 0.029 | 0.022 | 0.042 | 0.030 | 0.096 | 0.021 | 0.148 | 0.052 | 0.183 | 0.238 | 0.271 | 0.056 |
+| sigcpp now | 0.006 | 0.007 | 0.010 | 0.007 | 0.012 | 0.010 | 0.029 | 0.012 | 0.048 | 0.024 | 0.047 | 0.073 | 0.114 | 0.049 |
+| FFTW measure | 0.009 | 0.014 | 0.022 | 0.017 | 0.027 | 0.026 | 0.038 | 0.033 | 0.104 | 0.027 | 0.059 | 0.233 | 0.108 | 0.044 |
+| FFTW / sigcpp | 1.50× | 2.00× | 2.20× | 2.43× | 2.25× | 2.60× | 1.31× | 2.75× | 2.17× | 1.12× | 1.26× | 3.19× | 0.95× | 0.90× |
+
+From 2 to 64 points sigcpp now runs at 0.89–3.2× FFTW's speed, below 1× only at 23, 39, 48, 54, 56, 63 and 64. In double precision, where the kernels are scalar, lengths 2 to 24 (but 19 and 23) run 1.3–8.4× faster than before. FFTW, vectorized in double too, is level or behind to 9 points and up to 1.9× ahead above, except at 17 (sigcpp 1.35× faster).
 
 **Prime factors from 17 to 97.** Until 0.2 any such length went to Bluestein, a convolution at least twice as long: 4352 = 17 · 256 cost 9× a 4096-point transform, and FFTW was 1.5× faster. Now each such prime is one stage of a runtime-radix butterfly inside the decimation-in-time or Stockham path. µs per transform:
 

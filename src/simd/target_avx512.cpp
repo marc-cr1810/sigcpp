@@ -3,6 +3,7 @@
 #include "simd/x86_polar_kernels.hpp"
 #include "simd/target_table.hpp"
 #include "simd/fft_stockham_simd.hpp"
+#include "simd/fft_small_simd.hpp"
 #include "simd/x86_fec_kernels.hpp"
 #include "simd/turbo_batch_kernels.hpp"
 #include "simd/turbo_batch_i16_kernels.hpp"
@@ -953,6 +954,11 @@ const target_table_t AVX512_TABLE = {
     .polar_transform_u8 = avx512_polar_transform_u8,
     .fft_dit_cf32 = avx512_fft_dit_cf32,
     .fft_stockham_l1_cf32 = avx512_fft_stockham_l1_cf32,
+#if defined(SIG_HAVE_AVX2)
+    .fft_small_cf32 = &AVX2_FFT_SMALL,
+#else
+    .fft_small_cf32 = &sig::detail::fft_small::KERNELS<x86_small_ops<true>, x86_pair_ops<true>>,
+#endif
     .polar_batch_hard_u8 = avx512_polar_batch_hard_u8,
     .polar_batch_llr_sum_f32 = avx512_polar_batch_llr_sum_f32,
     .polar_batch_spc_u8 = avx512_polar_batch_spc_u8,

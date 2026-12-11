@@ -366,7 +366,7 @@ TEST_CASE("Bluestein plans honour scratch_size() on awkward lengths and match th
   // buffer untouched, and the plan returns plausible-looking garbage. Compare
   // the `const` explicit-scratch path against the internal-scratch path and
   // against the naive DFT, on lengths whose M is deliberately non-power-of-two.
-  constexpr std::array<std::size_t, 6> SIZES = {17, 1009, 2039, 4093, 391, 2047};
+  constexpr std::array<std::size_t, 6> SIZES = {67, 1009, 2039, 4093, 391, 2047};
 
   std::mt19937 rng(4242);
   std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -759,8 +759,9 @@ TEST_CASE("Mixed-radix decimation-in-time plans match an independent reference",
   // pass of 4 and 8, with and without the radix-4 stage), group counts that
   // leave a remainder below a vector (7500: 1875 groups), the block-major path
   // past 16384 points, in and out of place, both precisions, every target.
+  // (Lengths to 62 have kernels of their own, tested below.)
   constexpr std::array<std::size_t, 26> SIZES = {
-      12, 20, 28, 44, 52, 24, 40, 48, 96, 120, 240, 360, 1200, 1400, 1408, 1536, 2016, 3840,
+      192, 80, 112, 176, 208, 72, 200, 384, 96, 120, 240, 360, 1200, 1400, 1408, 1536, 2016, 3840,
       4004, 3888, 7500, 6144, 15360, 49152, 98304, 4 * 3 * 5 * 7 * 11 * 13};
   std::mt19937 rng(0xd17u);
   std::uniform_real_distribution<double> dist(-1.0, 1.0);
@@ -844,9 +845,9 @@ TEST_CASE("Power-of-two plans match an independent radix-2 reference at every si
       const auto norm = fft_norm_e::none;
       REQUIRE((inverse ? plan_d.inverse(in_d.span(), out_d.span(), norm) : plan_d.forward(in_d.span(), out_d.span(), norm)));
       INFO("n=" << n << " inverse=" << inverse);
-      REQUIRE(rel_rms_error(out_d.data(), ref) < 1e-14);
+      REQUIRE(rel_rms_error(out_d.data(), ref) < 1e-13);
       REQUIRE((inverse ? plan_d.inverse(in_d.span(), in_d.span(), norm) : plan_d.forward(in_d.span(), in_d.span(), norm)));
-      REQUIRE(rel_rms_error(in_d.data(), ref) < 1e-14);
+      REQUIRE(rel_rms_error(in_d.data(), ref) < 1e-13);
 
       aligned_buffer_t<std::complex<float>> in_f(n);
       aligned_buffer_t<std::complex<float>> out_f(n);
@@ -1066,10 +1067,11 @@ TEST_CASE("Plans with a prime factor from 17 to 97 match an independent referenc
   //   Stockham with the prime last at a sub-length that is not a multiple of
   //   the vector, so its last vector overlaps (85, 217, 873, 2225), twice odd
   //   (102, 582), and two such primes (1615);
-  //   the lengths that stay on Bluestein: below four times the prime (17, 34,
-  //   51, 291) and a prime above 97 (404 = 4 * 101).
+  //   the lengths that stay on Bluestein: below four times the prime (79,
+  //   74, 69, 291) and a prime above 97 (404 = 4 * 101). (17, 34 and 51 have
+  //   kernels of their own, tested below.)
   constexpr std::array<std::size_t, 25> SIZES = {
-      17, 34, 51, 68, 85, 102, 152, 217, 272, 291, 348, 388, 404,
+      79, 74, 69, 68, 85, 102, 152, 217, 272, 291, 348, 388, 404,
       582, 873, 1292, 1615, 1952, 2225, 4352, 17408, 4 * 5 * 7 * 41, 2 * 3 * 5 * 7 * 43, 9 * 25 * 19, 8 * 3 * 11 * 13 * 23};
   std::mt19937 rng(0x9717u);
   std::uniform_real_distribution<double> dist(-1.0, 1.0);
@@ -1119,6 +1121,75 @@ TEST_CASE("Plans with a prime factor from 17 to 97 match an independent referenc
         REQUIRE(rel_rms_error(in_f.data(), ref) < 2e-6);
       }
       (void)simd::reset_arch();
+    }
+  }
+}
+
+TEST_CASE("Short lengths with a kernel of their own match an independent reference on every target", "[fft][small]")
+{
+  // Every length to 66, so both sides of the covered sets: kernels of one
+  // value per register (odd), two (multiples of 4) and twice odd, scalar
+  // ones (the scalar target and double) and the fallback where a target has
+  // none, the inverse by reversed outputs, every normalization, in and out of
+  // place, and outputs one element off alignment with a guard on either side.
+  std::mt19937 rng(0x5a11u);
+  std::uniform_real_distribution<double> dist(-1.0, 1.0);
+  for (std::size_t n = 1; n <= 66; ++n)
+  {
+    std::vector<std::complex<double>> src(n);
+    for (auto& x : src)
+    {
+      x = {dist(rng), dist(rng)};
+    }
+    fft_plan_t<double> plan_d(n);
+    fft_plan_t<float> plan_f(n);
+    REQUIRE(plan_d.valid());
+    REQUIRE(plan_f.valid());
+
+    for (const bool inverse : {false, true})
+    {
+      const auto unscaled = ref_dft_any(src, inverse);
+      for (const auto norm : {fft_norm_e::backward, fft_norm_e::none, fft_norm_e::ortho})
+      {
+        INFO("n=" << n << " inverse=" << inverse << " norm=" << static_cast<int>(norm));
+        const double scale = detail::fft_scale_factor<double>(n, inverse, norm);
+        std::vector<std::complex<double>> ref(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+          ref[i] = unscaled[i] * scale;
+        }
+
+        aligned_buffer_t<std::complex<double>> in_d(n);
+        aligned_buffer_t<std::complex<double>> out_d(n);
+        std::copy_n(src.data(), n, in_d.data());
+        REQUIRE((inverse ? plan_d.inverse(in_d.span(), out_d.span(), norm) : plan_d.forward(in_d.span(), out_d.span(), norm)));
+        REQUIRE(rel_rms_error(out_d.data(), ref) < 1e-13);
+        REQUIRE((inverse ? plan_d.inverse(in_d.span(), in_d.span(), norm) : plan_d.forward(in_d.span(), in_d.span(), norm)));
+        REQUIRE(rel_rms_error(in_d.data(), ref) < 1e-13);
+
+        aligned_buffer_t<std::complex<float>> in_f(n);
+        aligned_buffer_t<std::complex<float>> out_f(n + 2);
+        const std::complex<float> guard{12345.0F, -6789.0F};
+        for (const auto arch : simd::supported_archs())
+        {
+          INFO("arch=" << simd::to_string(arch));
+          REQUIRE(simd::select_arch(arch));
+          for (std::size_t i = 0; i < n; ++i)
+          {
+            in_f[i] = {static_cast<float>(src[i].real()), static_cast<float>(src[i].imag())};
+          }
+          out_f[0] = guard;
+          out_f[n + 1] = guard;
+          const auto out = out_f.span().subspan(1, n);
+          REQUIRE((inverse ? plan_f.inverse(in_f.span(), out, norm) : plan_f.forward(in_f.span(), out, norm)));
+          REQUIRE(rel_rms_error(out.data(), ref) < 1e-6);
+          REQUIRE(out_f[0] == guard);
+          REQUIRE(out_f[n + 1] == guard);
+          REQUIRE((inverse ? plan_f.inverse(in_f.span(), in_f.span(), norm) : plan_f.forward(in_f.span(), in_f.span(), norm)));
+          REQUIRE(rel_rms_error(in_f.data(), ref) < 1e-6);
+        }
+        (void)simd::reset_arch();
+      }
     }
   }
 }

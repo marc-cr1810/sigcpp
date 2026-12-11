@@ -17,6 +17,7 @@
 #include "sig/core/math.hpp"
 #include "sig/core/types.hpp"
 #include "sig/fft/fft_dit.hpp"
+#include "sig/fft/fft_small.hpp"
 #include "sig/fft/fft_util.hpp"
 #include "sig/simd/kernels.hpp"
 
@@ -26,6 +27,13 @@ namespace sig
 #if SIG_HOSTED
 
 // Arbitrary-length complex FFT plan without global state or planner locks.
+//
+// Short lengths first try a kernel of their own (sig/fft/fft_small.hpp): one
+// straight-line function per length, every twiddle a constant and every value
+// in a register, for most lengths to 60 in float on the vector targets
+// (fft_small::covers) and to 24 in scalar code (fft_small::covers_scalar: the
+// scalar target, and double). A target without one for the length runs the
+// strategy below that the plan also prepares.
 //
 // Three execution strategies, selected at construction:
 // 1. Decimation in time (N divisible by 4, other factors 2, 3, 5, 7, 11, 13,
@@ -59,6 +67,7 @@ public:
   [[nodiscard]] auto configure(std::size_t n) noexcept -> result_t<void>
   {
     m_valid = false;
+    m_small = false;
     m_n = 0;
     m_scratch_needed = 0;
     m_stage_len = 0;
@@ -74,6 +83,11 @@ public:
       m_valid = true;
       return {};
     }
+
+    // Float asks the active target for its kernel at run time (covers_scalar
+    // is a subset of covers); double, in scalar code here, has one exactly
+    // where covers_scalar says.
+    m_small = std::is_same_v<T, float> ? detail::fft_small::covers(n) : detail::fft_small::covers_scalar(n);
 
     if (detail::fft_dit::make_layout(n).first_radix != 0)
     {
@@ -460,6 +474,12 @@ private:
     {
       return std::unexpected(error_e::out_of_memory);
     }
+    // The convolution's own transforms take the staged path even where a
+    // short kernel exists: their output is read at once by full-width vector
+    // multiplies, which cannot forward from the kernels' 16-byte stores while
+    // those are still in the store buffer. With kernels, N = 23 and 29
+    // (convolutions of 48 and 60) measured 10-20% slower.
+    m_sub_fft->m_small = false;
 
     if (!m_chirp.resize(n) || !m_chirp_fft.resize(conv_m))
     {
@@ -569,6 +589,12 @@ private:
       return std::unexpected(error_e::buffer_too_small);
     }
 
+    if (m_small && run_small(in.data(), out.data(), is_inverse))
+    {
+      apply_scale(out, is_inverse, norm);
+      return {};
+    }
+
     switch (m_mode)
     {
     case mode_e::trivial:
@@ -596,6 +622,25 @@ private:
       break;
     }
 
+    apply_scale(out, is_inverse, norm);
+    return {};
+  }
+
+  auto run_small(const std::complex<T>* in, std::complex<T>* out, bool is_inverse) const noexcept -> bool
+  {
+    if constexpr (std::is_same_v<T, float>)
+    {
+      return simd::fft_small(in, out, m_n, is_inverse);
+    }
+    else
+    {
+      detail::fft_small::KERNELS<detail::fft_small::scalar_ops<T>>[m_n](in, out, is_inverse);
+      return true;
+    }
+  }
+
+  auto apply_scale(std::span<std::complex<T>> out, bool is_inverse, fft_norm_e norm) const noexcept -> void
+  {
     const T scale = detail::fft_scale_factor<T>(m_n, is_inverse, norm);
     if (scale != T{1})
     {
@@ -611,7 +656,6 @@ private:
         }
       }
     }
-    return {};
   }
 
   // The aligned staging buffer to transform into instead of `out`, or null
@@ -1041,6 +1085,8 @@ private:
   std::size_t m_stage_len = 0;
   mode_e m_mode = mode_e::trivial;
   bool m_valid = false;
+  // Try a short-transform kernel before the mode's own path.
+  bool m_small = false;
 
   // Power-of-two plan: stage layout, first-pass destinations, stage twiddles.
   detail::fft_dit::layout_t m_dit{};

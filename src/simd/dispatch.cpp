@@ -512,6 +512,21 @@ auto fft_dit(
   }
 }
 
+auto fft_small(const std::complex<float>* in, std::complex<float>* out, std::size_t n, bool inverse) noexcept -> bool
+{
+  if (in == nullptr || out == nullptr || n > sig::detail::fft_small::MAX_N)
+  {
+    return false;
+  }
+  const auto kernel = (*active_table().fft_small_cf32)[n];
+  if (kernel == nullptr)
+  {
+    return false;
+  }
+  kernel(in, out, inverse);
+  return true;
+}
+
 auto fft_stockham_stage(
     const std::complex<float>* src,
     std::complex<float>* dst,
