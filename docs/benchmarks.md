@@ -80,7 +80,22 @@ From 2 to 64 points sigcpp now runs at 0.89–3.2× FFTW's speed, below 1× only
 | FFTW measure | 0.502 | 1.89 | 8.57 | 12.8 | 18.8 | 68.8 | 32.5 | 77.5 | 154 |
 | FFTW / sigcpp | 4.52× | 4.19× | 4.16× | 3.25× | 3.42× | 4.58× | 3.54× | 2.73× | 3.49× |
 
-Lengths below four times the prime (17, 34, 51) and primes above 97 stay on Bluestein: the direct stage would lose to it there (see `MAX_PRIME_RADIX` in `sig/fft/fft_dit.hpp`).
+Lengths below four times the prime and above the short kernels (23 to 97, 51, 57, and in double 46 to 94) are a direct DFT, below; primes above 97 stay on Bluestein (see `MAX_PRIME_RADIX` in `sig/fft/fft_dit.hpp`).
+
+**Two passes of codelets, and direct DFTs.** From 64 to 768 points, a length that splits as $N_1 N_2$ with both from 4 to 19 or 23 (or one of seventeen fixed splits, up to 64 points a pass) runs as two passes of codelets, FFTW's own structure there; primes and other lengths to 100 with a factor above 13 run as one matrix-vector product. Double precision runs every path on the vector kernels, as float does. µs per transform, measured on one quiet core, best of three runs:
+
+| N | 23 | 37 | 61 | 97 | 64 | 77 | 128 | 240 | 384 | 512 | 768 | 1024 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| path | direct | direct | direct | direct | 8 × 8 | 7 × 11 | 8 × 16 | 15 × 16 | 12 × 32 | 8 × 64 | 12 × 64 | DIT |
+| float, sigcpp | 0.049 | 0.091 | 0.161 | 0.316 | 0.025 | 0.059 | 0.056 | 0.137 | 0.206 | 0.261 | 0.447 | 0.631 |
+| float, FFTW | 0.082 | 0.186 | 0.692 | 0.584 | 0.030 | 0.134 | 0.061 | 0.122 | 0.195 | 0.266 | 0.427 | 0.589 |
+| float, FFTW / sigcpp | 1.67× | 2.04× | 4.30× | 1.85× | 1.20× | 2.27× | 1.09× | 0.89× | 0.95× | 1.02× | 0.96× | 0.93× |
+| double, sigcpp before | 0.266 | 0.410 | 0.612 | 1.05 | 0.060 | 0.147 | 0.145 | 0.352 | 0.543 | 0.580 | 1.19 | 1.53 |
+| double, sigcpp | 0.056 | 0.130 | 0.227 | 0.494 | 0.044 | 0.102 | 0.094 | 0.253 | 0.360 | 0.481 | 0.829 | 1.38 |
+| double, FFTW | 0.109 | 0.262 | 0.673 | 0.779 | 0.047 | 0.133 | 0.101 | 0.223 | 0.358 | 0.480 | 0.812 | 1.18 |
+| double, FFTW / sigcpp | 1.95× | 2.02× | 2.96× | 1.58× | 1.07× | 1.30× | 1.07× | 0.88× | 0.99× | 1.00× | 0.98× | 0.86× |
+
+("Double, before" is this release before these paths, with double already on the vector kernels; before that, double ran in scalar code at 0.1–0.3× FFTW from 64 points.) Over 675 lengths from 2 to 1048576, float is level with or ahead of FFTW at 657 and more than 3% behind at 15: 72, 160, 240, 384, 640, 768 and 1024 (0.89–0.96×), and non-power-of-two lengths from 92160 up (0.72–0.94×). Double is level or ahead at 489 and more than 3% behind at 113, most of them at 0.85–0.96× between 100 and 20000 points, and 0.68–0.9× above 65536. FFTW's codelets for those lengths are 32 and 64 points wide, scheduled by its generator; ours have about the same operation count (536 against 528 for 64 points) but more passes or more spills.
 
 **Buffers off a 64-byte boundary.** A sub-span of a larger capture, or a `std::vector`, is often only 8- or 16-byte aligned. With input and output 8 bytes off a boundary (FFTW planned with `FFTW_UNALIGNED` on the same offset arrays):
 

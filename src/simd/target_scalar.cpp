@@ -3,6 +3,7 @@
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
 #include "simd/fft_stockham_simd.hpp"
+#include "simd/fft_direct_simd.hpp"
 #include "simd/turbo_batch_kernels.hpp"
 #include "simd/turbo_batch_i16_kernels.hpp"
 
@@ -412,7 +413,171 @@ auto scalar_fft_stockham_l1_cf32(
     std::size_t next_stride,
     bool inverse) noexcept -> void
 {
-  stockham_stage_portable(src, dst, nullptr, radix, 1, next_stride, inverse);
+  stockham_stage_portable<float>(src, dst, nullptr, radix, 1, next_stride, inverse);
+}
+
+// Double precision.
+auto scalar_fft_dit_cf64(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    const sig::detail::fft_dit::layout_t& layout,
+    const uint32_t* first_dest,
+    const double* tw,
+    std::complex<double>* scratch,
+    bool inverse) noexcept -> void
+{
+  sig::detail::fft_dit::execute<sig::detail::fft_dit::portable_kernels>(in, out, layout, first_dest, tw, inverse, scratch);
+}
+
+auto scalar_fft_stockham_stage_cf64(
+    const std::complex<double>* src,
+    std::complex<double>* dst,
+    const std::complex<double>* twiddles,
+    std::size_t radix,
+    std::size_t sub_len,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  stockham_stage_portable<double>(src, dst, twiddles, radix, sub_len, next_stride, inverse);
+}
+
+auto scalar_fft_stockham_l1_cf64(
+    const std::complex<double>* src,
+    std::complex<double>* dst,
+    std::size_t radix,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  stockham_stage_portable<double>(src, dst, nullptr, radix, 1, next_stride, inverse);
+}
+
+// Its own type, so these kernels are this target's copies.
+struct scalar_f64_small_ops : sig::detail::fft_small::f64_ops
+{
+};
+
+// The roots exp(-2 pi i e / P), e < P, for the codelet lengths without a short
+// scalar kernel.
+template <std::size_t P, std::size_t... E>
+constexpr auto twopass_roots(std::index_sequence<E...>) noexcept -> std::array<std::array<double, 2>, P>
+{
+  return {{{sig::detail::fft_small::ROOT<P, E>.cos, -sig::detail::fft_small::ROOT<P, E>.sin}...}};
+}
+constexpr auto ROOTS_19 = twopass_roots<19>(std::make_index_sequence<19>{});
+constexpr auto ROOTS_23 = twopass_roots<23>(std::make_index_sequence<23>{});
+
+// The 32- and 64-point transforms of the fixed splits, as the short kernels
+// are built: the inverse by swapping real and imaginary parts on the way in
+// and out.
+template <std::size_t N, class Ops>
+auto twopass_long(const std::complex<typename Ops::T>* x, std::complex<typename Ops::T>* y, bool inverse) noexcept
+    -> void
+{
+  using cl = sig::detail::fft_small::codelet<Ops>;
+  using cpx = std::complex<typename Ops::T>;
+  std::array<cpx, N> in;
+  for (std::size_t i = 0; i < N; ++i)
+  {
+    in[i] = inverse ? cpx{x[i].imag(), x[i].real()} : x[i];
+  }
+  typename Ops::c v[N];
+  cl::template run<N, 1>(in.data(), v);
+  for (std::size_t i = 0; i < N; ++i)
+  {
+    Ops::store(y + i, v[i]);
+    if (inverse)
+    {
+      y[i] = {y[i].imag(), y[i].real()};
+    }
+  }
+}
+
+// The m-point DFT of x into y: the short scalar kernel; for 32 and 64, the
+// codelets above; for 19 and 23, the sum from the table of roots.
+template <typename T, class Ops>
+auto twopass_dft(std::size_t m, const std::complex<T>* x, std::complex<T>* y, bool inverse) noexcept -> void
+{
+  if (m == 32 || m == 64)
+  {
+    (m == 32 ? twopass_long<32, Ops> : twopass_long<64, Ops>)(x, y, inverse);
+    return;
+  }
+  if (const auto kernel = sig::detail::fft_small::KERNELS<Ops>[m]; kernel != nullptr)
+  {
+    kernel(x, y, inverse);
+    return;
+  }
+  const std::array<double, 2>* roots = m == 19 ? ROOTS_19.data() : ROOTS_23.data();
+  for (std::size_t k = 0; k < m; ++k)
+  {
+    T re = 0;
+    T im = 0;
+    for (std::size_t j = 0; j < m; ++j)
+    {
+      const auto& w = roots[(j * k) % m];
+      const T wr = static_cast<T>(w[0]);
+      const T wi = inverse ? -static_cast<T>(w[1]) : static_cast<T>(w[1]);
+      re += x[j].real() * wr - x[j].imag() * wi;
+      im += x[j].imag() * wr + x[j].real() * wi;
+    }
+    y[k] = {re, im};
+  }
+}
+
+// Two-pass transforms here run the passes of fft_twopass_simd.hpp one column
+// at a time through this target's short kernels, so they add almost no code:
+// unrolled as on the vector targets, they took 440 KB.
+template <typename T, class Ops>
+auto scalar_fft_twopass(
+    const std::complex<T>* in,
+    std::complex<T>* out,
+    std::size_t n1,
+    std::size_t n2,
+    const T* tw,
+    std::complex<T>* tmp,
+    bool inverse) noexcept -> void
+{
+  bool fixed = false;
+  for (const auto& f : TWOPASS_FIXED)
+  {
+    fixed = fixed || (f[0] == n1 && f[1] == n2);
+  }
+  if (!fixed && (n1 > TWOPASS_MAX_M || n2 > TWOPASS_MAX_M || !twopass_codelet(n1) || !twopass_codelet(n2)))
+  {
+    return;
+  }
+  const std::size_t n = n1 * n2;
+  std::array<std::complex<T>, TWOPASS_FIXED_MAX_M> a;
+  std::array<std::complex<T>, TWOPASS_FIXED_MAX_M> b;
+  for (std::size_t col = 0; col < n2; ++col)
+  {
+    for (std::size_t j = 0; j < n1; ++j)
+    {
+      a[j] = in[col + n2 * j];
+    }
+    twopass_dft<T, Ops>(n1, a.data(), b.data(), inverse);
+    std::complex<T>* row = tmp + col * n1;
+    row[0] = b[0];
+    for (std::size_t k1 = 1; k1 < n1; ++k1)
+    {
+      const std::size_t at = 2 * (k1 * n2 + col);
+      const T wr = tw[at];
+      const T wi = inverse ? -tw[2 * n + at] : tw[2 * n + at];
+      row[k1] = {b[k1].real() * wr - b[k1].imag() * wi, b[k1].imag() * wr + b[k1].real() * wi};
+    }
+  }
+  for (std::size_t k1 = 0; k1 < n1; ++k1)
+  {
+    for (std::size_t j = 0; j < n2; ++j)
+    {
+      a[j] = tmp[k1 + n1 * j];
+    }
+    twopass_dft<T, Ops>(n2, a.data(), b.data(), inverse);
+    for (std::size_t k2 = 0; k2 < n2; ++k2)
+    {
+      out[k1 + n1 * k2] = b[k2];
+    }
+  }
 }
 
 
@@ -619,6 +784,14 @@ const target_table_t SCALAR_TABLE = {
     .fft_dit_cf32 = scalar_fft_dit_cf32,
     .fft_stockham_l1_cf32 = scalar_fft_stockham_l1_cf32,
     .fft_small_cf32 = &sig::detail::fft_small::KERNELS<scalar_small_ops>,
+    .fft_dit_cf64 = scalar_fft_dit_cf64,
+    .fft_stockham_stage_cf64 = scalar_fft_stockham_stage_cf64,
+    .fft_stockham_l1_cf64 = scalar_fft_stockham_l1_cf64,
+    .fft_small_cf64 = &sig::detail::fft_small::KERNELS<scalar_f64_small_ops>,
+    .fft_twopass_cf32 = scalar_fft_twopass<float, scalar_small_ops>,
+    .fft_twopass_cf64 = scalar_fft_twopass<double, scalar_f64_small_ops>,
+    .fft_direct_cf32 = fft_direct_simd<scalar_direct_ops<float>>::run,
+    .fft_direct_cf64 = fft_direct_simd<scalar_direct_ops<double>>::run,
     .polar_batch_hard_u8 = scalar_polar_batch_hard_u8,
     .polar_batch_llr_sum_f32 = scalar_polar_batch_llr_sum_f32,
     .polar_batch_spc_u8 = scalar_polar_batch_spc_u8,

@@ -268,13 +268,15 @@ TEST_CASE("static_fft_t gives the power-of-two plan's results at every layout", 
         REQUIRE((inverse ? plan.inverse(in, want) : plan.forward(in, want)));
         REQUIRE((inverse ? sfft.inverse(in, got) : sfft.forward(in, got)));
         REQUIRE((inverse ? sfft.inverse(inplace, inplace) : sfft.forward(inplace, inplace)));
-        // Bins grow as sqrt(N); in place takes the radix-4 + radix-2 route
-        // where out of place may take radix 8, so the rounding differs.
+        // Bins grow as sqrt(N), and so does the rounding: the plan may run
+        // another algorithm (two passes of codelets from 64 points), and in
+        // place takes the radix-4 + radix-2 route where out of place may take
+        // radix 8.
         const float tol = 1e-5f * std::sqrt(static_cast<float>(N));
         for (std::size_t k = 0; k < N; ++k)
         {
-          REQUIRE_THAT(got[k].real(), WithinAbs(want[k].real(), 1e-5f));
-          REQUIRE_THAT(got[k].imag(), WithinAbs(want[k].imag(), 1e-5f));
+          REQUIRE_THAT(got[k].real(), WithinAbs(want[k].real(), tol));
+          REQUIRE_THAT(got[k].imag(), WithinAbs(want[k].imag(), tol));
           REQUIRE_THAT(inplace[k].real(), WithinAbs(want[k].real(), tol));
           REQUIRE_THAT(inplace[k].imag(), WithinAbs(want[k].imag(), tol));
         }
@@ -301,10 +303,14 @@ TEST_CASE("fft_plan_t matches naive DFT oracle across power-of-2, Stockham 2-3-5
   // path's odd radices (12, 56, 60, 120, 180, 1400, 1408), Stockham over every
   // stage radix for lengths not divisible by four (3, 5, 6, 7, 11, 13, 15, 21,
   // 30, 77, 91, 143), and Bluestein, which only sees lengths with a prime
-  // factor above 13 (17, 19, 97, 131, 289).
-  constexpr std::array<std::size_t, 30> SIZES = {
-      1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 15, 16, 17, 19, 21,
-      30, 56, 60, 77, 91, 97, 120, 128, 131, 143, 180, 289, 1400, 1408};
+  // factor above 13 (17, 19, 97, 131, 289). Two passes of codelets take 64
+  // to 768 points: with both strides fixed (64, 120, 128, 240, and 320, 384
+  // and 768 with 20-, 32- and 64-point passes), at run time (77, 91), and
+  // with a 19- or 23-point pass, which the scalar target computes from a table
+  // (76, 92, 95, 115). 97 is a direct DFT.
+  constexpr std::array<std::size_t, 39> SIZES = {
+      1,  2,  3,  4,  5,   6,   7,   8,   11,  12,  13,  15,  16,  17,  19,  21,  30,  56,   60,  64,
+      76, 77, 91, 92, 95, 97, 115, 120, 128, 131, 143, 180, 240, 289, 320, 384, 768, 1400, 1408};
 
   std::mt19937 rng(99);
   std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -366,7 +372,8 @@ TEST_CASE("Bluestein plans honour scratch_size() on awkward lengths and match th
   // buffer untouched, and the plan returns plausible-looking garbage. Compare
   // the `const` explicit-scratch path against the internal-scratch path and
   // against the naive DFT, on lengths whose M is deliberately non-power-of-two.
-  constexpr std::array<std::size_t, 6> SIZES = {67, 1009, 2039, 4093, 391, 2047};
+  // 303 = 3 * 101: a prime factor no stage or codelet takes.
+  constexpr std::array<std::size_t, 6> SIZES = {101, 1009, 2039, 4093, 303, 2047};
 
   std::mt19937 rng(4242);
   std::uniform_real_distribution<float> dist(-1.0f, 1.0f);

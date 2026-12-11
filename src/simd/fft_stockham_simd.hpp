@@ -56,25 +56,25 @@ namespace
 // Portable reference for one butterfly, natural order in and out. Used for the
 // scalar remainders and by the scalar target, so every path computes the same
 // arithmetic in the same order up to vector width.
-template <unsigned R>
-SIG_ALWAYS_INLINE auto stockham_dft_scalar(std::complex<float>* x, bool inverse) noexcept -> void
+template <unsigned R, typename T>
+SIG_ALWAYS_INLINE auto stockham_dft_scalar(std::complex<T>* x, bool inverse) noexcept -> void
 {
   sig::detail::fft_dit::dft<R>(x, inverse);
 }
 
 // The constants of a prime-radix stage (R = 0): after its (p - 1) L twiddles.
-SIG_ALWAYS_INLINE auto stockham_prime_consts(const std::complex<float>* tw, unsigned p, std::size_t l) noexcept
-    -> const float*
+template <typename T>
+SIG_ALWAYS_INLINE auto stockham_prime_consts(const std::complex<T>* tw, unsigned p, std::size_t l) noexcept -> const T*
 {
-  return reinterpret_cast<const float*>(tw + (p - 1) * l);
+  return reinterpret_cast<const T*>(tw + (p - 1) * l);
 }
 
 // R = 0: prime radix `p` at run time.
-template <unsigned R>
+template <unsigned R, typename T>
 auto stockham_stage_scalar(
-    const std::complex<float>* src,
-    std::complex<float>* dst,
-    const std::complex<float>* tw,
+    const std::complex<T>* src,
+    std::complex<T>* dst,
+    const std::complex<T>* tw,
     std::size_t l,
     std::size_t m,
     std::size_t q_begin,
@@ -82,7 +82,7 @@ auto stockham_stage_scalar(
     unsigned p = R) noexcept -> void
 {
   const unsigned rr = (R != 0) ? R : p;
-  std::array<std::complex<float>, (R != 0) ? R : sig::detail::fft_dit::MAX_PRIME_RADIX> x{};
+  std::array<std::complex<T>, (R != 0) ? R : sig::detail::fft_dit::MAX_PRIME_RADIX> x{};
   for (std::size_t q = q_begin; q < m; ++q)
   {
     for (std::size_t k = 0; k < l; ++k)
@@ -90,8 +90,8 @@ auto stockham_stage_scalar(
       x[0] = src[q * l + k];
       for (std::size_t j = 1; j < rr; ++j)
       {
-        const std::complex<float> v = src[(q + j * m) * l + k];
-        const std::complex<float> w = (l == 1) ? std::complex<float>{1.0F, 0.0F} : tw[(j - 1) * l + k];
+        const std::complex<T> v = src[(q + j * m) * l + k];
+        const std::complex<T> w = (l == 1) ? std::complex<T>{T{1}, T{0}} : tw[(j - 1) * l + k];
         x[j] = inverse ? v * std::conj(w) : v * w;
       }
       if constexpr (R == 0)
@@ -114,6 +114,7 @@ template <class Ops>
 struct fft_stockham_simd
 {
   using v = typename Ops::v;
+  using T = typename Ops::T;
   static constexpr std::size_t K = Ops::K;
 
   template <bool Inv>
@@ -124,7 +125,7 @@ struct fft_stockham_simd
 
   // Lane-wise natural-order DFT of R vectors (p when R = 0), in place.
   template <bool Inv, unsigned R>
-  SIG_ALWAYS_INLINE static auto dft(v* x, unsigned p, const float* c) noexcept -> void
+  SIG_ALWAYS_INLINE static auto dft(v* x, unsigned p, const T* c) noexcept -> void
   {
     if constexpr (R == 0)
     {
@@ -162,7 +163,7 @@ struct fft_stockham_simd
       // odd R, prime or not, so radix 9 needs nothing of its own.
       static_assert(R % 2 == 1, "radix must be 2, 4 or odd");
       constexpr unsigned H = (R - 1) / 2;
-      using c = sig::detail::fft_dit::odd_consts<float, R>;
+      using c = sig::detail::fft_dit::odd_consts<T, R>;
       v sum[H + 1];
       v dif[H + 1];
       v total = x[0];
@@ -200,19 +201,19 @@ struct fft_stockham_simd
   // L >= K, vectorized along k.
   template <bool Inv, unsigned R>
   SIG_NOINLINE static auto stage_k(
-      const std::complex<float>* src,
-      std::complex<float>* dst,
-      const std::complex<float>* tw,
+      const std::complex<T>* src,
+      std::complex<T>* dst,
+      const std::complex<T>* tw,
       std::size_t l,
       std::size_t m,
       unsigned p) noexcept -> void
   {
     const unsigned rr = (R != 0) ? R : p;
-    const float* c = (R != 0) ? nullptr : stockham_prime_consts(tw, rr, l);
+    const T* c = (R != 0) ? nullptr : stockham_prime_consts(tw, rr, l);
     for (std::size_t q = 0; q < m; ++q)
     {
-      const std::complex<float>* s = src + q * l;
-      std::complex<float>* d = dst + q * rr * l;
+      const std::complex<T>* s = src + q * l;
+      std::complex<T>* d = dst + q * rr * l;
       std::size_t k = 0;
       while (true)
       {
@@ -242,14 +243,14 @@ struct fft_stockham_simd
   // L == 1, vectorized across groups.
   template <bool Inv, unsigned R>
   SIG_NOINLINE static auto stage_l1(
-      const std::complex<float>* src,
-      std::complex<float>* dst,
-      const std::complex<float>* tw,
+      const std::complex<T>* src,
+      std::complex<T>* dst,
+      const std::complex<T>* tw,
       std::size_t m,
       unsigned p) noexcept -> void
   {
     const unsigned rr = (R != 0) ? R : p;
-    const float* c = (R != 0) ? nullptr : stockham_prime_consts(tw, rr, 1);
+    const T* c = (R != 0) ? nullptr : stockham_prime_consts(tw, rr, 1);
     std::size_t q = 0;
     for (; q + K <= m; q += K)
     {
@@ -279,7 +280,7 @@ struct fft_stockham_simd
       }
       for (std::size_t i = 0; i < K; ++i)
       {
-        std::complex<float>* out = dst + (q + i) * rr;
+        std::complex<T>* out = dst + (q + i) * rr;
         for (unsigned u0 = 0; u0 < rr; u0 += K)
         {
           const std::size_t count = (rr - u0 < K) ? rr - u0 : K;
@@ -289,7 +290,7 @@ struct fft_stockham_simd
           }
           else
           {
-            alignas(64) std::complex<float> tmp[K];
+            alignas(64) std::complex<T> tmp[K];
             Ops::store(tmp, blocks[u0 / K][i]);
             for (std::size_t t = 0; t < count; ++t)
             {
@@ -304,9 +305,9 @@ struct fft_stockham_simd
 
   template <bool Inv, unsigned R>
   static auto run(
-      const std::complex<float>* src,
-      std::complex<float>* dst,
-      const std::complex<float>* tw,
+      const std::complex<T>* src,
+      std::complex<T>* dst,
+      const std::complex<T>* tw,
       std::size_t l,
       std::size_t m,
       unsigned p = R) noexcept -> void
@@ -327,9 +328,9 @@ struct fft_stockham_simd
 
   template <bool Inv>
   static auto run(
-      const std::complex<float>* src,
-      std::complex<float>* dst,
-      const std::complex<float>* tw,
+      const std::complex<T>* src,
+      std::complex<T>* dst,
+      const std::complex<T>* tw,
       std::size_t radix,
       std::size_t l,
       std::size_t m) noexcept -> void
@@ -373,9 +374,9 @@ struct fft_stockham_simd
   }
 
   static auto stage(
-      const std::complex<float>* src,
-      std::complex<float>* dst,
-      const std::complex<float>* tw,
+      const std::complex<T>* src,
+      std::complex<T>* dst,
+      const std::complex<T>* tw,
       std::size_t radix,
       std::size_t l,
       std::size_t m,
@@ -387,10 +388,11 @@ struct fft_stockham_simd
 
 // The scalar target's Stockham stage: the same plan and order of operations,
 // one column at a time.
-inline auto stockham_stage_portable(
-    const std::complex<float>* src,
-    std::complex<float>* dst,
-    const std::complex<float>* tw,
+template <typename T>
+auto stockham_stage_portable(
+    const std::complex<T>* src,
+    std::complex<T>* dst,
+    const std::complex<T>* tw,
     std::size_t radix,
     std::size_t l,
     std::size_t m,

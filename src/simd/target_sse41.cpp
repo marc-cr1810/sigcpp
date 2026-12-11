@@ -4,6 +4,8 @@
 #include "simd/target_table.hpp"
 #include "simd/fft_stockham_simd.hpp"
 #include "simd/fft_small_simd.hpp"
+#include "simd/fft_direct_simd.hpp"
+#include "simd/fft_twopass_simd.hpp"
 #include "simd/x86_fec_kernels.hpp"
 #include "simd/turbo_batch_kernels.hpp"
 #include "simd/turbo_batch_i16_kernels.hpp"
@@ -548,6 +550,7 @@ auto sse41_nco_mix_cf32(
 // mul + addsub.
 struct sse41_fft_ops
 {
+  using T = float;
   using v = __m128;
   static constexpr std::size_t K = 2;
 
@@ -626,6 +629,85 @@ struct sse41_fft_ops
     const __m128d d1 = _mm_castps_pd(in[1]);
     out[0] = _mm_castpd_ps(_mm_unpacklo_pd(d0, d1));
     out[1] = _mm_castpd_ps(_mm_unpackhi_pd(d0, d1));
+  }
+};
+
+// The same operations on complex<double>, one value per register.
+struct sse41_fft_ops_f64
+{
+  using T = double;
+  using v = __m128d;
+  static constexpr std::size_t K = 1;
+
+  SIG_ALWAYS_INLINE static auto load(const std::complex<double>* p) noexcept -> v
+  {
+    return _mm_loadu_pd(reinterpret_cast<const double*>(p));
+  }
+  SIG_ALWAYS_INLINE static auto store(std::complex<double>* p, v x) noexcept -> void
+  {
+    _mm_storeu_pd(reinterpret_cast<double*>(p), x);
+  }
+  SIG_ALWAYS_INLINE static auto load_tw(const double* p) noexcept -> v
+  {
+    return _mm_load_pd(p);
+  }
+  SIG_ALWAYS_INLINE static auto add(v a, v b) noexcept -> v
+  {
+    return _mm_add_pd(a, b);
+  }
+  SIG_ALWAYS_INLINE static auto sub(v a, v b) noexcept -> v
+  {
+    return _mm_sub_pd(a, b);
+  }
+  SIG_ALWAYS_INLINE static auto scale(v a, double s) noexcept -> v
+  {
+    return _mm_mul_pd(a, _mm_set1_pd(s));
+  }
+  SIG_ALWAYS_INLINE static auto swap_ri(v x) noexcept -> v
+  {
+    return _mm_shuffle_pd(x, x, 1);
+  }
+  SIG_ALWAYS_INLINE static auto dup_re(v x) noexcept -> v
+  {
+    return _mm_movedup_pd(x);
+  }
+  SIG_ALWAYS_INLINE static auto dup_im(v x) noexcept -> v
+  {
+    return _mm_unpackhi_pd(x, x);
+  }
+  SIG_ALWAYS_INLINE static auto madd(v acc, v x, double s) noexcept -> v
+  {
+    return _mm_add_pd(acc, _mm_mul_pd(x, _mm_set1_pd(s)));
+  }
+  SIG_ALWAYS_INLINE static auto negate(v x) noexcept -> v
+  {
+    return _mm_xor_pd(x, _mm_set1_pd(-0.0));
+  }
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto tw_mul(v x, v wr, v wi) noexcept -> v
+  {
+    const v r = _mm_mul_pd(x, wr);
+    const v c = _mm_mul_pd(swap_ri(x), wi);
+    return Inv ? _mm_addsub_pd(r, negate(c)) : _mm_addsub_pd(r, c);
+  }
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto rot(v x) noexcept -> v
+  {
+    const v sign = Inv ? _mm_setr_pd(-0.0, 0.0) : _mm_setr_pd(0.0, -0.0);
+    return _mm_xor_pd(swap_ri(x), sign);
+  }
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto pm_rot(v a, v b, v& p, v& m) noexcept -> void
+  {
+    const v s = swap_ri(b);
+    const v plus_i = _mm_addsub_pd(a, s);
+    const v minus_i = _mm_addsub_pd(a, negate(s));
+    p = Inv ? plus_i : minus_i;
+    m = Inv ? minus_i : plus_i;
+  }
+  SIG_ALWAYS_INLINE static auto transpose(const v* in, v* out) noexcept -> void
+  {
+    out[0] = in[0];
   }
 };
 
@@ -826,6 +908,41 @@ auto sse41_fft_stockham_l1_cf32(
     bool inverse) noexcept -> void
 {
   fft_stockham_simd<sse41_fft_ops>::stage(src, dst, nullptr, radix, 1, next_stride, inverse);
+}
+
+// Double precision.
+auto sse41_fft_dit_cf64(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    const sig::detail::fft_dit::layout_t& layout,
+    const uint32_t* first_dest,
+    const double* tw,
+    std::complex<double>* scratch,
+    bool inverse) noexcept -> void
+{
+  sig::detail::fft_dit::execute<fft_dit_simd<sse41_fft_ops_f64>>(in, out, layout, first_dest, tw, inverse, scratch);
+}
+
+auto sse41_fft_stockham_stage_cf64(
+    const std::complex<double>* src,
+    std::complex<double>* dst,
+    const std::complex<double>* twiddles,
+    std::size_t radix,
+    std::size_t sub_len,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  fft_stockham_simd<sse41_fft_ops_f64>::stage(src, dst, twiddles, radix, sub_len, next_stride, inverse);
+}
+
+auto sse41_fft_stockham_l1_cf64(
+    const std::complex<double>* src,
+    std::complex<double>* dst,
+    std::size_t radix,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  fft_stockham_simd<sse41_fft_ops_f64>::stage(src, dst, nullptr, radix, 1, next_stride, inverse);
 }
 
 
@@ -1034,6 +1151,14 @@ const target_table_t SSE41_TABLE = {
     // The scalar set (to 24) in one-value registers: CPUs with SSE4.1 but no
     // AVX2 predate 2013, and the full set would be another 100 KB here.
     .fft_small_cf32 = &sig::detail::fft_small::KERNELS<x86_small_ops<false>>,
+    .fft_dit_cf64 = sse41_fft_dit_cf64,
+    .fft_stockham_stage_cf64 = sse41_fft_stockham_stage_cf64,
+    .fft_stockham_l1_cf64 = sse41_fft_stockham_l1_cf64,
+    .fft_small_cf64 = &sig::detail::fft_small::KERNELS<x86_small_ops_f64<false>>,
+    .fft_twopass_cf32 = fft_twopass_simd<sse_lanes_f32>::run,
+    .fft_twopass_cf64 = fft_twopass_simd<sse_lanes_f64>::run,
+    .fft_direct_cf32 = fft_direct_simd<sse_direct_ops_f32>::run,
+    .fft_direct_cf64 = fft_direct_simd<sse_direct_ops_f64>::run,
     .polar_batch_hard_u8 = sse41_polar_batch_hard_u8,
     .polar_batch_llr_sum_f32 = sse41_polar_batch_llr_sum_f32,
     .polar_batch_spc_u8 = sse41_polar_batch_spc_u8,

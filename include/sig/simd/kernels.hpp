@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -140,6 +142,100 @@ auto fft_dit(
 // done nothing, when the target has no kernel for n.
 [[nodiscard]] auto fft_small(const std::complex<float>* in, std::complex<float>* out, std::size_t n, bool inverse) noexcept
     -> bool;
+
+namespace detail
+{
+// See arch_epoch(). Constant-initialized, so it is valid before main.
+extern std::atomic<std::uint32_t> g_arch_epoch;
+} // namespace detail
+
+// Changes each time select_arch() or reset_arch() sets the active target. A
+// kernel pointer taken from the active target (fft_small_kernel) is still the
+// active target's while this has not changed, so a caller can keep it and skip
+// the dispatcher.
+[[nodiscard]] inline auto arch_epoch() noexcept -> std::uint32_t
+{
+  return detail::g_arch_epoch.load(std::memory_order_relaxed);
+}
+
+// The active target's short-transform kernel for n points (as fft_small
+// runs), or null where it has none. The second argument picks the precision.
+[[nodiscard]] auto fft_small_kernel(std::size_t n, float) noexcept
+    -> void (*)(const std::complex<float>* in, std::complex<float>* out, bool inverse) noexcept;
+[[nodiscard]] auto fft_small_kernel(std::size_t n, double) noexcept
+    -> void (*)(const std::complex<double>* in, std::complex<double>* out, bool inverse) noexcept;
+
+// A whole transform of n1 * n2 points, unnormalized, in two passes of the
+// active target's codelets (src/simd/fft_twopass_simd.hpp): `tw` is the table
+// fft_twopass_twiddles fills and `tmp` holds n1 * n2 elements. `in == out` is
+// allowed. Does nothing where fft_twopass_split gives no split.
+auto fft_twopass(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    std::size_t n1,
+    std::size_t n2,
+    const float* tw,
+    std::complex<float>* tmp,
+    bool inverse) noexcept -> void;
+auto fft_twopass(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    std::size_t n1,
+    std::size_t n2,
+    const double* tw,
+    std::complex<double>* tmp,
+    bool inverse) noexcept -> void;
+
+// The DFT of n points, unnormalized, computed directly as a matrix-vector
+// product (src/simd/fft_direct_simd.hpp), for 3 <= n <= 100: `c` and `s` are
+// the tables fft_plan_t builds, rows of `hp` values. `in == out` is allowed.
+auto fft_direct(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    std::size_t n,
+    const float* c,
+    const float* s,
+    std::size_t hp,
+    bool inverse) noexcept -> void;
+auto fft_direct(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    std::size_t n,
+    const double* c,
+    const double* s,
+    std::size_t hp,
+    bool inverse) noexcept -> void;
+
+// The split n1 * n2 the active target runs n points as in two passes, or
+// {0, 0} where it has none. The second argument picks the precision.
+[[nodiscard]] auto fft_twopass_split(std::size_t n, float) noexcept -> std::array<std::size_t, 2>;
+[[nodiscard]] auto fft_twopass_split(std::size_t n, double) noexcept -> std::array<std::size_t, 2>;
+
+// The same three, and fft_stockham_l1 below, in double precision.
+auto fft_dit(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    const sig::detail::fft_dit::layout_t& layout,
+    const uint32_t* first_dest,
+    const double* tw,
+    std::complex<double>* scratch,
+    bool inverse) noexcept -> void;
+[[nodiscard]] auto fft_small(const std::complex<double>* in, std::complex<double>* out, std::size_t n, bool inverse) noexcept
+    -> bool;
+auto fft_stockham_stage(
+    const std::complex<double>* src,
+    std::complex<double>* dst,
+    const std::complex<double>* twiddles,
+    std::size_t radix,
+    std::size_t sub_len,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void;
+auto fft_stockham_l1(
+    const std::complex<double>* src,
+    std::complex<double>* dst,
+    std::size_t radix,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void;
 
 // Vectorized out-of-place Stockham auto-sort butterfly pass for radix r in {2, 3, 4, 5}.
 // `twiddles` holds `(r - 1)` planar blocks of length `sub_len` (leg `p` at `(p - 1) * sub_len`).

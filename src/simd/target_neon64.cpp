@@ -4,6 +4,8 @@
 #include "simd/target_table.hpp"
 #include "simd/fft_stockham_simd.hpp"
 #include "simd/fft_small_simd.hpp"
+#include "simd/fft_direct_simd.hpp"
+#include "simd/fft_twopass_simd.hpp"
 #include "simd/turbo_batch_kernels.hpp"
 #include "simd/turbo_batch_i16_kernels.hpp"
 
@@ -522,6 +524,7 @@ auto neon64_nco_mix_cf32(
 // interleaved complex values per register.
 struct neon64_fft_ops
 {
+  using T = float;
   using v = float32x4_t;
   static constexpr std::size_t K = 2;
 
@@ -599,6 +602,85 @@ struct neon64_fft_ops
   {
     out[0] = vcombine_f32(vget_low_f32(in[0]), vget_low_f32(in[1]));
     out[1] = vcombine_f32(vget_high_f32(in[0]), vget_high_f32(in[1]));
+  }
+};
+
+// The same operations on complex<double>, one value per register.
+struct neon64_fft_ops_f64
+{
+  using T = double;
+  using v = float64x2_t;
+  static constexpr std::size_t K = 1;
+
+  SIG_ALWAYS_INLINE static auto load(const std::complex<double>* p) noexcept -> v
+  {
+    return vld1q_f64(reinterpret_cast<const double*>(p));
+  }
+  SIG_ALWAYS_INLINE static auto store(std::complex<double>* p, v x) noexcept -> void
+  {
+    vst1q_f64(reinterpret_cast<double*>(p), x);
+  }
+  SIG_ALWAYS_INLINE static auto load_tw(const double* p) noexcept -> v
+  {
+    return vld1q_f64(p);
+  }
+  SIG_ALWAYS_INLINE static auto add(v a, v b) noexcept -> v
+  {
+    return vaddq_f64(a, b);
+  }
+  SIG_ALWAYS_INLINE static auto sub(v a, v b) noexcept -> v
+  {
+    return vsubq_f64(a, b);
+  }
+  SIG_ALWAYS_INLINE static auto scale(v a, double s) noexcept -> v
+  {
+    return vmulq_n_f64(a, s);
+  }
+  SIG_ALWAYS_INLINE static auto swap_ri(v x) noexcept -> v
+  {
+    return vextq_f64(x, x, 1);
+  }
+  SIG_ALWAYS_INLINE static auto dup_re(v x) noexcept -> v
+  {
+    return vdupq_laneq_f64(x, 0);
+  }
+  SIG_ALWAYS_INLINE static auto dup_im(v x) noexcept -> v
+  {
+    return vdupq_laneq_f64(x, 1);
+  }
+  SIG_ALWAYS_INLINE static auto madd(v acc, v x, double s) noexcept -> v
+  {
+    return vfmaq_n_f64(acc, x, s);
+  }
+  SIG_ALWAYS_INLINE static auto flip_re(v x) noexcept -> v
+  {
+    return vreinterpretq_f64_u64(veorq_u64(vreinterpretq_u64_f64(x), uint64x2_t{0x8000000000000000ULL, 0}));
+  }
+  SIG_ALWAYS_INLINE static auto flip_im(v x) noexcept -> v
+  {
+    return vreinterpretq_f64_u64(veorq_u64(vreinterpretq_u64_f64(x), uint64x2_t{0, 0x8000000000000000ULL}));
+  }
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto tw_mul(v x, v wr, v wi) noexcept -> v
+  {
+    const v c = vmulq_f64(swap_ri(x), wi);
+    return vfmaq_f64(Inv ? flip_im(c) : flip_re(c), x, wr);
+  }
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto rot(v x) noexcept -> v
+  {
+    return Inv ? flip_re(swap_ri(x)) : flip_im(swap_ri(x));
+  }
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto pm_rot(v a, v b, v& p, v& m) noexcept -> void
+  {
+    const v r = rot<Inv>(b);
+    p = vaddq_f64(a, r);
+    m = vsubq_f64(a, r);
+  }
+  SIG_ALWAYS_INLINE static auto transpose(const v* in, v* out) noexcept -> void
+  {
+    out[0] = in[0];
   }
 };
 
@@ -812,6 +894,46 @@ auto neon64_fft_stockham_l1_cf32(
   fft_stockham_simd<neon64_fft_ops>::stage(src, dst, nullptr, radix, 1, next_stride, inverse);
 }
 
+// Double precision.
+auto neon64_fft_dit_cf64(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    const sig::detail::fft_dit::layout_t& layout,
+    const uint32_t* first_dest,
+    const double* tw,
+    std::complex<double>* scratch,
+    bool inverse) noexcept -> void
+{
+  sig::detail::fft_dit::execute<fft_dit_simd<neon64_fft_ops_f64>>(in, out, layout, first_dest, tw, inverse, scratch);
+}
+
+auto neon64_fft_stockham_stage_cf64(
+    const std::complex<double>* src,
+    std::complex<double>* dst,
+    const std::complex<double>* twiddles,
+    std::size_t radix,
+    std::size_t sub_len,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  fft_stockham_simd<neon64_fft_ops_f64>::stage(src, dst, twiddles, radix, sub_len, next_stride, inverse);
+}
+
+auto neon64_fft_stockham_l1_cf64(
+    const std::complex<double>* src,
+    std::complex<double>* dst,
+    std::size_t radix,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  fft_stockham_simd<neon64_fft_ops_f64>::stage(src, dst, nullptr, radix, 1, next_stride, inverse);
+}
+
+// Its own type, so these kernels are this target's copies.
+struct neon64_f64_small_ops : sig::detail::fft_small::f64_ops
+{
+};
+
 
 auto neon64_polar_batch_hard_u8(const float* llr, uint8_t* psum, std::size_t count) noexcept -> void
 {
@@ -1016,6 +1138,14 @@ const target_table_t NEON64_TABLE = {
     .fft_dit_cf32 = neon64_fft_dit_cf32,
     .fft_stockham_l1_cf32 = neon64_fft_stockham_l1_cf32,
     .fft_small_cf32 = &sig::detail::fft_small::KERNELS<neon_small_ops, neon_pair_ops>,
+    .fft_dit_cf64 = neon64_fft_dit_cf64,
+    .fft_stockham_stage_cf64 = neon64_fft_stockham_stage_cf64,
+    .fft_stockham_l1_cf64 = neon64_fft_stockham_l1_cf64,
+    .fft_small_cf64 = &sig::detail::fft_small::KERNELS<neon64_f64_small_ops>,
+    .fft_twopass_cf32 = fft_twopass_simd<neon_lanes_f32>::run,
+    .fft_twopass_cf64 = fft_twopass_simd<neon_lanes_f64>::run,
+    .fft_direct_cf32 = fft_direct_simd<neon_direct_ops_f32>::run,
+    .fft_direct_cf64 = fft_direct_simd<neon_direct_ops_f64>::run,
     .polar_batch_hard_u8 = neon64_polar_batch_hard_u8,
     .polar_batch_llr_sum_f32 = neon64_polar_batch_llr_sum_f32,
     .polar_batch_spc_u8 = neon64_polar_batch_spc_u8,

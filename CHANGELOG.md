@@ -68,10 +68,17 @@ is a compile error at the old call site, not a silent change of meaning.
   generated or inverted.
 - Clang is supported: the whole suite builds without warnings and passes on
   every x86 target with Clang 21 and libstdc++, and CI checks it.
-- Double-precision transforms of 2 to 24 points (all but 19 and 23) run on
-  SSE2 or NEON registers, one complex per register: 1.1–2.2x faster, and level
-  with or ahead of FFTW at every one of those lengths when the caller builds
-  with `-march=native`.
+- clangd works on the tree: a `.clangd` points it at the release build's
+  `compile_commands.json` and strips GCC's module-scanning flags, which the
+  build no longer adds (`CMAKE_CXX_SCAN_FOR_MODULES OFF`; the library has no
+  modules). With a GCC whose own directory lacks libstdc++ headers, point
+  clangd at the system driver: `--query-driver=/usr/bin/c++,/usr/bin/*g++*`.
+- Double-precision FFTs run on each target's vector kernels, as float does:
+  the decimation-in-time and Stockham stages, and the short kernels to 60
+  points (two complex values per register on AVX2 and AVX-512, one on SSE4.1
+  and NEON). They ran in portable scalar code before, at 0.1-0.3x FFTW's
+  speed from 64 points up; most lengths are now at 0.85-1.1x, and short ones
+  1.5-3x ahead.
 - `tools/check_target_symbols.sh`: fails the build check if any function is
   defined in more than one per-ISA object (see Fixed). CI runs it on GCC,
   Clang and AArch64 builds.
@@ -127,7 +134,32 @@ is a compile error at the old call site, not a silent change of meaning.
   1.75-4.8x faster than before and 1.3-2.8x faster than FFTW (8 points: 22
   to 7 ns). From 2 to 64 points the slowest length against FFTW is now at
   0.89x, where it was at 0.40x (39 points). Double, in scalar kernels for 2 to 24 points: 1.3-8.4x faster.
-  The plan's own per-call cost fell from about 9 to 4 ns.
+  The plan's own per-call cost fell from about 9 to 4 ns, and it now calls
+  the kernel it looked up for as long as the active target is unchanged
+  (`sig::simd::arch_epoch()`): 2 points take about 7 cycles, 16 points 29.
+- FFT, 64 to 768 points: lengths that split as N1 * N2 with both from 4 to 19
+  or 23 run as two passes of codelets, FFTW's structure for these lengths: an
+  N1-point codelet down each column with the twiddles, then an N2-point one
+  along each row, every value in a register from load to store and one
+  transform per vector lane (`src/simd/fft_twopass_simd.hpp`). Seventeen
+  common splits (64, 72, 80, 96, 120, 128, 144, 160, 192, 240, 256, 320, 384,
+  400, 512, 640, 768) are compiled with both lengths fixed, five of them with
+  20-, 32- or 64-point codelets. Against the paths they replace: float
+  1.05-2.5x (77: 2.5x, 384: 1.20x), double 1.1-2.1x (384: 1.43x, 768:
+  1.26x). Against FFTW, 0.89-2.3x in float and 0.88-1.3x in double, where
+  these lengths were at 0.65-0.96x. Seven float lengths (104 to 252) stay on
+  decimation in time, which measured faster there.
+- FFT, lengths up to 100 with a prime factor above 13 and no such split
+  (primes 23 to 97, 3 * 17, 3 * 19, and in double twice a prime from 23):
+  a direct DFT, the inputs paired as x_j +- x_(N-j) and every output computed
+  at once as a matrix-vector product on full vectors
+  (`src/simd/fft_direct_simd.hpp`). Against Bluestein and the prime-radix
+  stage it replaces, double 1.2-4.1x and float 1.03-2.2x faster; against
+  FFTW, 1.2-3x ahead (23 in double: 0.47x to 1.83x).
+- The codelets fold each multiplication by -i into the add that follows it
+  where the target has FMA (a swap and one `addsub` or `fmsubadd`, against a
+  swap, a sign flip and an add): 3-11% fewer cycles for 128- to 256-point
+  two-pass transforms.
 - Soft demapping to 8-bit LLRs (`demodulate_llr8`): the PSK and QAM demappers
   demap 64 symbols at a time to float LLRs, then quantize them in one loop,
   and choose Max-Log or Log-MAP at compile time. `llr8_t::quantize` clamps on

@@ -1,0 +1,6 @@
+# clangd (editor language server) settings. The build is CMake's
+# (`make release` writes build/release/compile_commands.json).
+CompileFlags:
+  CompilationDatabase: build/release
+  # Flags GCC understands and Clang does not.
+  Remove: [-fmodules-ts, -fmodule-mapper=*, -fdeps-format=*, -fdeps-file=*, -fdeps-target=*]

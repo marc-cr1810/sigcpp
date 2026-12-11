@@ -49,6 +49,7 @@ SIG_ALWAYS_INLINE auto transpose4x4_cf32(
 // target_avx512.cpp says why.
 struct avx2_fft_ops
 {
+  using T = float;
   using v = __m256;
   static constexpr std::size_t K = 4;
 
@@ -134,6 +135,80 @@ struct avx2_fft_ops
   }
 };
 
+// The same operations on complex<double>: two values per register.
+struct avx2_fft_ops_f64
+{
+  using T = double;
+  using v = __m256d;
+  static constexpr std::size_t K = 2;
+
+  SIG_ALWAYS_INLINE static auto load(const std::complex<double>* p) noexcept -> v
+  {
+    return _mm256_loadu_pd(reinterpret_cast<const double*>(p));
+  }
+  SIG_ALWAYS_INLINE static auto store(std::complex<double>* p, v x) noexcept -> void
+  {
+    _mm256_storeu_pd(reinterpret_cast<double*>(p), x);
+  }
+  SIG_ALWAYS_INLINE static auto load_tw(const double* p) noexcept -> v
+  {
+    return _mm256_load_pd(p);
+  }
+  SIG_ALWAYS_INLINE static auto add(v a, v b) noexcept -> v
+  {
+    return _mm256_add_pd(a, b);
+  }
+  SIG_ALWAYS_INLINE static auto sub(v a, v b) noexcept -> v
+  {
+    return _mm256_sub_pd(a, b);
+  }
+  SIG_ALWAYS_INLINE static auto scale(v a, double s) noexcept -> v
+  {
+    return _mm256_mul_pd(a, _mm256_set1_pd(s));
+  }
+  SIG_ALWAYS_INLINE static auto swap_ri(v x) noexcept -> v
+  {
+    return _mm256_permute_pd(x, 0x5);
+  }
+  SIG_ALWAYS_INLINE static auto dup_re(v x) noexcept -> v
+  {
+    return _mm256_movedup_pd(x);
+  }
+  SIG_ALWAYS_INLINE static auto dup_im(v x) noexcept -> v
+  {
+    return _mm256_permute_pd(x, 0xF);
+  }
+  SIG_ALWAYS_INLINE static auto madd(v acc, v x, double s) noexcept -> v
+  {
+    return _mm256_fmadd_pd(x, _mm256_set1_pd(s), acc);
+  }
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto tw_mul(v x, v wr, v wi) noexcept -> v
+  {
+    const v c = _mm256_mul_pd(swap_ri(x), wi);
+    return Inv ? _mm256_fmsubadd_pd(x, wr, c) : _mm256_fmaddsub_pd(x, wr, c);
+  }
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto rot(v x) noexcept -> v
+  {
+    const v sign = Inv ? _mm256_setr_pd(-0.0, 0.0, -0.0, 0.0) : _mm256_setr_pd(0.0, -0.0, 0.0, -0.0);
+    return _mm256_xor_pd(swap_ri(x), sign);
+  }
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto pm_rot(v a, v b, v& p, v& m) noexcept -> void
+  {
+    const v s = swap_ri(b);
+    const v plus_i = _mm256_addsub_pd(a, s);
+    const v minus_i = _mm256_fmsubadd_pd(_mm256_set1_pd(1.0), a, s);
+    p = Inv ? plus_i : minus_i;
+    m = Inv ? minus_i : plus_i;
+  }
+  SIG_ALWAYS_INLINE static auto transpose(const v* in, v* out) noexcept -> void
+  {
+    out[0] = _mm256_permute2f128_pd(in[0], in[1], 0x20);
+    out[1] = _mm256_permute2f128_pd(in[0], in[1], 0x31);
+  }
+};
 
 #endif // __AVX2__
 

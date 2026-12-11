@@ -265,6 +265,11 @@ auto supported_archs() noexcept -> std::span<const arch_e>
   return {inv.list.data(), inv.count};
 }
 
+namespace detail
+{
+std::atomic<std::uint32_t> g_arch_epoch{0};
+} // namespace detail
+
 auto select_arch(arch_e arch) noexcept -> bool
 {
   if (!is_supported(arch))
@@ -277,6 +282,7 @@ auto select_arch(arch_e arch) noexcept -> bool
     return false;
   }
   active_table_slot().store(tbl, std::memory_order_relaxed);
+  detail::g_arch_epoch.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
@@ -284,6 +290,7 @@ auto reset_arch() noexcept -> arch_e
 {
   const auto* best = inventory().best;
   active_table_slot().store(best, std::memory_order_relaxed);
+  detail::g_arch_epoch.fetch_add(1, std::memory_order_relaxed);
   return best->arch;
 }
 
@@ -512,6 +519,156 @@ auto fft_dit(
   }
 }
 
+auto fft_dit(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    const sig::detail::fft_dit::layout_t& layout,
+    const uint32_t* first_dest,
+    const double* tw,
+    std::complex<double>* scratch,
+    bool inverse) noexcept -> void
+{
+  const bool tables_ok = layout.first_radix < 4 || (first_dest != nullptr && tw != nullptr);
+  const bool scratch_ok = layout.pow2 || in != out || scratch != nullptr;
+  if (in != nullptr && out != nullptr && layout.first_radix != 0 && tables_ok && scratch_ok)
+  {
+    active_table().fft_dit_cf64(in, out, layout, first_dest, tw, scratch, inverse);
+  }
+}
+
+namespace
+{
+
+// The split of n into two codelet lengths: the most nearly square, the
+// shorter first. Every target has the same codelet lengths, all at least the
+// widest vector, so a plan's split runs on any target the process switches
+// to.
+auto twopass_split(std::size_t n) noexcept -> std::array<std::size_t, 2>
+{
+  for (const auto& fixed : detail::TWOPASS_FIXED)
+  {
+    if (fixed[0] * fixed[1] == n)
+    {
+      return fixed;
+    }
+  }
+  std::array<std::size_t, 2> best{0, 0};
+  using detail::TWOPASS_MAX_M;
+  using detail::twopass_codelet;
+  for (std::size_t n1 = 4; n1 <= TWOPASS_MAX_M; ++n1)
+  {
+    if (n % n1 != 0)
+    {
+      continue;
+    }
+    const std::size_t n2 = n / n1;
+    if (twopass_codelet(n1) && n2 <= TWOPASS_MAX_M && twopass_codelet(n2) && n1 <= n2)
+    {
+      best = {n1, n2};
+    }
+  }
+  return best;
+}
+
+} // namespace
+
+// Float lengths whose split ran 3-19% slower on AVX2 than the
+// decimation-in-time path they would otherwise take (multiples of 4 with a 13-
+// or 14-point pass, but not 112 = 8 x 14, 5% faster). In double every split
+// measured faster.
+constexpr std::array<std::size_t, 7> TWOPASS_FLOAT_SKIP = {104, 140, 168, 196, 208, 224, 252};
+
+auto fft_twopass_split(std::size_t n, float) noexcept -> std::array<std::size_t, 2>
+{
+  for (const std::size_t skip : TWOPASS_FLOAT_SKIP)
+  {
+    if (n == skip)
+    {
+      return {0, 0};
+    }
+  }
+  return twopass_split(n);
+}
+
+auto fft_twopass_split(std::size_t n, double) noexcept -> std::array<std::size_t, 2>
+{
+  return twopass_split(n);
+}
+
+auto fft_twopass(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    std::size_t n1,
+    std::size_t n2,
+    const float* tw,
+    std::complex<float>* tmp,
+    bool inverse) noexcept -> void
+{
+  const auto fn = active_table().fft_twopass_cf32;
+  if (fn != nullptr && in != nullptr && out != nullptr && tw != nullptr && tmp != nullptr)
+  {
+    fn(in, out, n1, n2, tw, tmp, inverse);
+  }
+}
+
+auto fft_twopass(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    std::size_t n1,
+    std::size_t n2,
+    const double* tw,
+    std::complex<double>* tmp,
+    bool inverse) noexcept -> void
+{
+  const auto fn = active_table().fft_twopass_cf64;
+  if (fn != nullptr && in != nullptr && out != nullptr && tw != nullptr && tmp != nullptr)
+  {
+    fn(in, out, n1, n2, tw, tmp, inverse);
+  }
+}
+
+auto fft_direct(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    std::size_t n,
+    const float* c,
+    const float* s,
+    std::size_t hp,
+    bool inverse) noexcept -> void
+{
+  if (in != nullptr && out != nullptr && c != nullptr && s != nullptr && n <= detail::DIRECT_MAX_N)
+  {
+    active_table().fft_direct_cf32(in, out, n, c, s, hp, inverse);
+  }
+}
+
+auto fft_direct(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    std::size_t n,
+    const double* c,
+    const double* s,
+    std::size_t hp,
+    bool inverse) noexcept -> void
+{
+  if (in != nullptr && out != nullptr && c != nullptr && s != nullptr && n <= detail::DIRECT_MAX_N)
+  {
+    active_table().fft_direct_cf64(in, out, n, c, s, hp, inverse);
+  }
+}
+
+auto fft_small_kernel(std::size_t n, float) noexcept
+    -> void (*)(const std::complex<float>* in, std::complex<float>* out, bool inverse) noexcept
+{
+  return n <= sig::detail::fft_small::MAX_N ? (*active_table().fft_small_cf32)[n] : nullptr;
+}
+
+auto fft_small_kernel(std::size_t n, double) noexcept
+    -> void (*)(const std::complex<double>* in, std::complex<double>* out, bool inverse) noexcept
+{
+  return n <= sig::detail::fft_small::MAX_N ? (*active_table().fft_small_cf64)[n] : nullptr;
+}
+
 auto fft_small(const std::complex<float>* in, std::complex<float>* out, std::size_t n, bool inverse) noexcept -> bool
 {
   if (in == nullptr || out == nullptr || n > sig::detail::fft_small::MAX_N)
@@ -519,6 +676,21 @@ auto fft_small(const std::complex<float>* in, std::complex<float>* out, std::siz
     return false;
   }
   const auto kernel = (*active_table().fft_small_cf32)[n];
+  if (kernel == nullptr)
+  {
+    return false;
+  }
+  kernel(in, out, inverse);
+  return true;
+}
+
+auto fft_small(const std::complex<double>* in, std::complex<double>* out, std::size_t n, bool inverse) noexcept -> bool
+{
+  if (in == nullptr || out == nullptr || n > sig::detail::fft_small::MAX_N)
+  {
+    return false;
+  }
+  const auto kernel = (*active_table().fft_small_cf64)[n];
   if (kernel == nullptr)
   {
     return false;
@@ -539,6 +711,21 @@ auto fft_stockham_stage(
   if (src != nullptr && dst != nullptr && twiddles != nullptr && sub_len > 0 && next_stride > 0)
   {
     active_table().fft_stockham_stage_cf32(src, dst, twiddles, radix, sub_len, next_stride, inverse);
+  }
+}
+
+auto fft_stockham_stage(
+    const std::complex<double>* src,
+    std::complex<double>* dst,
+    const std::complex<double>* twiddles,
+    std::size_t radix,
+    std::size_t sub_len,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  if (src != nullptr && dst != nullptr && twiddles != nullptr && sub_len > 0 && next_stride > 0)
+  {
+    active_table().fft_stockham_stage_cf64(src, dst, twiddles, radix, sub_len, next_stride, inverse);
   }
 }
 
@@ -812,6 +999,21 @@ auto fft_stockham_l1(
   if (next_stride > 0 && radix >= 2 && radix <= 13)
   {
     active_table().fft_stockham_l1_cf32(src, dst, radix, next_stride, inverse);
+  }
+}
+
+auto fft_stockham_l1(
+    const std::complex<double>* src,
+    std::complex<double>* dst,
+    std::size_t radix,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  // Upper bound is the largest radix the stage kernels implement; a radix past
+  // it would otherwise be dropped here and leave the stage's output untouched.
+  if (next_stride > 0 && radix >= 2 && radix <= 13)
+  {
+    active_table().fft_stockham_l1_cf64(src, dst, radix, next_stride, inverse);
   }
 }
 

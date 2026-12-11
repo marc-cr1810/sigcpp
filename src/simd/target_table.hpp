@@ -28,6 +28,58 @@ namespace sig::simd::detail
 // Each target fills this in with designated initializers (`.name = value`),
 // so an entry can neither land in the wrong slot nor be left out without
 // -Wmissing-field-initializers saying so; new kernels go at the end.
+// The codelet lengths a two-pass transform (fft_twopass_simd.hpp) has on every
+// target: 4 to 19, and 23. Not 2 or 3, narrower than the widest vector; not
+// the composites from 20 to 32, which measured no faster than the
+// decimation-in-time and Stockham paths on average (0.8-1.1x, against 1.1-2x
+// for the lengths kept) while each took 8-15 KB of code per target, precision
+// and direction; and not 29 or 31, whose codelets took 37-42 KB each.
+[[nodiscard]] constexpr auto twopass_codelet(std::size_t m) noexcept -> bool
+{
+  return (m >= 4 && m <= 19) || m == 23;
+}
+inline constexpr std::size_t TWOPASS_MAX_M = 23;
+
+// Splits the vector targets also have with both lengths fixed at compile time.
+// The first eleven are those of 64, 72, 80, 96, 120, 128, 144, 160, 192, 240
+// and 256 points: with every stride a constant, the passes ran 4-16% faster on
+// AVX2 than with the strides known only at run time, whose address arithmetic
+// was a quarter of the instructions; that took them from 0.84-0.96x of FFTW to
+// 0.9-1.18x. The last six, for 320, 384, 400, 512, 640 and 768 points, use
+// codelets of 20, 32 and 64 points that no other split has: two passes over
+// the data where the decimation-in-time path makes three or four, measured
+// 4-28% faster in double (384: 0.55 to 0.40 us) and up to 12% in float. Each
+// split costs 5-20 KB per target, precision and direction, so only these;
+// fft_twopass_split() picks them over any other split of the same length.
+inline constexpr std::array<std::array<std::size_t, 2>, 17> TWOPASS_FIXED = {{
+    {8, 8},
+    {8, 9},
+    {8, 10},
+    {8, 12},
+    {10, 12},
+    {8, 16},
+    {12, 12},
+    {10, 16},
+    {12, 16},
+    {15, 16},
+    {16, 16},
+    {16, 20},
+    {12, 32},
+    {20, 20},
+    {20, 32},
+    {12, 64},
+    {8, 64},
+}};
+
+// The longest codelet any split has: the fixed ones go past TWOPASS_MAX_M.
+inline constexpr std::size_t TWOPASS_FIXED_MAX_M = 64;
+
+// Direct DFTs (fft_direct_simd.hpp) take lengths up to this, with their
+// tables' rows padded to a multiple of DIRECT_PAD values: two vectors of the
+// widest target's floats.
+inline constexpr std::size_t DIRECT_MAX_N = 100;
+inline constexpr std::size_t DIRECT_PAD = 16;
+
 struct target_table_t
 {
   arch_e arch;
@@ -93,6 +145,18 @@ struct target_table_t
   void (*fft_stockham_l1_cf32)(const std::complex<float>* src, std::complex<float>* dst, std::size_t radix, std::size_t next_stride, bool inverse) noexcept;
   // Straight-line short-transform kernels by length (sig/fft/fft_small.hpp).
   const std::array<sig::detail::fft_small::kernel_t<float>, sig::detail::fft_small::MAX_N + 1>* fft_small_cf32;
+  // The same four transforms in double precision.
+  void (*fft_dit_cf64)(const std::complex<double>* in, std::complex<double>* out, const sig::detail::fft_dit::layout_t& layout, const uint32_t* first_dest, const double* tw, std::complex<double>* scratch, bool inverse) noexcept;
+  void (*fft_stockham_stage_cf64)(const std::complex<double>* src, std::complex<double>* dst, const std::complex<double>* twiddles, std::size_t radix, std::size_t sub_len, std::size_t next_stride, bool inverse) noexcept;
+  void (*fft_stockham_l1_cf64)(const std::complex<double>* src, std::complex<double>* dst, std::size_t radix, std::size_t next_stride, bool inverse) noexcept;
+  const std::array<sig::detail::fft_small::kernel_t<double>, sig::detail::fft_small::MAX_N + 1>* fft_small_cf64;
+  // Two-pass transforms (fft_twopass_simd.hpp), on splits of twopass_codelet()
+  // lengths.
+  void (*fft_twopass_cf32)(const std::complex<float>* in, std::complex<float>* out, std::size_t n1, std::size_t n2, const float* tw, std::complex<float>* tmp, bool inverse) noexcept;
+  void (*fft_twopass_cf64)(const std::complex<double>* in, std::complex<double>* out, std::size_t n1, std::size_t n2, const double* tw, std::complex<double>* tmp, bool inverse) noexcept;
+  // Direct DFTs (fft_direct_simd.hpp).
+  void (*fft_direct_cf32)(const std::complex<float>* in, std::complex<float>* out, std::size_t n, const float* c, const float* s, std::size_t hp, bool inverse) noexcept;
+  void (*fft_direct_cf64)(const std::complex<double>* in, std::complex<double>* out, std::size_t n, const double* c, const double* s, std::size_t hp, bool inverse) noexcept;
   void (*polar_batch_hard_u8)(const float* llr, uint8_t* psum, std::size_t count) noexcept;
   void (*polar_batch_llr_sum_f32)(const float* llr, std::size_t len, std::size_t batch, float* sums) noexcept;
   void (*polar_batch_spc_u8)(const float* llr, uint8_t* psum, std::size_t len, std::size_t batch, uint8_t* parity, uint32_t* argmin) noexcept;

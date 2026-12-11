@@ -10,10 +10,11 @@
 // Each target's translation unit instantiates it with its own `Ops` under its
 // own compiler flags; nothing here names an instruction.
 //
-// `Ops` provides, for `v` holding K = Ops::K complex<float> values:
+// `Ops` provides, for `v` holding K = Ops::K complex<T> values:
+//   T                            float or double, the complex value's part
 //   load / store                 unaligned, K complex
-//   load_tw(p)                   one twiddle row slice: 2K floats, aligned to 4K bytes
-//   add / sub / scale(v, float)
+//   load_tw(p)                   one twiddle row slice: 2K values, aligned to their size
+//   add / sub / scale(v, T)
 //   tw_mul<Inv>(x, wr, wi)       x * w, or x * conj(w) when Inv, from duplicated rows
 //   rot<Inv>(x)                  -i * x, or +i * x when Inv
 //   pm_rot<Inv>(a, b, p, m)      p = a + rot(b), m = a - rot(b)
@@ -41,6 +42,7 @@ template <class Ops>
 struct fft_dit_simd
 {
   using v = typename Ops::v;
+  using T = typename Ops::T;
   static constexpr std::size_t K = Ops::K;
   static constexpr std::size_t ROW = sig::detail::fft_dit::TW_ROW;
   static constexpr std::size_t GROUP = sig::detail::fft_dit::TW_GROUP;
@@ -75,7 +77,7 @@ struct fft_dit_simd
     dft4<Inv>(o0, o1, o2, o3);
     // w_8^1 o = (o + rot o) / sqrt 2, w_8^3 o = (rot o - o) / sqrt 2; w_8^2 is
     // folded into the pm_rot below.
-    constexpr float S = 0.70710678118654752440F;
+    constexpr T S = static_cast<T>(0.70710678118654752440L);
     o1 = Ops::scale(Ops::add(o1, Ops::template rot<Inv>(o1)), S);
     o3 = Ops::scale(Ops::sub(Ops::template rot<Inv>(o3), o3), S);
     x[0] = Ops::add(e0, o0);
@@ -89,22 +91,22 @@ struct fft_dit_simd
 
   // Twiddle multiply of leg r at column j of a radix-R stage.
   template <bool Inv, unsigned R>
-  SIG_ALWAYS_INLINE static auto leg(const std::complex<float>* p, const float* group, std::size_t jj, std::size_t r)
+  SIG_ALWAYS_INLINE static auto leg(const std::complex<T>* p, const T* group, std::size_t jj, std::size_t r)
       noexcept -> v
   {
-    const float* row = group + (r - 1) * 2 * ROW + 2 * jj;
+    const T* row = group + (r - 1) * 2 * ROW + 2 * jj;
     return Ops::template tw_mul<Inv>(Ops::load(p), Ops::load_tw(row), Ops::load_tw(row + ROW));
   }
 
   template <bool Inv>
-  static auto stage2(std::complex<float>* data, const float* tw, std::size_t n, std::size_t l) noexcept -> void
+  static auto stage2(std::complex<T>* data, const T* tw, std::size_t n, std::size_t l) noexcept -> void
   {
     for (std::size_t base = 0; base < n; base += 2 * l)
     {
-      std::complex<float>* p = data + base;
+      std::complex<T>* p = data + base;
       for (std::size_t j = 0; j < l; j += K)
       {
-        const float* group = tw + (j / GROUP) * 2 * ROW;
+        const T* group = tw + (j / GROUP) * 2 * ROW;
         const v x0 = Ops::load(p + j);
         const v x1 = leg<Inv, 2>(p + l + j, group, j % GROUP, 1);
         Ops::store(p + j, Ops::add(x0, x1));
@@ -114,14 +116,14 @@ struct fft_dit_simd
   }
 
   template <bool Inv>
-  static auto stage4(std::complex<float>* data, const float* tw, std::size_t n, std::size_t l) noexcept -> void
+  static auto stage4(std::complex<T>* data, const T* tw, std::size_t n, std::size_t l) noexcept -> void
   {
     for (std::size_t base = 0; base < n; base += 4 * l)
     {
-      std::complex<float>* p = data + base;
+      std::complex<T>* p = data + base;
       for (std::size_t j = 0; j < l; j += K)
       {
-        const float* group = tw + (j / GROUP) * 3 * 2 * ROW;
+        const T* group = tw + (j / GROUP) * 3 * 2 * ROW;
         const std::size_t jj = j % GROUP;
         // Leg p holds residue bitrev_4(p): 0, 2, 1, 3.
         v x0 = Ops::load(p + j);
@@ -138,14 +140,14 @@ struct fft_dit_simd
   }
 
   template <bool Inv>
-  static auto stage8(std::complex<float>* data, const float* tw, std::size_t n, std::size_t l) noexcept -> void
+  static auto stage8(std::complex<T>* data, const T* tw, std::size_t n, std::size_t l) noexcept -> void
   {
     for (std::size_t base = 0; base < n; base += 8 * l)
     {
-      std::complex<float>* p = data + base;
+      std::complex<T>* p = data + base;
       for (std::size_t j = 0; j < l; j += K)
       {
-        const float* group = tw + (j / GROUP) * 7 * 2 * ROW;
+        const T* group = tw + (j / GROUP) * 7 * 2 * ROW;
         const std::size_t jj = j % GROUP;
         // Leg p holds residue bitrev_8(p): 0, 4, 2, 6, 1, 5, 3, 7.
         v x[8];
@@ -169,16 +171,16 @@ struct fft_dit_simd
   // Odd radix P, legs in natural order, by the symmetric butterfly of
   // fft_dit::dft_odd run lane-wise: K columns per vector.
   template <bool Inv, unsigned P>
-  static auto stage_odd(std::complex<float>* data, const float* tw, std::size_t n, std::size_t l) noexcept -> void
+  static auto stage_odd(std::complex<T>* data, const T* tw, std::size_t n, std::size_t l) noexcept -> void
   {
     constexpr unsigned H = (P - 1) / 2;
-    using c = sig::detail::fft_dit::odd_consts<float, P>;
+    using c = sig::detail::fft_dit::odd_consts<T, P>;
     for (std::size_t base = 0; base < n; base += P * l)
     {
-      std::complex<float>* p = data + base;
+      std::complex<T>* p = data + base;
       for (std::size_t j = 0; j < l; j += K)
       {
-        const float* group = tw + (j / GROUP) * (P - 1) * 2 * ROW;
+        const T* group = tw + (j / GROUP) * (P - 1) * 2 * ROW;
         const std::size_t jj = j % GROUP;
         v x[P];
         x[0] = Ops::load(p + j);
@@ -222,7 +224,7 @@ struct fft_dit_simd
   // two, and each pass over j reads one table row in order: an index stepped
   // modulo p per output cost more than the arithmetic it fed.
   template <bool Inv>
-  static auto dft_prime(v* x, unsigned p, const float* c) noexcept -> void
+  static auto dft_prime(v* x, unsigned p, const T* c) noexcept -> void
   {
     constexpr std::size_t HMAX = (sig::detail::fft_dit::MAX_PRIME_RADIX - 1) / 2;
     constexpr std::size_t B = sig::detail::fft_dit::PRIME_BLOCK;
@@ -241,7 +243,7 @@ struct fft_dit_simd
     x[0] = total;
     for (std::size_t b = 0; b * B < h; ++b)
     {
-      const float* row = c + b * h * 2 * B;
+      const T* row = c + b * h * 2 * B;
       v r0 = Ops::madd(z0, sum[1], row[0]);
       v r1 = Ops::madd(z0, sum[1], row[1]);
       v r2 = Ops::madd(z0, sum[1], row[2]);
@@ -282,22 +284,22 @@ struct fft_dit_simd
 
   // A prime-radix stage, K columns per vector.
   template <bool Inv>
-  static auto stage_prime(std::complex<float>* data, const float* tw, std::size_t n, std::size_t l, unsigned p) noexcept
+  static auto stage_prime(std::complex<T>* data, const T* tw, std::size_t n, std::size_t l, unsigned p) noexcept
       -> void
   {
-    const float* c = tw + (p - 1) * 4 * l;
+    const T* c = tw + (p - 1) * 4 * l;
     for (std::size_t base = 0; base < n; base += p * l)
     {
-      std::complex<float>* d = data + base;
+      std::complex<T>* d = data + base;
       for (std::size_t j = 0; j < l; j += K)
       {
-        const float* group = tw + (j / GROUP) * (p - 1) * 2 * ROW;
+        const T* group = tw + (j / GROUP) * (p - 1) * 2 * ROW;
         const std::size_t jj = j % GROUP;
         v x[sig::detail::fft_dit::MAX_PRIME_RADIX];
         x[0] = Ops::load(d + j);
         for (unsigned r = 1; r < p; ++r)
         {
-          const float* row = group + (r - 1) * 2 * ROW + 2 * jj;
+          const T* row = group + (r - 1) * 2 * ROW + 2 * jj;
           x[r] = Ops::template tw_mul<Inv>(Ops::load(d + r * l + j), Ops::load_tw(row), Ops::load_tw(row + ROW));
         }
         dft_prime<Inv>(x, p, c);
@@ -324,8 +326,8 @@ struct fft_dit_simd
   // vector.
   template <bool Inv, unsigned R>
   static auto first_vec(
-      const std::complex<float>* in,
-      std::complex<float>* out,
+      const std::complex<T>* in,
+      std::complex<T>* out,
       const uint32_t* first_dest,
       std::size_t n,
       std::size_t blocks) noexcept -> void
@@ -367,7 +369,7 @@ struct fft_dit_simd
   }
 
   template <bool Inv>
-  static auto first4_inplace(std::complex<float>* data, std::size_t n) noexcept -> void
+  static auto first4_inplace(std::complex<T>* data, std::size_t n) noexcept -> void
   {
     // Groups of four are contiguous and already bit-reversed: transpose K
     // groups into lanes, run the DFT lane-wise, and transpose back.
@@ -375,7 +377,7 @@ struct fft_dit_simd
     std::size_t g = 0;
     for (; g + K <= groups; g += K)
     {
-      std::complex<float>* d = data + 4 * g;
+      std::complex<T>* d = data + 4 * g;
       v rows[4];
       v cols[4];
       for (std::size_t k0 = 0; k0 < 4; k0 += K)
@@ -407,8 +409,8 @@ struct fft_dit_simd
   }
 
   static auto stage(
-      std::complex<float>* data,
-      const float* tw,
+      std::complex<T>* data,
+      const T* tw,
       std::size_t n,
       std::size_t sub_len,
       std::size_t radix,
@@ -416,7 +418,7 @@ struct fft_dit_simd
   {
     if (sub_len % K != 0)
     {
-      sig::detail::fft_dit::dit_stage<float, dit_local_tag>(data, tw, n, sub_len, static_cast<unsigned>(radix), inverse);
+      sig::detail::fft_dit::dit_stage<T, dit_local_tag>(data, tw, n, sub_len, static_cast<unsigned>(radix), inverse);
       return;
     }
     switch (radix)
@@ -454,8 +456,8 @@ struct fft_dit_simd
 
   template <unsigned R>
   static auto first(
-      const std::complex<float>* in,
-      std::complex<float>* out,
+      const std::complex<T>* in,
+      std::complex<T>* out,
       const uint32_t* first_dest,
       std::size_t n,
       bool inverse) noexcept -> void
@@ -465,10 +467,10 @@ struct fft_dit_simd
     {
       inverse ? first_vec<true, R>(in, out, first_dest, n, blocks) : first_vec<false, R>(in, out, first_dest, n, blocks);
     }
-    sig::detail::fft_dit::first_pass<R, float, uint32_t, dit_local_tag>(in, out, first_dest, n, inverse, blocks * K);
+    sig::detail::fft_dit::first_pass<R, T, uint32_t, dit_local_tag>(in, out, first_dest, n, inverse, blocks * K);
   }
 
-  static auto first4_inplace(std::complex<float>* data, std::size_t n, bool inverse) noexcept -> void
+  static auto first4_inplace(std::complex<T>* data, std::size_t n, bool inverse) noexcept -> void
   {
     inverse ? first4_inplace<true>(data, n) : first4_inplace<false>(data, n);
   }

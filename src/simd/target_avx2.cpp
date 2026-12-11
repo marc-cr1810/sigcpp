@@ -4,6 +4,8 @@
 #include "simd/target_table.hpp"
 #include "simd/fft_stockham_simd.hpp"
 #include "simd/fft_small_simd.hpp"
+#include "simd/fft_direct_simd.hpp"
+#include "simd/fft_twopass_simd.hpp"
 #include "simd/x86_fec_kernels.hpp"
 #include "simd/turbo_batch_kernels.hpp"
 #include "simd/turbo_batch_i16_kernels.hpp"
@@ -933,6 +935,41 @@ auto avx2_fft_stockham_l1_cf32(
   fft_stockham_simd<avx2_fft_ops>::stage(src, dst, nullptr, radix, 1, next_stride, inverse);
 }
 
+// Double precision.
+auto avx2_fft_dit_cf64(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    const sig::detail::fft_dit::layout_t& layout,
+    const uint32_t* first_dest,
+    const double* tw,
+    std::complex<double>* scratch,
+    bool inverse) noexcept -> void
+{
+  sig::detail::fft_dit::execute<fft_dit_simd<avx2_fft_ops_f64>>(in, out, layout, first_dest, tw, inverse, scratch);
+}
+
+auto avx2_fft_stockham_stage_cf64(
+    const std::complex<double>* src,
+    std::complex<double>* dst,
+    const std::complex<double>* twiddles,
+    std::size_t radix,
+    std::size_t sub_len,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  fft_stockham_simd<avx2_fft_ops_f64>::stage(src, dst, twiddles, radix, sub_len, next_stride, inverse);
+}
+
+auto avx2_fft_stockham_l1_cf64(
+    const std::complex<double>* src,
+    std::complex<double>* dst,
+    std::size_t radix,
+    std::size_t next_stride,
+    bool inverse) noexcept -> void
+{
+  fft_stockham_simd<avx2_fft_ops_f64>::stage(src, dst, nullptr, radix, 1, next_stride, inverse);
+}
+
 
 auto avx2_polar_batch_hard_u8(const float* llr, uint8_t* psum, std::size_t count) noexcept -> void
 {
@@ -1144,6 +1181,14 @@ const target_table_t AVX2_TABLE = {
     .fft_dit_cf32 = avx2_fft_dit_cf32,
     .fft_stockham_l1_cf32 = avx2_fft_stockham_l1_cf32,
     .fft_small_cf32 = &AVX2_FFT_SMALL,
+    .fft_dit_cf64 = avx2_fft_dit_cf64,
+    .fft_stockham_stage_cf64 = avx2_fft_stockham_stage_cf64,
+    .fft_stockham_l1_cf64 = avx2_fft_stockham_l1_cf64,
+    .fft_small_cf64 = &sig::detail::fft_small::KERNELS<x86_small_ops_f64<true>, avx2_pair_ops_f64>,
+    .fft_twopass_cf32 = fft_twopass_simd<avx2_lanes_f32>::run,
+    .fft_twopass_cf64 = fft_twopass_simd<avx2_lanes_f64>::run,
+    .fft_direct_cf32 = fft_direct_simd<avx2_direct_ops_f32>::run,
+    .fft_direct_cf64 = fft_direct_simd<avx2_direct_ops_f64>::run,
     .polar_batch_hard_u8 = avx2_polar_batch_hard_u8,
     .polar_batch_llr_sum_f32 = avx2_polar_batch_llr_sum_f32,
     .polar_batch_spc_u8 = avx2_polar_batch_spc_u8,

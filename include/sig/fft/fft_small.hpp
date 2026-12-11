@@ -283,6 +283,31 @@ struct codelet
 
   static constexpr T SQRT_HALF = static_cast<T>(0.70710678118654752440L);
 
+  // a + rot(b) and a - rot(b), fused where the operations offer it (a swap
+  // and one add, against a swap, a sign flip and an add).
+  SIG_ALWAYS_INLINE static auto add_rot(c a, c b) noexcept -> c
+  {
+    if constexpr (requires { O::add_rot(a, b); })
+    {
+      return O::add_rot(a, b);
+    }
+    else
+    {
+      return O::add(a, O::rot(b));
+    }
+  }
+  SIG_ALWAYS_INLINE static auto sub_rot(c a, c b) noexcept -> c
+  {
+    if constexpr (requires { O::sub_rot(a, b); })
+    {
+      return O::sub_rot(a, b);
+    }
+    else
+    {
+      return O::sub(a, O::rot(b));
+    }
+  }
+
   // x * w_N^E, w_N = exp(-2 pi i / N).
   template <std::size_t N, std::size_t E>
   SIG_ALWAYS_INLINE static auto twiddle(c x) noexcept -> c
@@ -306,19 +331,19 @@ struct codelet
     }
     else if constexpr (8 * e == N)
     {
-      return O::scale(O::add(x, O::rot(x)), SQRT_HALF);
+      return O::scale(add_rot(x, x), SQRT_HALF);
     }
     else if constexpr (8 * e == 3 * N)
     {
-      return O::scale(O::sub(O::rot(x), x), SQRT_HALF);
+      return O::scale(sub_rot(x, x), -SQRT_HALF);
     }
     else if constexpr (8 * e == 5 * N)
     {
-      return O::scale(O::sub(O::neg(x), O::rot(x)), SQRT_HALF);
+      return O::scale(add_rot(x, x), -SQRT_HALF);
     }
     else if constexpr (8 * e == 7 * N)
     {
-      return O::scale(O::sub(x, O::rot(x)), SQRT_HALF);
+      return O::scale(sub_rot(x, x), SQRT_HALF);
     }
     else
     {
@@ -337,9 +362,8 @@ struct codelet
     ((r = O::mul_add(s[J], static_cast<T>(ROOT<P, (J + 1) * U>.cos), r)), ...);
     c q = O::scale(d[0], static_cast<T>(ROOT<P, U>.sin));
     ((q = (J == 0) ? q : O::mul_add(d[J], static_cast<T>(ROOT<P, (J + 1) * U>.sin), q)), ...);
-    const c rq = O::rot(q);
-    x[U] = O::add(r, rq);
-    x[P - U] = O::sub(r, rq);
+    x[U] = add_rot(r, q);
+    x[P - U] = sub_rot(r, q);
   }
 
   template <std::size_t P, std::size_t... U>
@@ -377,11 +401,11 @@ struct codelet
       const c a0 = O::add(x[0], x[2]);
       const c a1 = O::sub(x[0], x[2]);
       const c b0 = O::add(x[1], x[3]);
-      const c b1 = O::rot(O::sub(x[1], x[3]));
+      const c d1 = O::sub(x[1], x[3]);
       x[0] = O::add(a0, b0);
       x[2] = O::sub(a0, b0);
-      x[1] = O::add(a1, b1);
-      x[3] = O::sub(a1, b1);
+      x[1] = add_rot(a1, d1);
+      x[3] = sub_rot(a1, d1);
     }
     else if constexpr (P == 8)
     {
@@ -389,17 +413,18 @@ struct codelet
       c o[4] = {x[1], x[3], x[5], x[7]};
       butterfly<4>(e);
       butterfly<4>(o);
-      o[1] = O::scale(O::add(o[1], O::rot(o[1])), SQRT_HALF);
-      o[2] = O::rot(o[2]);
-      o[3] = O::scale(O::sub(O::rot(o[3]), o[3]), SQRT_HALF);
+      // o1 w^1, o2 w^2 = rot(o2) and o3 w^3 = -(o3 - rot(o3)) / sqrt 2; the
+      // last two fold into the adds.
+      o[1] = O::scale(add_rot(o[1], o[1]), SQRT_HALF);
+      o[3] = O::scale(sub_rot(o[3], o[3]), SQRT_HALF);
       x[0] = O::add(e[0], o[0]);
       x[4] = O::sub(e[0], o[0]);
       x[1] = O::add(e[1], o[1]);
       x[5] = O::sub(e[1], o[1]);
-      x[2] = O::add(e[2], o[2]);
-      x[6] = O::sub(e[2], o[2]);
-      x[3] = O::add(e[3], o[3]);
-      x[7] = O::sub(e[3], o[3]);
+      x[2] = add_rot(e[2], o[2]);
+      x[6] = sub_rot(e[2], o[2]);
+      x[3] = O::sub(e[3], o[3]);
+      x[7] = O::add(e[3], o[3]);
     }
     else
     {
@@ -455,6 +480,40 @@ struct codelet
       static_assert(R != 0, "no kernel for this length");
       c y[N];
       subs<N / R, S>(in, y, std::make_index_sequence<R>{});
+      combine_all<N, R>(y, x, std::make_index_sequence<N / R>{});
+    }
+  }
+
+  // run<N, S> with the stride S known only at run time.
+  template <std::size_t... I>
+  SIG_ALWAYS_INLINE static auto gather_s(const cpx* in, std::size_t s, c* x, std::index_sequence<I...>) noexcept -> void
+  {
+    ((x[I] = O::load(in + I * s)), ...);
+  }
+
+  template <std::size_t M, std::size_t... Rs>
+  SIG_ALWAYS_INLINE static auto subs_s(const cpx* in, std::size_t s, c* y, std::index_sequence<Rs...>) noexcept -> void
+  {
+    (run_s<M>(in + Rs * s, s * sizeof...(Rs), y + Rs * M), ...);
+  }
+
+  template <std::size_t N>
+  SIG_ALWAYS_INLINE static auto run_s(const cpx* in, std::size_t s, c* x) noexcept -> void
+  {
+    if constexpr (is_butterfly(N))
+    {
+      gather_s(in, s, x, std::make_index_sequence<N>{});
+      if constexpr (N > 1)
+      {
+        butterfly<N>(x);
+      }
+    }
+    else
+    {
+      constexpr std::size_t R = split_radix(N);
+      static_assert(R != 0, "no kernel for this length");
+      c y[N];
+      subs_s<N / R>(in, s, y, std::make_index_sequence<R>{});
       combine_all<N, R>(y, x, std::make_index_sequence<N / R>{});
     }
   }

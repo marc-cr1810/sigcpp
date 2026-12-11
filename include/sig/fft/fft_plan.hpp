@@ -30,12 +30,22 @@ namespace sig
 //
 // Short lengths first try a kernel of their own (sig/fft/fft_small.hpp): one
 // straight-line function per length, every twiddle a constant and every value
-// in a register, for most lengths to 60 in float on the vector targets
+// in a register, for most lengths to 60 on the vector targets
 // (fft_small::covers) and to 24 in scalar code (fft_small::covers_scalar: the
-// scalar target, and double). A target without one for the length runs the
-// strategy below that the plan also prepares.
+// scalar target and SSE4.1, and other types than float and double). A target
+// without one for the length runs the strategy below that the plan also
+// prepares.
 //
-// Three execution strategies, selected at construction:
+// Execution strategies, selected at construction (the first two for float and
+// double only):
+// 0. Two passes of codelets (N = N1 * N2 up to 1024 with both from 4 to 19 or
+//    23, or one of the fixed splits, simd::detail::TWOPASS_FIXED): an
+//    N1-point codelet down each column with the twiddles, then an N2-point
+//    codelet along each row, every value in a register from load to store
+//    (src/simd/fft_twopass_simd.hpp). Powers of two still need no scratch.
+// 0b. Direct DFT (N up to 100 with a prime factor above 13 and no split):
+//    a matrix-vector product over the paired inputs x_j +- x_(N-j)
+//    (src/simd/fft_direct_simd.hpp).
 // 1. Decimation in time (N divisible by 4, other factors 2, 3, 5, 7, 11, 13,
 //    and primes up to fft_dit::MAX_PRIME_RADIX by a runtime-radix stage):
 //    a digit-reversing radix-4 or radix-8 first pass, the odd-radix stages,
@@ -84,10 +94,43 @@ public:
       return {};
     }
 
-    // Float asks the active target for its kernel at run time (covers_scalar
-    // is a subset of covers); double, in scalar code here, has one exactly
-    // where covers_scalar says.
-    m_small = std::is_same_v<T, float> ? detail::fft_small::covers(n) : detail::fft_small::covers_scalar(n);
+    // Float and double take the active target's kernel (covers_scalar is a
+    // subset of covers, and a target without a kernel for n says so); other
+    // types run the portable kernels, exactly where covers_scalar says.
+    // forward() and inverse() try it before execute(), whose prologue alone
+    // made a 2-point transform take 1.4x as long, and call the kernel looked up
+    // here while the active target is the one it came from: through the
+    // dispatcher, 2 to 8 points took 1.3-3x as long.
+    m_small = (std::is_same_v<T, float> || std::is_same_v<T, double>) ? detail::fft_small::covers(n)
+                                                                      : detail::fft_small::covers_scalar(n);
+    m_small_kernel = nullptr;
+    if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>)
+    {
+      if (m_small)
+      {
+        m_small_epoch = simd::arch_epoch();
+        m_small_kernel = simd::fft_small_kernel(n, T{});
+      }
+    }
+
+    if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>)
+    {
+      if (n <= TWOPASS_MAX_N)
+      {
+        if (const auto split = simd::fft_twopass_split(n, T{}); split[0] != 0)
+        {
+          return init_twopass(split[0], split[1]);
+        }
+      }
+    }
+
+    if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>)
+    {
+      if (direct_takes(n))
+      {
+        return init_direct(n);
+      }
+    }
 
     if (detail::fft_dit::make_layout(n).first_radix != 0)
     {
@@ -154,6 +197,11 @@ public:
       std::span<std::complex<T>> out,
       fft_norm_e norm = fft_norm_e::backward) noexcept -> result_t<void>
   {
+    if (m_small && in.size() >= m_n && out.size() >= m_n && run_small(in.data(), out.data(), false))
+    {
+      apply_scale(out, false, norm);
+      return {};
+    }
     return execute(in, out, m_scratch.span(), false, norm);
   }
 
@@ -162,6 +210,11 @@ public:
       std::span<std::complex<T>> out,
       fft_norm_e norm = fft_norm_e::backward) noexcept -> result_t<void>
   {
+    if (m_small && in.size() >= m_n && out.size() >= m_n && run_small(in.data(), out.data(), true))
+    {
+      apply_scale(out, true, norm);
+      return {};
+    }
     return execute(in, out, m_scratch.span(), true, norm);
   }
 
@@ -262,7 +315,17 @@ private:
     dit,
     stockham_235,
     bluestein,
+    twopass,
+    direct,
   };
+
+  // Longest length the direct path takes (src/simd/fft_direct_simd.hpp), and
+  // the multiple its table rows are padded to: two of the widest vectors.
+  static constexpr std::size_t DIRECT_MAX_N = 100;
+  static constexpr std::size_t DIRECT_PAD = 16;
+
+  // Longest length the two-pass path takes (src/simd/fft_twopass_simd.hpp).
+  static constexpr std::size_t TWOPASS_MAX_N = 1024;
 
   // Shortest DIT length that stages a misaligned `out` (see init_dit), and the
   // extra elements that let the staging copy start on a 64-byte boundary
@@ -334,6 +397,107 @@ private:
     }
     detail::fft_dit::fill_first_dest(m_first_dest.data(), m_dit);
     detail::fft_dit::fill_twiddles(m_tw_dit.data(), m_dit);
+    m_valid = true;
+    return {};
+  }
+
+  // Lengths up to 100 with a prime factor above 13 and no short kernel (the
+  // two-pass split, tried first, takes the rest of them): measured on AVX2
+  // against the Bluestein and prime-radix paths they replace, the direct DFT
+  // was 1.2-4x faster in double at every such length, and 1.5-3x ahead of
+  // FFTW. In float it was 1.03-2.2x faster at the odd ones; at the even ones
+  // the prime-radix stage's other half costs less than doubling h does.
+  [[nodiscard]] static auto direct_takes(std::size_t n) noexcept -> bool
+  {
+    if (n < 3 || n > DIRECT_MAX_N || detail::fft_small::covers(n) || (std::is_same_v<T, float> && n % 2 == 0))
+    {
+      return false;
+    }
+    std::size_t rest = n;
+    std::size_t largest = 1;
+    for (std::size_t p = 2; p * p <= rest; ++p)
+    {
+      while (rest % p == 0)
+      {
+        largest = p;
+        rest /= p;
+      }
+    }
+    largest = std::max(largest, rest);
+    return largest > 13;
+  }
+
+  // The DFT as a matrix-vector product: cos and sin tables, no scratch.
+  auto init_direct(std::size_t n) noexcept -> result_t<void>
+  {
+    m_mode = mode_e::direct;
+    const std::size_t h = (n - 1) / 2;
+    m_direct_hp = (h + DIRECT_PAD - 1) / DIRECT_PAD * DIRECT_PAD;
+    if (!m_tw_tp.resize(2 * h * m_direct_hp))
+    {
+      return std::unexpected(error_e::out_of_memory);
+    }
+    T* c = m_tw_tp.data();
+    T* s = c + h * m_direct_hp;
+    for (std::size_t j = 0; j < h; ++j)
+    {
+      for (std::size_t k = 0; k < m_direct_hp; ++k)
+      {
+        const double angle = 6.28318530717958647692 * static_cast<double>(((j + 1) * (k + 1)) % n) / static_cast<double>(n);
+        const auto sc = cx::sincos_double(angle);
+        c[j * m_direct_hp + k] = k < h ? static_cast<T>(sc.cos) : T(0);
+        s[j * m_direct_hp + k] = k < h ? static_cast<T>(sc.sin) : T(0);
+      }
+    }
+    m_scratch_needed = 0;
+    m_valid = true;
+    return {};
+  }
+
+  // Two passes of n1- and n2-point codelets, with the n points between them
+  // in scratch. A power of two keeps its promise of needing none: out of
+  // place, the first pass writes `out` and the second runs on it in place
+  // (n1 is a multiple of every target's vector, so its blocks do not
+  // overlap); in place with no scratch, the plan runs its DIT tables instead,
+  // which it builds for that.
+  auto init_twopass(std::size_t n1, std::size_t n2) noexcept -> result_t<void>
+  {
+    const std::size_t n = n1 * n2;
+    const bool pow2 = (n & (n - 1)) == 0;
+    if (pow2)
+    {
+      if (const auto r = init_dit(n); !r)
+      {
+        return r;
+      }
+      m_stage_len = 0;
+    }
+    m_mode = mode_e::twopass;
+    m_tp_n1 = n1;
+    m_tp_n2 = n2;
+    if (!m_tw_tp.resize(4 * n))
+    {
+      return std::unexpected(error_e::out_of_memory);
+    }
+    // cos and sin of -2 pi k1 col / n, each twice: see fft_twopass_simd.hpp.
+    T* wr = m_tw_tp.data();
+    T* wi = m_tw_tp.data() + 2 * n;
+    for (std::size_t k1 = 0; k1 < n1; ++k1)
+    {
+      for (std::size_t col = 0; col < n2; ++col)
+      {
+        const double angle = -6.28318530717958647692 * static_cast<double>((k1 * col) % n) / static_cast<double>(n);
+        const auto sc = cx::sincos_double(angle);
+        const std::size_t at = 2 * (k1 * n2 + col);
+        wr[at] = wr[at + 1] = static_cast<T>(sc.cos);
+        wi[at] = wi[at + 1] = static_cast<T>(sc.sin);
+      }
+    }
+    m_scratch_needed = pow2 ? 0 : n;
+    if (!m_scratch.resize(n))
+    {
+      return std::unexpected(error_e::out_of_memory);
+    }
     m_valid = true;
     return {};
   }
@@ -614,6 +778,31 @@ private:
     case mode_e::stockham_235:
       exec_stockham(in, out.subspan(0, m_n), scratch, is_inverse);
       break;
+    case mode_e::direct:
+      if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>)
+      {
+        const std::size_t h = (m_n - 1) / 2;
+        simd::fft_direct(
+            in.data(), out.data(), m_n, m_tw_tp.data(), m_tw_tp.data() + h * m_direct_hp, m_direct_hp, is_inverse);
+      }
+      break;
+    case mode_e::twopass:
+      if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>)
+      {
+        if (scratch.size() >= m_n)
+        {
+          simd::fft_twopass(in.data(), out.data(), m_tp_n1, m_tp_n2, m_tw_tp.data(), scratch.data(), is_inverse);
+        }
+        else if (in.data() != out.data())
+        {
+          simd::fft_twopass(in.data(), out.data(), m_tp_n1, m_tp_n2, m_tw_tp.data(), out.data(), is_inverse);
+        }
+        else
+        {
+          exec_dit(in, out.subspan(0, m_n), scratch, is_inverse);
+        }
+      }
+      break;
     case mode_e::bluestein:
       if (const auto r = exec_bluestein(in, out.subspan(0, m_n), scratch.subspan(0, m_scratch_needed), is_inverse); !r)
       {
@@ -628,14 +817,18 @@ private:
 
   auto run_small(const std::complex<T>* in, std::complex<T>* out, bool is_inverse) const noexcept -> bool
   {
-    if constexpr (std::is_same_v<T, float>)
+    if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>)
     {
+      if (m_small_kernel != nullptr && simd::arch_epoch() == m_small_epoch)
+      {
+        m_small_kernel(in, out, is_inverse);
+        return true;
+      }
       return simd::fft_small(in, out, m_n, is_inverse);
     }
     else
     {
-      using ops = std::conditional_t<std::is_same_v<T, double>, detail::fft_small::f64_ops, detail::fft_small::scalar_ops<T>>;
-      detail::fft_small::KERNELS<ops>[m_n](in, out, is_inverse);
+      detail::fft_small::KERNELS<detail::fft_small::scalar_ops<T>>[m_n](in, out, is_inverse);
       return true;
     }
   }
@@ -684,7 +877,7 @@ private:
       bool is_inverse) const noexcept -> void
   {
     std::complex<T>* scr = m_scratch_needed > 0 ? scratch.data() : nullptr;
-    if constexpr (std::is_same_v<T, float>)
+    if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>)
     {
       simd::fft_dit(in.data(), out.data(), m_dit, m_first_dest.data(), m_tw_dit.data(), scr, is_inverse);
     }
@@ -742,7 +935,7 @@ private:
       const std::size_t rl = r * l;
       const std::complex<T>* tw = m_twiddles.data() + st.tw_offset;
 
-      if constexpr (std::is_same_v<T, float>)
+      if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>)
       {
         // `l == 1` has unit twiddles throughout, so it vectorizes across the
         // butterfly groups rather than along the (length-1) sub-transform.
@@ -1026,10 +1219,11 @@ private:
     }
     else
     {
+      // Written out: std::complex's operator* checks for NaN and can call a
+      // library routine, element by element.
       for (std::size_t k = 0; k < m_n; ++k)
       {
-        const auto x = is_inverse ? std::conj(in[k]) : in[k];
-        conv[k] = x * m_chirp[k];
+        conv[k] = tw_mul(m_chirp[k], in[k], is_inverse);
       }
     }
     std::fill(conv.begin() + static_cast<std::ptrdiff_t>(m_n), conv.end(), std::complex<T>{T{0}, T{0}});
@@ -1047,7 +1241,7 @@ private:
     {
       for (std::size_t i = 0; i < m_bluestein_m; ++i)
       {
-        spec[i] *= m_chirp_fft[i];
+        spec[i] = tw_mul(spec[i], m_chirp_fft[i], false);
       }
     }
 
@@ -1066,7 +1260,8 @@ private:
       {
         for (std::size_t k = 0; k < m_n; ++k)
         {
-          out[k] = std::conj(conv[k] * m_chirp[k]);
+          const auto y = tw_mul(conv[k], m_chirp[k], false);
+          out[k] = {y.real(), -y.imag()};
         }
       }
     }
@@ -1074,8 +1269,8 @@ private:
     {
       for (std::size_t k = 0; k < m_n; ++k)
       {
-        const auto y = conv[k] * m_chirp[k];
-        out[k] = is_inverse ? std::conj(y) : y;
+        const auto y = tw_mul(conv[k], m_chirp[k], false);
+        out[k] = is_inverse ? std::complex<T>{y.real(), -y.imag()} : y;
       }
     }
     return {};
@@ -1086,13 +1281,23 @@ private:
   std::size_t m_stage_len = 0;
   mode_e m_mode = mode_e::trivial;
   bool m_valid = false;
-  // Try a short-transform kernel before the mode's own path.
+  // Try a short-transform kernel before the mode's own path: the one looked
+  // up at configure() while the target is unchanged (arch_epoch()).
   bool m_small = false;
+  std::uint32_t m_small_epoch = 0;
+  detail::fft_small::kernel_t<T> m_small_kernel = nullptr;
 
   // Power-of-two plan: stage layout, first-pass destinations, stage twiddles.
   detail::fft_dit::layout_t m_dit{};
   aligned_buffer_t<uint32_t> m_first_dest;
   aligned_buffer_t<T> m_tw_dit;
+
+  // Two-pass plan: the split and its twiddles. A direct plan keeps its cos
+  // and sin tables in m_tw_tp too, in rows of m_direct_hp.
+  std::size_t m_tp_n1 = 0;
+  std::size_t m_tp_n2 = 0;
+  std::size_t m_direct_hp = 0;
+  aligned_buffer_t<T> m_tw_tp;
 
   // Stockham plan.
   aligned_buffer_t<std::complex<T>> m_twiddles;
