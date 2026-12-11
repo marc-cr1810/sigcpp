@@ -186,10 +186,106 @@ inline auto crc32_ieee_clmul(uint32_t state, const uint8_t* p, std::size_t len) 
 
 #if defined(__SSE4_2__) && (defined(__x86_64__) || defined(_M_X64))
 
-// Castagnoli CRC-32C using the dedicated SSE4.2 CRC32 instruction (8 bytes/cycle class).
+// Advancing a CRC-32C state past `BYTES` zero bytes is a linear map on the
+// 32-bit state; tabulated a byte of the state at a time, it costs four loads.
+// Built at compile time: the map for one zero bit, squared log2(8 * BYTES)
+// times, as a GF(2) matrix whose column i is the image of bit i.
+template <std::size_t BYTES>
+struct crc32c_shift_t
+{
+  static_assert(BYTES >= 8 && (BYTES & (BYTES - 1)) == 0, "BYTES must be a power of two");
+  uint32_t t[4][256]{};
+
+  static constexpr auto apply(const uint32_t (&m)[32], uint32_t x) noexcept -> uint32_t
+  {
+    uint32_t r = 0;
+    for (unsigned i = 0; i < 32; ++i)
+    {
+      r ^= ((x >> i) & 1U) != 0U ? m[i] : 0U;
+    }
+    return r;
+  }
+
+  constexpr crc32c_shift_t() noexcept
+  {
+    uint32_t m[32]{};
+    for (unsigned i = 0; i < 32; ++i) // one zero bit through the reflected Castagnoli register
+    {
+      const uint32_t x = uint32_t{1} << i;
+      m[i] = (x >> 1) ^ ((x & 1U) != 0U ? 0x82F63B78U : 0U);
+    }
+    for (std::size_t bits = 1; bits < 8 * BYTES; bits *= 2)
+    {
+      uint32_t sq[32]{};
+      for (unsigned i = 0; i < 32; ++i)
+      {
+        sq[i] = apply(m, m[i]);
+      }
+      for (unsigned i = 0; i < 32; ++i)
+      {
+        m[i] = sq[i];
+      }
+    }
+    for (unsigned j = 0; j < 4; ++j)
+    {
+      for (unsigned b = 0; b < 256; ++b)
+      {
+        t[j][b] = apply(m, b << (8 * j));
+      }
+    }
+  }
+
+  [[nodiscard]] auto operator()(uint32_t x) const noexcept -> uint32_t
+  {
+    return t[0][x & 0xFFU] ^ t[1][(x >> 8) & 0xFFU] ^ t[2][(x >> 16) & 0xFFU] ^ t[3][x >> 24];
+  }
+};
+
+template <std::size_t BYTES>
+constexpr crc32c_shift_t<BYTES> CRC32C_SHIFT{};
+
+// Three streams of `BLOCK` bytes at a time while at least 3 * BLOCK remain.
+// crc32 has a 3-cycle latency and a 1-cycle throughput, so one dependency
+// chain runs at a third of the instruction's rate; three run at nearly all of
+// it. Streams two and three start from zero, and the state after all three is
+// shift(shift(c0) ^ c1) ^ c2, each shift moving a state past BLOCK bytes.
+template <std::size_t BLOCK>
+SIG_ALWAYS_INLINE auto crc32c_three_way(uint64_t& c, const uint8_t*& p, std::size_t& len) noexcept -> void
+{
+  if (len < 3 * BLOCK)
+  {
+    return;
+  }
+  constexpr const auto& shift = CRC32C_SHIFT<BLOCK>;
+  do
+  {
+    uint64_t c1 = 0;
+    uint64_t c2 = 0;
+    for (std::size_t i = 0; i < BLOCK; i += 8)
+    {
+      uint64_t v0 = 0;
+      uint64_t v1 = 0;
+      uint64_t v2 = 0;
+      std::memcpy(&v0, p + i, 8);
+      std::memcpy(&v1, p + BLOCK + i, 8);
+      std::memcpy(&v2, p + 2 * BLOCK + i, 8);
+      c = _mm_crc32_u64(c, v0);
+      c1 = _mm_crc32_u64(c1, v1);
+      c2 = _mm_crc32_u64(c2, v2);
+    }
+    c = shift(shift(static_cast<uint32_t>(c)) ^ static_cast<uint32_t>(c1)) ^ static_cast<uint32_t>(c2);
+    p += 3 * BLOCK;
+    len -= 3 * BLOCK;
+  } while (len >= 3 * BLOCK);
+}
+
+// Castagnoli CRC-32C using the dedicated SSE4.2 CRC32 instruction: three
+// interleaved streams down to 384-byte stretches, then one.
 inline auto crc32c_sse42(uint32_t state, const uint8_t* p, std::size_t len) noexcept -> uint32_t
 {
   uint64_t c = state;
+  crc32c_three_way<1024>(c, p, len);
+  crc32c_three_way<128>(c, p, len);
   while (len >= 8)
   {
     uint64_t v = 0;

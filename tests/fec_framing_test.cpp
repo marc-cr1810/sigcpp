@@ -117,7 +117,7 @@ TEST_CASE("crc_t matches standard Rocksoft/3GPP check values and accelerates ide
   STATIC_REQUIRE(crc64_xz_t::compute(CHECK_STR) == 0x995DC9BBDF1939FAULL);
 
   // Differential multi-ISA verification of CLMUL CRC-32 and SSE4.2 CRC-32C across arbitrary lengths and unaligned spans!
-  constexpr std::size_t MAX_LEN = 4113;
+  constexpr std::size_t MAX_LEN = 9001;
   aligned_buffer_t<uint8_t> buf(MAX_LEN + 8);
   prng_t rng(2026);
   for (std::size_t i = 0; i < buf.size(); ++i)
@@ -125,7 +125,10 @@ TEST_CASE("crc_t matches standard Rocksoft/3GPP check values and accelerates ide
     buf[i] = static_cast<uint8_t>(rng.next_u64() & 0xFFULL);
   }
 
-  for (const std::size_t len : {0ULL, 1ULL, 7ULL, 15ULL, 16ULL, 17ULL, 31ULL, 32ULL, 47ULL, 63ULL, 64ULL, 65ULL, 127ULL, 128ULL, 257ULL, 1024ULL, 4113ULL})
+  // 383-385 and 3071-3073 straddle the three-stream CRC-32C kernel's two block
+  // sizes (3 x 128 and 3 x 1024 bytes); 9001 runs the larger one twice.
+  for (const std::size_t len : {0ULL, 1ULL, 7ULL, 15ULL, 16ULL, 17ULL, 31ULL, 32ULL, 47ULL, 63ULL, 64ULL, 65ULL, 127ULL, 128ULL, 257ULL,
+                                383ULL, 384ULL, 385ULL, 1024ULL, 1500ULL, 3071ULL, 3072ULL, 3073ULL, 4113ULL, 9001ULL})
   {
     for (const std::size_t offset : {0ULL, 1ULL, 3ULL, 7ULL})
     {
@@ -141,6 +144,11 @@ TEST_CASE("crc_t matches standard Rocksoft/3GPP check values and accelerates ide
         REQUIRE(crc32_t::compute(slice) == ref_ieee);
         REQUIRE(crc32c_t::compute(slice) == ref_cast);
         REQUIRE(guard.allocations() == 0U);
+
+        // The same bytes over two calls, split across a block boundary.
+        const std::size_t cut = (len * 5) / 7;
+        const uint32_t whole = simd::crc32c_update(0xFFFFFFFFU, slice);
+        REQUIRE(simd::crc32c_update(simd::crc32c_update(0xFFFFFFFFU, slice.first(cut)), slice.subspan(cut)) == whole);
       }
     }
   }

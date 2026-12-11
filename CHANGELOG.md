@@ -139,6 +139,11 @@ is a compile error at the old call site, not a silent change of meaning.
   faster than liquid-dsp, where it was 2.3x. The output is bit for bit the
   same, but a NaN LLR now quantizes to -127, where the conversion was
   undefined.
+- CRC-32C (`crc32c_t`) on x86: three interleaved `crc32` streams, merged with
+  shift tables built at compile time, hide the instruction's 3-cycle latency
+  (found with `perf`: one dependency chain, IPC 0.88). 2.4-2.8x faster from
+  4 KB (0.375 to 0.136 cycles a byte), 1.7x on 1500-byte packets and 2.1x at
+  384 bytes; shorter inputs are unchanged.
 - [docs/stability.md](docs/stability.md): what is tested where, what is
   stable, and what each part guarantees.
 - Continuous integration (`.github/workflows/ci.yml`): the test suite on every

@@ -20,7 +20,7 @@ All encoders and decoders adhere to the library-wide real-time contract: **zero 
 `crc_t<Width, Poly, Init, RefIn, RefOut, XorOut>` supports any CRC width in `[1, 64]` following the Rocksoft / parametrized catalogue model:
 
 * Evaluates at `constexpr` compile time via a 256-entry Sarwate table (`compute(bytes)` or streaming `update(bytes)` + `finalize()`).
-* Transparently accelerates **`crc32_t`** (IEEE 802.3 `0x04C11DB7`) via 4-way 128-bit **PCLMULQDQ** carryless-multiplication folding and **`crc32c_t`** (Castagnoli `0x1EDC6F41`) via hardware **SSE4.2 `_mm_crc32_u64`** at runtime.
+* Transparently accelerates **`crc32_t`** (IEEE 802.3 `0x04C11DB7`) via 4-way 128-bit **PCLMULQDQ** carryless-multiplication folding and **`crc32c_t`** (Castagnoli `0x1EDC6F41`) via the SSE4.2 **`crc32`** instruction, run as three interleaved streams from 384 bytes up to hide its latency (AVX2 and AVX-512 targets), selected at runtime.
 * Supports bit-accurate transport-block CRCs of arbitrary bit width (including 3GPP 5G NR 6-bit and 11-bit CRCs) via `compute_bits(bits)`, `attach_bits(payload_bits, frame_out)`, and `check_bits(frame_bits)`.
 
 Built-in presets include `crc8_smbus_t`, `crc16_ccitt_false_t`, `crc16_xmodem_t`, `crc16_arc_t`, `crc24a_lte_t`, `crc24b_lte_t`, `crc24_openpgp_t`, `crc32_t`, `crc32c_t`, `crc64_xz_t`, `crc6_nr_t`, and `crc11_nr_t`.
