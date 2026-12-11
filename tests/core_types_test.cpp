@@ -65,6 +65,13 @@ TEST_CASE("llr8_t::quantize saturates and rounds half away from zero, branch fre
   STATIC_REQUIRE(llr8_t::quantize(-0.0f, 1.0f).raw == 0);
   STATIC_REQUIRE(llr8_t::quantize(2.0f).raw == 32);
 
+  // The same rounding at the turbo decoder's int16 clip, 24 LLR units * 32.
+  STATIC_REQUIRE(detail::round_saturate(1.0e30f, 768.0f) == 768);
+  STATIC_REQUIRE(detail::round_saturate(-1.0e30f, 768.0f) == -768);
+  STATIC_REQUIRE(detail::round_saturate(767.5f, 768.0f) == 768);
+  STATIC_REQUIRE(detail::round_saturate(-767.49f, 768.0f) == -767);
+  STATIC_REQUIRE(detail::round_saturate(3.0e9f, 768.0f) == 768); // beyond int32: no undefined conversion
+
   const float inf = std::numeric_limits<float>::infinity();
   const float nan = std::numeric_limits<float>::quiet_NaN();
   REQUIRE(llr8_t::quantize(inf, 1.0f).raw == 127);

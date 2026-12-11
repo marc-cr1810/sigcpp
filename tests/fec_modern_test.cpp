@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 #include <sig/simd/kernels.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -509,6 +510,52 @@ TEST_CASE("Fixed-point turbo batch decoding is bit-exact across ISAs and matches
     // A strongly positive systematic LLR with zero a priori must come back as a
     // positive extrinsic, which pins the sign convention as well as the width.
     REQUIRE(ext[0] > 0);
+  }
+}
+
+TEST_CASE("Fixed-point turbo decoding saturates infinite and huge LLRs with their sign", "[fec][turbo][i16]")
+{
+  // Known bits are often marked with +-inf. The int16 paths used to round
+  // before clipping, and the conversion of anything beyond +-2^31 (here
+  // +-inf * 32) gave INT_MIN on x86: every such LLR became a confident 1, and
+  // a perfect channel decoded as coin flips.
+  constexpr std::size_t K = 512;
+  constexpr std::size_t FRAMES = 5; // not a multiple of the batch width
+  turbo_encoder_t enc;
+  REQUIRE(enc.configure_lte(K));
+  turbo_decoder_t dec;
+  REQUIRE(dec.configure_lte(K, batch_e::enabled));
+  const std::size_t n = enc.coded_size();
+
+  std::vector<uint8_t> info(FRAMES * K);
+  std::vector<uint8_t> coded(n);
+  std::vector<float> llr(FRAMES * n);
+  uint32_t lcg = 12345U;
+  for (std::size_t f = 0; f < FRAMES; ++f)
+  {
+    for (std::size_t i = 0; i < K; ++i)
+    {
+      lcg = lcg * 1664525U + 1013904223U;
+      info[f * K + i] = static_cast<uint8_t>(lcg >> 31);
+    }
+    REQUIRE(enc.encode(std::span<const uint8_t>(info).subspan(f * K, K), coded));
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      // Alternate infinities with finite values far past 2^31 / 32.
+      const float mag = (i % 2 == 0) ? std::numeric_limits<float>::infinity() : 1.0e12f;
+      llr[f * n + i] = coded[i] != 0U ? -mag : mag;
+    }
+  }
+
+  std::vector<uint8_t> out(FRAMES * K);
+  REQUIRE(dec.decode_batch_i16(llr, out, FRAMES, 4));
+  CHECK(out == info);
+
+  std::vector<uint8_t> one(K);
+  for (std::size_t f = 0; f < FRAMES; ++f)
+  {
+    REQUIRE(dec.decode_windowed(std::span<const float>(llr).subspan(f * n, n), one, 4));
+    CHECK(std::equal(one.begin(), one.end(), info.begin() + static_cast<std::ptrdiff_t>(f * K)));
   }
 }
 

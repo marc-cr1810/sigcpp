@@ -150,6 +150,18 @@ is a compile error at the old call site, not a silent change of meaning.
 
 ### Fixed
 
+- **The int16 turbo decoders turned huge or infinite LLRs into confident
+  1s.** `decode_batch_i16` and `decode_windowed` rounded each LLR before
+  clipping it, and the conversion of anything beyond +-2^31 / 32 (an LLR of
+  about 6.7e7, or +-inf, as callers mark known bits) was undefined, giving
+  INT_MIN on x86. Both signs became -768: a perfect channel marked with
+  +-inf decoded as coin flips (4120 of 8192 bits wrong). They now clip
+  first, with the branch-free quantizer `llr8_t` uses, so every finite
+  input below that magnitude decodes bit for bit as before. The sign test
+  it replaces was also a mispredicted branch on every noisy LLR: at 1 dB
+  they are 1.25-1.36x faster (K = 6144 batch: 168 to 124 cycles a bit).
+  The float `decode` still decodes a +-inf channel wrongly; clamp such
+  LLRs to a finite value before calling it.
 - **Per-ISA kernels could run another ISA's code.** Several templates and
   inline functions in the shared kernel headers (the batched turbo decoders,
   the FM modulator, the FIR and resampler block loops, the FFT fallback stages,

@@ -671,12 +671,8 @@ public:
     const auto perm = m_qpp.permutation();
     std::size_t converged_frames = 0;
 
-    const auto quantize = [CLIP](float v) noexcept -> int16_t
-    {
-      const float scaled = v * static_cast<float>(SCALE);
-      const int rounded = static_cast<int>(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
-      return static_cast<int16_t>(std::clamp(rounded, -CLIP, CLIP));
-    };
+    const auto quantize = [](float v) noexcept -> int16_t
+    { return static_cast<int16_t>(detail::round_saturate(v * static_cast<float>(SCALE), static_cast<float>(CLIP))); };
 
     for (std::size_t f0 = 0; f0 < frames; f0 += B)
     {
@@ -822,12 +818,8 @@ public:
     const std::size_t kw = k / B;
     const auto perm = m_qpp.permutation();
 
-    const auto quantize = [CLIP](float v) noexcept -> int16_t
-    {
-      const float scaled = v * static_cast<float>(SCALE);
-      const int rounded = static_cast<int>(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
-      return static_cast<int16_t>(std::clamp(rounded, -CLIP, CLIP));
-    };
+    const auto quantize = [](float v) noexcept -> int16_t
+    { return static_cast<int16_t>(detail::round_saturate(v * static_cast<float>(SCALE), static_cast<float>(CLIP))); };
     // Frame index of a window-layout slot, the inverse of the `w_index` used to
     // build the composed permutation.
     const auto frame_of = [kw](std::size_t j) noexcept -> std::size_t
