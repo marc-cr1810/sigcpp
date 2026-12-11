@@ -105,9 +105,18 @@ is a compile error at the old call site, not a silent change of meaning.
   The plan's own per-call cost fell from about 9 to 4 ns.
 - [docs/stability.md](docs/stability.md): what is tested where, what is
   stable, and what each part guarantees.
+- Continuous integration (`.github/workflows/ci.yml`): the test suite on every
+  x86 target, under AddressSanitizer and UBSan, and on AArch64 under QEMU, and
+  a downstream project built against an installed copy. The AArch64 toolchain
+  file is now in the tree, `cmake/toolchains/aarch64-linux-gnu.cmake`.
+- The test suite fails when `SIGCPP_FORCE_ARCH` names a target the CPU cannot
+  run, instead of passing on whichever target dispatch fell back to.
 
 ### Fixed
 
+- `find_package(sigcpp)` failed in any CMake project that had not already
+  found Threads: the installed package links `Threads::Threads` but never
+  looked it up.
 - `agc_t` in block-gain mode depended on how its input was split into calls.
 - `agc_t` could not be default-constructed.
 - `additive_scrambler_t::ccsds()` had its taps reversed and did not produce the

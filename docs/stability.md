@@ -41,9 +41,12 @@ The version is in `include/sig/core/version.hpp` (`sig::VERSION`, `SIG_VERSION_M
 | Debug with assertions | yes | the pipe and runtime tests |
 | GCC 13/14, Clang 17–20, MSVC, libc++ | no | the [requirements](getting_started.md#requirements) list what should work; none of it has been built |
 | macOS, Windows | no | the ring buffer and file I/O have code for them; it has not been compiled |
+| install, then `find_package(sigcpp)` from another project | yes | `tests/install_consumer`, in CI |
 | real ARM hardware | no | NEON timings in [benchmarks](benchmarks.md) are not yet measured on hardware |
 
 QEMU checks that the NEON kernels compute the right answers. It says nothing about their speed.
+
+[CI](../.github/workflows/ci.yml) repeats the GCC rows on every push and pull request: the whole suite on the scalar, SSE4.1 and AVX2 targets and on the best one the runner has, under AddressSanitizer and UBSan, and on NEON and scalar AArch64 under QEMU, with warnings as errors. When a runner offers AVX-512 that target runs too, but runners are not guaranteed to have it, so AVX-512 stays "compiles" above. CI does not track performance: shared runners vary too much from run to run for a threshold to mean anything.
 
 ### How results are checked
 

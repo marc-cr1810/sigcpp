@@ -1,0 +1,118 @@
+# Build and test on every push and pull request.
+#
+# Each job runs in an Ubuntu 26.04 container for GCC 15, which the library's
+# C++23 use needs and the stock runner images may not have.
+#
+#   x86-64      Release, warnings as errors; the whole suite on the scalar,
+#               SSE4.1 and AVX2 targets, and on the best one the runner has
+#               (AVX-512 when the machine offers it); then an install and a
+#               downstream project built against it.
+#   sanitizers  AddressSanitizer and UBSan over the whole suite, scalar and AVX2.
+#   aarch64     NEON cross-build, the suite run under QEMU. Correctness only:
+#               emulated timings mean nothing.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  x86-64:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends g++ cmake ninja-build git ca-certificates
+      - uses: actions/checkout@v4
+      - name: CPU
+        run: grep -m1 -o -w -E 'avx2|avx512f' /proc/cpuinfo | sort -u || true
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          -DCMAKE_INSTALL_PREFIX="$PWD/stage"
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test (best target on this runner)
+        run: ctest --test-dir build --output-on-failure --parallel 4
+      # A forced target the CPU cannot run fails the dispatch test rather
+      # than quietly testing another one.
+      - name: Test (scalar)
+        run: SIGCPP_FORCE_ARCH=scalar ./build/sigcpp-tests
+      - name: Test (SSE4.1)
+        run: SIGCPP_FORCE_ARCH=sse41 ./build/sigcpp-tests
+      - name: Test (AVX2)
+        run: SIGCPP_FORCE_ARCH=avx2 ./build/sigcpp-tests
+      - name: Install and build a project against it
+        run: |
+          cmake --install build
+          cmake -S tests/install_consumer -B consumer -G Ninja -DCMAKE_PREFIX_PATH="$PWD/stage"
+          cmake --build consumer
+          ./consumer/consumer
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:26.04
+      # LeakSanitizer needs ptrace, which containers drop by default.
+      options: --cap-add SYS_PTRACE
+    env:
+      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends g++ cmake ninja-build git ca-certificates
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DSIGCPP_BUILD_BENCHMARKS=OFF
+          "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test (scalar)
+        run: SIGCPP_FORCE_ARCH=scalar ./build/sigcpp-tests
+      - name: Test (AVX2)
+        run: SIGCPP_FORCE_ARCH=avx2 ./build/sigcpp-tests
+
+  aarch64:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends g++-aarch64-linux-gnu qemu-user cmake ninja-build git ca-certificates
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/aarch64-linux-gnu.cmake
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          -DSIGCPP_BUILD_BENCHMARKS=OFF
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test (NEON, under QEMU)
+        run: SIGCPP_FORCE_ARCH=neon64 qemu-aarch64 -L /usr/aarch64-linux-gnu ./build/sigcpp-tests
+      - name: Test (scalar, under QEMU)
+        run: SIGCPP_FORCE_ARCH=scalar qemu-aarch64 -L /usr/aarch64-linux-gnu ./build/sigcpp-tests
+      - name: Freestanding gate (under QEMU)
+        run: qemu-aarch64 -L /usr/aarch64-linux-gnu ./build/sigcpp-noexcept-gate

@@ -1,5 +1,10 @@
 @PACKAGE_INIT@
 
+# sigcpp links Threads::Threads publicly (the runtime's worker threads), so a
+# project that finds sigcpp needs that target defined too.
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
 include("${CMAKE_CURRENT_LIST_DIR}/sigcppTargets.cmake")
 
 check_required_components(sigcpp)

@@ -20,6 +20,8 @@ SIGCPP_FORCE_ARCH=sse41  ./my_app
 SIGCPP_FORCE_ARCH=avx2   ./my_app
 ```
 
+A name the CPU cannot run (or the binary was built without) is ignored, and the best available target runs instead. The test suite fails in that case, so a CI job that forces a target cannot pass while testing a different one.
+
 Or inspect and switch targets programmatically:
 
 ```cpp

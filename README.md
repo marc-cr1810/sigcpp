@@ -42,3 +42,13 @@ SIGCPP_FORCE_ARCH=scalar ./build/release/sigcpp-bench
 SIGCPP_FORCE_ARCH=sse41  ./build/release/sigcpp-bench
 SIGCPP_FORCE_ARCH=avx2   ./build/release/sigcpp-bench
 ```
+
+To build for 64-bit ARM and run the tests under QEMU (needs `g++-aarch64-linux-gnu` and `qemu-user`):
+
+```bash
+cmake -S . -B build/arm -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/aarch64-linux-gnu.cmake
+cmake --build build/arm
+qemu-aarch64 -L /usr/aarch64-linux-gnu build/arm/sigcpp-tests
+```
+
+[CI](.github/workflows/ci.yml) runs all of this on every push: the suite on each x86 target, under AddressSanitizer and UBSan, and on NEON under QEMU, plus a project built against an installed copy.

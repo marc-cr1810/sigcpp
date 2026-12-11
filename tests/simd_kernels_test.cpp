@@ -5,9 +5,11 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <complex>
 #include <numbers>
 #include <random>
+#include <string_view>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
@@ -24,6 +26,21 @@ namespace
 constexpr std::array<std::size_t, 16> TEST_SIZES = {0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65, 263};
 
 } // namespace
+
+TEST_CASE("SIGCPP_FORCE_ARCH runs the named target or fails", "[simd][dispatch]")
+{
+  // Dispatch ignores a forced target the CPU cannot run and keeps the best
+  // one, which is right for users but would let a CI job that forces, say,
+  // AVX2 pass on a machine without it while testing something else.
+  const char* forced = std::getenv("SIGCPP_FORCE_ARCH"); // NOLINT(concurrency-mt-unsafe): read once, never set
+  if (forced == nullptr || forced[0] == '\0')
+  {
+    SUCCEED("SIGCPP_FORCE_ARCH not set; running " << simd::to_string(simd::reset_arch()));
+    return;
+  }
+  INFO("SIGCPP_FORCE_ARCH=" << forced);
+  CHECK(simd::to_string(simd::reset_arch()) == std::string_view{forced});
+}
 
 TEST_CASE("Every supported SIMD architecture matches scalar oracle with zero heap allocations", "[simd][kernels]")
 {
