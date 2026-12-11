@@ -279,7 +279,7 @@ public:
     {
       return std::unexpected(error_e::buffer_too_small);
     }
-    std::array<T, detail::LLR8_BLOCK_SYMBOLS * BITS_PER_SYMBOL> llr{};
+    std::array<T, detail::LLR8_BLOCK_SYMBOLS * BITS_PER_SYMBOL> llr; // not cleared: each block writes what it reads
     for (std::size_t s = 0; s < rx_symbols.size(); s += detail::LLR8_BLOCK_SYMBOLS)
     {
       const std::size_t n = std::min(detail::LLR8_BLOCK_SYMBOLS, rx_symbols.size() - s);
@@ -459,7 +459,7 @@ public:
     }
     const T inv_var = T{1} / std::max(noise_variance, T{1e-12});
 
-    std::array<T, detail::LLR8_BLOCK_SYMBOLS * BITS_PER_SYMBOL> llr{};
+    std::array<T, detail::LLR8_BLOCK_SYMBOLS * BITS_PER_SYMBOL> llr; // not cleared: each block writes what it reads
     for (std::size_t s = 0; s < rx_symbols.size(); s += detail::LLR8_BLOCK_SYMBOLS)
     {
       const std::size_t n = std::min(detail::LLR8_BLOCK_SYMBOLS, rx_symbols.size() - s);
