@@ -137,8 +137,8 @@ is a compile error at the old call site, not a silent change of meaning.
   of them. Cycles per symbol at `-march=native`: QPSK 50 to 1.8, 16-QAM 78 to
   7.9, 64-QAM 134 to 16; at plain `-O3`, 2.8-12x faster. 64-QAM is now 24x
   faster than liquid-dsp, where it was 2.3x. The output is bit for bit the
-  same, but a NaN LLR now quantizes to -127, where the conversion was
-  undefined.
+  same, but a NaN LLR now quantizes to 0, an erasure, where the conversion
+  was undefined.
 - CRC-32C (`crc32c_t`) on x86: three interleaved `crc32` streams, merged with
   shift tables built at compile time, hide the instruction's 3-cycle latency
   (found with `perf`: one dependency chain, IPC 0.88). 2.4-2.8x faster from
@@ -155,6 +155,17 @@ is a compile error at the old call site, not a silent change of meaning.
 
 ### Fixed
 
+- **A NaN LLR wrecked whole frames.** One NaN in 500 inputs failed every
+  frame of the float turbo decoders (`decode`, `decode_batch`); LDPC and
+  polar lost each frame holding one, and one in 20 failed the int16 turbo
+  paths too. The turbo, LDPC and polar decoders now read a NaN as 0, an
+  erasure, as rate dematching marks punctured bits, and decode exactly as
+  they would with 0 there. A NaN usually comes from 0/0 in a demapper, a
+  sample on the decision boundary with no noise, where 0 is the right
+  value. Every other input decodes bit for bit as before (checked over all
+  2^32 floats), and the 8-bit demappers' quantizer still vectorizes.
+  `simd::quantize_llr8`, behind the Viterbi decoder's float overload, does
+  not make NaN 0 yet.
 - **The float turbo decoders failed every frame that marked a known bit with
   a huge LLR.** `decode` and `decode_batch` mark unreachable trellis states
   with -1e9, and a channel LLR much past 1e7 (+-inf is the usual mark for a

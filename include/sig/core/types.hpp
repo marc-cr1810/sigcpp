@@ -260,10 +260,31 @@ struct iqu8_t
 namespace detail
 {
 
-// round(s), half away from zero, saturated to [-limit, +limit]; a NaN gives
-// -limit. `limit` must be a whole number below 2^24.
+// A NaN LLR is an erasure: no information about the bit, the 0 that rate
+// dematching puts at punctured positions. NaN reaches a decoder from 0/0 in a
+// demapper (a sample on the decision boundary with zero noise variance, where
+// 0 is the right answer) or from a bug upstream. Read as a bit it would be a
+// confident one, wrong half the time; propagated, it spreads through the
+// decoder's metrics and fails the frame. The turbo, LDPC and polar decoders
+// read their float LLRs through these two functions. (simd::quantize_llr8,
+// behind the Viterbi decoder's float overload, does not make NaN 0 yet.)
+
+// `s` saturated to [-limit, +limit], with a NaN made +0. `limit` must not be
+// NaN; +infinity keeps every non-NaN value as it is.
+[[nodiscard]] constexpr auto saturate_llr(float s, float limit) noexcept -> float
+{
+  constexpr uint32_t SIGN = 0x8000'0000U;
+  constexpr uint32_t INF = 0x7F80'0000U;
+  const uint32_t u = std::bit_cast<uint32_t>(s);
+  const uint32_t v = u & (static_cast<uint32_t>((u & ~SIGN) > INF) - 1U); // NaN -> +0
+  return std::bit_cast<float>((v & SIGN) | std::min(v & ~SIGN, std::bit_cast<uint32_t>(limit)));
+}
+
+// round(s), half away from zero, saturated to [-limit, +limit]; a NaN gives 0.
+// `limit` must be a whole number below 2^24.
 //
-// Branch free, with no floating-point comparison: the clamp works on the
+// Both functions are branch free and use no floating-point comparison, so
+// -ffinite-math-only cannot remove the NaN test. The clamp works on the
 // magnitude's bit pattern, which orders like an unsigned integer. With float
 // compares GCC either branched (taking the saturated path to a constant) or,
 // under its default -ftrapping-math, refused to vectorize a loop of these.
@@ -274,9 +295,12 @@ namespace detail
 {
   constexpr uint32_t SIGN = 0x8000'0000U;
   constexpr uint32_t INF = 0x7F80'0000U;
-  const uint32_t u = std::bit_cast<uint32_t>(s);
+  const uint32_t u0 = std::bit_cast<uint32_t>(s);
+  // NaN -> +0. A mask, not a select: GCC turns `nan ? 0 : u0` into a branch
+  // to the constant, and then will not vectorize the caller's loop.
+  const uint32_t u = u0 & (static_cast<uint32_t>((u0 & ~SIGN) > INF) - 1U);
   const uint32_t mag = u & ~SIGN;
-  const uint32_t sign = (u & SIGN) | (mag > INF ? SIGN : 0U); // a NaN counts as negative
+  const uint32_t sign = u & SIGN;
   const float clamped = std::bit_cast<float>(sign | std::min(mag, std::bit_cast<uint32_t>(limit)));
   const float half = std::bit_cast<float>(sign | std::bit_cast<uint32_t>(0.5f));
   return static_cast<int32_t>(clamped + half);
@@ -303,7 +327,7 @@ struct llr8_t
   {
   }
 
-  // Saturates to [-127, +127] and rounds half away from zero; a NaN gives -127.
+  // Saturates to [-127, +127] and rounds half away from zero; a NaN gives 0.
   // Branch free (see detail::round_saturate).
   [[nodiscard]] static constexpr auto quantize(float llr, float scale = 16.0f) noexcept -> llr8_t
   {

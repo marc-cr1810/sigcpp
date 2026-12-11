@@ -622,6 +622,152 @@ TEST_CASE("Float turbo decoders use known bits marked with huge or infinite LLRs
   }
 }
 
+TEST_CASE("Soft decoders read a NaN LLR as an erasure", "[fec][turbo][ldpc][polar]")
+{
+  // NaN means no information about the bit, as 0 does. Each decoder must give
+  // exactly what it gives with 0 at the same positions. Before, one NaN in 500
+  // failed every float turbo frame, and LDPC and polar lost the frames
+  // holding one.
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  prng_t rng(404);
+  // Noise-free +-4, with every 20th position replaced by `hole`.
+  const auto llr_of = [](uint8_t bit, std::size_t i, float hole) { return i % 20 == 3 ? hole : (bit != 0U ? -4.0f : 4.0f); };
+
+  SECTION("turbo, all four decoders")
+  {
+    constexpr std::size_t K = 512;
+    constexpr std::size_t FRAMES = 16;
+    turbo_encoder_t enc;
+    REQUIRE(enc.configure_lte(K));
+    turbo_decoder_t dec;
+    REQUIRE(dec.configure_lte(K, batch_e::enabled));
+    const std::size_t n = enc.coded_size();
+    std::vector<uint8_t> info(FRAMES * K);
+    std::vector<uint8_t> coded(n);
+    std::vector<float> with_nan(FRAMES * n);
+    std::vector<float> with_zero(FRAMES * n);
+    for (auto& b : info)
+    {
+      b = static_cast<uint8_t>(rng.next_u64() >> 63);
+    }
+    for (std::size_t f = 0; f < FRAMES; ++f)
+    {
+      REQUIRE(enc.encode(std::span<const uint8_t>(info).subspan(f * K, K), coded));
+      for (std::size_t i = 0; i < n; ++i)
+      {
+        with_nan[f * n + i] = llr_of(coded[i], i, nan);
+        with_zero[f * n + i] = llr_of(coded[i], i, 0.0f);
+      }
+    }
+    const auto run = [&](const std::vector<float>& llr, int which)
+    {
+      std::vector<uint8_t> out(FRAMES * K);
+      const std::span<const float> all(llr);
+      for (std::size_t f = 0; f < FRAMES; ++f)
+      {
+        const auto in = all.subspan(f * n, n);
+        const auto o = std::span<uint8_t>(out).subspan(f * K, K);
+        if (which == 0) REQUIRE(dec.decode(in, o, 6));
+        if (which == 1) REQUIRE(dec.decode(in, o, 6, log_map_e::exact));
+        if (which == 2) REQUIRE(dec.decode_windowed(in, o, 6));
+      }
+      if (which == 3) REQUIRE(dec.decode_batch(all, out, FRAMES, 6));
+      if (which == 4) REQUIRE(dec.decode_batch_i16(all, out, FRAMES, 6));
+      return out;
+    };
+    for (int which = 0; which < 5; ++which)
+    {
+      INFO("decoder " << which);
+      const auto out = run(with_nan, which);
+      CHECK(out == run(with_zero, which));
+      CHECK(out == info);
+    }
+  }
+
+  SECTION("LDPC, single and batch")
+  {
+    constexpr std::size_t FRAMES = 16;
+    qc_ldpc_code_t code(wlan_ldpc_rate_e::r1_2);
+    ldpc_decoder_t dec;
+    REQUIRE(dec.configure(code, batch_e::enabled));
+    const std::size_t k = code.info_size();
+    const std::size_t n = code.codeword_size();
+    std::vector<uint8_t> info(k);
+    std::vector<uint8_t> cw(FRAMES * n);
+    std::vector<float> with_nan(FRAMES * n);
+    std::vector<float> with_zero(FRAMES * n);
+    for (std::size_t f = 0; f < FRAMES; ++f)
+    {
+      for (auto& b : info)
+      {
+        b = static_cast<uint8_t>(rng.next_u64() >> 63);
+      }
+      REQUIRE(code.encode(info, std::span<uint8_t>(cw).subspan(f * n, n)));
+      for (std::size_t i = 0; i < n; ++i)
+      {
+        with_nan[f * n + i] = llr_of(cw[f * n + i], i, nan);
+        with_zero[f * n + i] = llr_of(cw[f * n + i], i, 0.0f);
+      }
+    }
+    std::vector<uint8_t> a(FRAMES * n);
+    std::vector<uint8_t> b(FRAMES * n);
+    for (std::size_t f = 0; f < FRAMES; ++f)
+    {
+      REQUIRE(dec.decode(code, std::span<const float>(with_nan).subspan(f * n, n), std::span<uint8_t>(a).subspan(f * n, n)));
+      REQUIRE(dec.decode(code, std::span<const float>(with_zero).subspan(f * n, n), std::span<uint8_t>(b).subspan(f * n, n)));
+    }
+    CHECK(a == b);
+    CHECK(a == cw);
+    REQUIRE(dec.decode_batch(code, with_nan, a, FRAMES));
+    REQUIRE(dec.decode_batch(code, with_zero, b, FRAMES));
+    CHECK(a == b);
+    CHECK(a == cw);
+  }
+
+  SECTION("polar, SC, list and batch")
+  {
+    constexpr std::size_t N = 256;
+    constexpr std::size_t K = 128;
+    constexpr std::size_t FRAMES = 16;
+    polar_code_t code(N, K, polar_crc_e::crc11, 2.5);
+    polar_decoder_t dec(code, 8);
+    REQUIRE(code.valid());
+    std::vector<uint8_t> info(FRAMES * K);
+    std::vector<uint8_t> cw(N);
+    std::vector<float> with_nan(FRAMES * N);
+    std::vector<float> with_zero(FRAMES * N);
+    for (auto& b : info)
+    {
+      b = static_cast<uint8_t>(rng.next_u64() >> 63);
+    }
+    for (std::size_t f = 0; f < FRAMES; ++f)
+    {
+      REQUIRE(code.encode(std::span<const uint8_t>(info).subspan(f * K, K), cw));
+      for (std::size_t i = 0; i < N; ++i)
+      {
+        with_nan[f * N + i] = llr_of(cw[i], i, nan);
+        with_zero[f * N + i] = llr_of(cw[i], i, 0.0f);
+      }
+    }
+    std::vector<uint8_t> a(FRAMES * K);
+    std::vector<uint8_t> b(FRAMES * K);
+    for (const std::size_t list : {std::size_t{1}, std::size_t{8}})
+    {
+      for (std::size_t f = 0; f < FRAMES; ++f)
+      {
+        REQUIRE(dec.decode(code, std::span<const float>(with_nan).subspan(f * N, N), std::span<uint8_t>(a).subspan(f * K, K), list));
+        REQUIRE(dec.decode(code, std::span<const float>(with_zero).subspan(f * N, N), std::span<uint8_t>(b).subspan(f * K, K), list));
+      }
+      CHECK(a == b);
+      CHECK(a == info);
+    }
+    REQUIRE(dec.decode_batch(code, with_nan, a, FRAMES));
+    REQUIRE(dec.decode_batch(code, with_zero, b, FRAMES));
+    CHECK(a == b);
+    CHECK(a == info);
+  }
+}
+
 TEST_CASE("LTE turbo codec round-trips block sizes that only the full QPP table reaches", "[fec][turbo][qpp]")
 {
   // Before the table covered all 188 sizes, `turbo_encoder_t(K)` failed to

@@ -2,7 +2,7 @@
 
 `sigcpp` includes a complete, MIT-licensed Forward Error Correction (FEC) and bit-framing suite spanning bit-packers, hardware-accelerated CRCs, scramblers, block/convolutional/QPP interleavers, multi-ISA SIMD Viterbi, Reed-Solomon & binary BCH, 3GPP LTE BCJR Turbo, IEEE 802.11 Quasi-Cyclic LDPC, and 5G-style CRC-Aided Successive Cancellation List (CA-SCL) Polar codes.
 
-All encoders and decoders adhere to the library-wide real-time contract: **zero dynamic heap allocations** during steady-state `encode()`, `decode()`, `compute()`, `interleave()`, and `deinterleave()`, and seamless interop with `sig::llr8_t` / `float` soft demappers (`L > 0` favours bit **`0`**, `L < 0` favours bit **`1`**).
+All encoders and decoders adhere to the library-wide real-time contract: **zero dynamic heap allocations** during steady-state `encode()`, `decode()`, `compute()`, `interleave()`, and `deinterleave()`, and seamless interop with `sig::llr8_t` / `float` soft demappers (`L > 0` favours bit **`0`**, `L < 0` favours bit **`1`**). `L == 0` is an erasure, as depuncturing and rate dematching mark the bits they never received, and the turbo, LDPC and polar decoders read a NaN as one too: the commonest source is 0/0 in a demapper, a sample on the decision boundary with no noise. `±inf` is a valid way to mark a known bit.
 
 ---
 

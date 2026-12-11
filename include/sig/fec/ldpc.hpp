@@ -716,7 +716,7 @@ public:
         const float* src = codeword_llrs.data() + (f0 + b) * n;
         for (std::size_t v = 0; v < n; ++v)
         {
-          post[v * B + b] = std::clamp(src[v], -48.0f, 48.0f);
+          post[v * B + b] = detail::saturate_llr(src[v], 48.0f); // a NaN is an erasure
         }
       }
       for (std::size_t i = 0; i < n * B; ++i)
@@ -842,7 +842,7 @@ public:
     const std::size_t out_count = std::min(bits_out.size(), m_codeword_size);
     for (std::size_t v = 0; v < m_codeword_size; ++v)
     {
-      const float lv = std::clamp(codeword_llrs[v], -48.0f, 48.0f);
+      const float lv = detail::saturate_llr(codeword_llrs[v], 48.0f); // a NaN is an erasure
       m_post[v] = lv;
       m_hard[v] = lv < 0.0f ? uint8_t{1} : uint8_t{0};
     }

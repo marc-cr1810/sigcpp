@@ -2,6 +2,7 @@
 #define SIG_DEFINE_ALLOC_HOOKS
 #include "alloc_guard.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -76,8 +77,13 @@ TEST_CASE("llr8_t::quantize saturates and rounds half away from zero, branch fre
   const float nan = std::numeric_limits<float>::quiet_NaN();
   REQUIRE(llr8_t::quantize(inf, 1.0f).raw == 127);
   REQUIRE(llr8_t::quantize(-inf, 1.0f).raw == -127);
-  REQUIRE(llr8_t::quantize(nan, 1.0f).raw == -127);
-  REQUIRE(llr8_t::quantize(-nan, 1.0f).raw == -127);
+  // A NaN is an erasure, whatever its sign or payload.
+  const float payload_nan = std::bit_cast<float>(0xFFC0'1234U);
+  REQUIRE(llr8_t::quantize(nan, 1.0f).raw == 0);
+  REQUIRE(llr8_t::quantize(-nan, 1.0f).raw == 0);
+  REQUIRE(llr8_t::quantize(payload_nan, 16.0f).raw == 0);
+  REQUIRE(detail::round_saturate(nan, 768.0f) == 0);
+  REQUIRE(detail::round_saturate(-nan, 768.0f) == 0);
 
   // The clamp works on bit patterns. Against the plain branching form, over a
   // stride through every finite float and at several scales:
@@ -101,6 +107,41 @@ TEST_CASE("llr8_t::quantize saturates and rounds half away from zero, branch fre
     {
       const float x = std::bit_cast<float>(static_cast<uint32_t>(bits));
       if (!std::isnan(x) && llr8_t::quantize(x, scale).raw != reference(x, scale))
+      {
+        ++mismatches;
+      }
+    }
+  }
+  REQUIRE(mismatches == 0);
+}
+
+TEST_CASE("detail::saturate_llr clamps like std::clamp and makes a NaN +0", "[core][types][llr8]")
+{
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  STATIC_REQUIRE(detail::saturate_llr(3.5f, 48.0f) == 3.5f);
+  STATIC_REQUIRE(detail::saturate_llr(-1.0e9f, 48.0f) == -48.0f);
+  STATIC_REQUIRE(detail::saturate_llr(1.0e30f, 1.0e6f) == 1.0e6f);
+  REQUIRE(detail::saturate_llr(-inf, 48.0f) == -48.0f);
+  REQUIRE(detail::saturate_llr(-inf, inf) == -inf);
+  REQUIRE(std::signbit(detail::saturate_llr(-0.0f, 48.0f)));
+  for (const float limit : {48.0f, inf})
+  {
+    for (const float x : {nan, -nan, std::bit_cast<float>(0x7F80'0001U), std::bit_cast<float>(0xFFC0'1234U)})
+    {
+      REQUIRE(std::bit_cast<uint32_t>(detail::saturate_llr(x, limit)) == 0U); // +0
+    }
+  }
+
+  // Bit for bit std::clamp on everything else, over a stride through every float.
+  std::size_t mismatches = 0;
+  for (const float limit : {48.0f, 1.0e6f, inf})
+  {
+    for (uint64_t bits = 0; bits < (uint64_t{1} << 32); bits += 65537)
+    {
+      const float x = std::bit_cast<float>(static_cast<uint32_t>(bits));
+      if (!std::isnan(x) &&
+          std::bit_cast<uint32_t>(detail::saturate_llr(x, limit)) != std::bit_cast<uint32_t>(std::clamp(x, -limit, limit)))
       {
         ++mismatches;
       }

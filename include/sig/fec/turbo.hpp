@@ -1004,11 +1004,12 @@ private:
   // decodes as noise; +-inf also gives inf - inf = NaN. The float decoders
   // clamp their input to +-1e6, an Es/N0 of about 54 dB, so any channel LLR
   // reaches the SISO exactly as given. The int16 paths saturate at 24 anyway.
+  // A NaN is an erasure, 0, here and in the int16 paths (detail::saturate_llr).
   static constexpr float LLR_LIMIT = 1.0e6f;
 
   [[nodiscard]] static auto clamp_llr(float v) noexcept -> float
   {
-    return std::clamp(v, -LLR_LIMIT, LLR_LIMIT);
+    return detail::saturate_llr(v, LLR_LIMIT);
   }
 
   // Final hard decisions in natural bit order, from the total LLR of Decoder 1's
