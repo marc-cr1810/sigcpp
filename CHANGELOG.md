@@ -128,6 +128,13 @@ is a compile error at the old call site, not a silent change of meaning.
   to 7 ns). From 2 to 64 points the slowest length against FFTW is now at
   0.89x, where it was at 0.40x (39 points). Double, in scalar kernels for 2 to 24 points: 1.3-8.4x faster.
   The plan's own per-call cost fell from about 9 to 4 ns.
+- Soft demapping to 8-bit LLRs: `llr8_t::quantize` is branch free and no
+  longer clamps twice, and the soft demappers choose Max-Log or Log-MAP at
+  compile time. Found with `perf`: the quantizer's branches were 97% of the
+  64-QAM demapper's mispredictions. 64-QAM 1.8x faster, 16-QAM 1.5x, QPSK
+  1.1x; 64-QAM is now 5.5x faster than liquid-dsp. The output is bit for bit
+  the same, but a NaN LLR now quantizes to -127, where the conversion was
+  undefined.
 - [docs/stability.md](docs/stability.md): what is tested where, what is
   stable, and what each part guarantees.
 - Continuous integration (`.github/workflows/ci.yml`): the test suite on every

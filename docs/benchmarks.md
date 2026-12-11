@@ -133,9 +133,9 @@ The two AGC loops regulate different things. sigcpp's per-sample loop works in t
 
 | | sigcpp | liquid | ratio |
 |---|---:|---:|---:|
-| QPSK modulate / hard / soft (8-bit) | 57 / 9 / 962 | 919 / 1685 / 1897 | 16× / 192× / 2.0× |
-| 16-QAM modulate / hard / soft | 99 / 592 / 2273 | 150 / 3038 / 7766 | 1.5× / 5.1× / 3.4× |
-| 64-QAM modulate / hard / soft | 141 / 312 / 4340 | 150 / 3838 / 10000 | 1.07× / 12× / 2.3× |
+| QPSK modulate / hard / soft (8-bit) | 57 / 9 / 942 | 883 / 1715 / 1821 | 16× / 196× / 1.9× |
+| 16-QAM modulate / hard / soft | 99 / 291 / 1845 | 145 / 2836 / 7205 | 1.5× / 9.7× / 3.9× |
+| 64-QAM modulate / hard / soft | 143 / 322 / 1638 | 145 / 3656 / 9063 | 1.01× / 11× / 5.5× |
 | GMSK (h = 0.5, BT 0.3, 4 sps) modulate / demodulate | 1556 / 438 | 1468 / 1237 | **0.94×** / 2.8× |
 | Analog FM (k<sub>f</sub> 0.3) modulate / demodulate, per sample | 200 / 69 | 266 / 988 | 1.3× / 14× |
 
@@ -144,7 +144,7 @@ The two FM implementations make different accuracy trade-offs:
 - **sigcpp's modulator** computes sin and cos from its integer phase, and its output is off by 1.0e-7.
 - **The demodulators** agree to 1.0e-6 on the same signal. liquid calls `cargf` per sample; sigcpp runs a vectorized polynomial atan2.
 
-sigcpp works on unpacked bits and liquid on symbol indices; each is timed on its native format. Both round-trip their own data with zero errors. The 16-QAM hard demapper measures 290 µs when compiled on its own; the 590 µs here comes from how it inlines into this benchmark.
+sigcpp works on unpacked bits and liquid on symbol indices; each is timed on its native format. Both round-trip their own data with zero errors.
 
 ### Integrity and coding
 
