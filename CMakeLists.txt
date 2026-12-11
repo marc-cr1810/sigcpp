@@ -219,8 +219,10 @@ if(SIGCPP_BENCH_REFERENCE)
   # intrinsics, so without this it is held to baseline SSE2 while sigcpp's
   # kernels get AVX2 from their own per-target translation units -- that
   # measures the flags, not the libraries. FFTW is a prebuilt shared library
-  # with its own runtime dispatch and is unaffected.
-  if(NOT MSVC)
+  # with its own runtime dispatch and is unaffected. A cross build has no
+  # "native" (the aarch64 compiler rejects it): there the toolchain's flags,
+  # -mcpu=cortex-a53 say, already name the target.
+  if(NOT MSVC AND NOT CMAKE_CROSSCOMPILING)
     target_compile_options(sigcpp-bench-ref PRIVATE -march=native)
   endif()
   list(APPEND SIGCPP_WARNING_TARGETS sigcpp-bench-ref)
