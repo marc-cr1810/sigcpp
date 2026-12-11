@@ -68,7 +68,7 @@ The "FFTW estimate" and "pocketfft" columns are ratios against sigcpp. In short:
 | FFTW measure | 0.009 | 0.014 | 0.022 | 0.017 | 0.027 | 0.026 | 0.038 | 0.033 | 0.104 | 0.027 | 0.059 | 0.233 | 0.108 | 0.044 |
 | FFTW / sigcpp | 1.50× | 2.00× | 2.20× | 2.43× | 2.25× | 2.60× | 1.31× | 2.75× | 2.17× | 1.12× | 1.26× | 3.19× | 0.95× | 0.90× |
 
-From 2 to 64 points sigcpp now runs at 0.89–3.2× FFTW's speed, below 1× only at 23, 39, 48, 54, 56, 63 and 64. In double precision, where the kernels are scalar, lengths 2 to 24 (but 19 and 23) run 1.3–8.4× faster than before. FFTW, vectorized in double too, is level or behind to 9 points and up to 1.9× ahead above, except at 17 (sigcpp 1.35× faster).
+From 2 to 64 points sigcpp now runs at 0.89–3.2× FFTW's speed, below 1× only at 23, 39, 48, 54, 56, 63 and 64. In double precision lengths 2 to 24 (but 19 and 23) run on SSE2 or NEON registers, one complex each. Built with `-march=native`, sigcpp is level with or ahead of FFTW at every one of those lengths (1.0–2.65×, 17 points the most); with the compiler's default x86-64 flags FFTW is up to 1.4× ahead from 10 points (13: 0.72×), and sigcpp ahead at 9, 17, 18 and 21.
 
 **Prime factors from 17 to 97.** Until 0.2 any such length went to Bluestein, a convolution at least twice as long: 4352 = 17 · 256 cost 9× a 4096-point transform, and FFTW was 1.5× faster. Now each such prime is one stage of a runtime-radix butterfly inside the decimation-in-time or Stockham path. µs per transform:
 
@@ -152,11 +152,11 @@ sigcpp works on unpacked bits and liquid on symbol indices; each is timed on its
 |---|---:|---:|---:|
 | CRC-32, 64 × 1500 bytes | 8.5 µs (11 GB/s) | liquid 1293 µs | 152× |
 | Viterbi, K = 7, rate 1/2, 2048 bits | 73 µs (28 Mb/s) | turbofec 38 µs | **0.52×** |
-| LTE turbo decode, K = 6144, 6 iterations | 10.3–11.5 Mb/s (int16) | turbofec 8.2 Mb/s | 1.3–1.4× |
+| LTE turbo decode, K = 6144, 6 iterations | 13.3–14.9 Mb/s (int16 batch) | turbofec 8.0 Mb/s | 1.7–1.9× |
 
 - **Viterbi:** both encoders produce bit-identical output, and both decoders make the same six bit errors at 4 dB, so this is a straight speed gap.
 - **Turbo encoder:** it matches turbofec bit for bit on all 188 LTE block sizes.
-- **Turbo decoder:** it is also far stronger at low SNR. At K = 6144 and 0.5 dB its BLER is 0.25 against turbofec's 0.98. The four sigcpp decoders trade speed, latency and coding gain differently; [Choosing a turbo decoder](fec_and_framing.md#choosing-a-turbo-decoder) has their error rates side by side.
+- **Turbo decoder:** it is also far stronger at low SNR. At K = 6144 and 0.5 dB its BLER is 0.25 against turbofec's 0.98. The float batch decoder, not in this table, is faster still: 15.8–16.0 Mb/s at K = 6144 with the float decoder's coding gain. The five sigcpp decoders trade speed, latency and coding gain differently; [Choosing a turbo decoder](fec_and_framing.md#choosing-a-turbo-decoder) has their error rates side by side.
 
 ## 2. Chains: `sig::pipe` vs block by block vs liquid
 

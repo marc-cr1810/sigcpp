@@ -33,7 +33,7 @@ public:
 
   explicit rfft_plan_t(std::size_t n) noexcept
   {
-    (void)configure(n);
+    sig::detail::check_constructor_settings(configure(n));
   }
 
   rfft_plan_t(rfft_plan_t&&) noexcept = default;

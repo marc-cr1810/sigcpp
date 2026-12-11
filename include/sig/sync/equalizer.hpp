@@ -96,7 +96,7 @@ public:
 
   explicit nlms_equalizer_t(std::size_t num_taps, T step_size = T{0.15}, T reg_eps = T{1e-4}) noexcept
   {
-    (void)configure(num_taps, step_size, reg_eps);
+    sig::detail::check_constructor_settings(configure(num_taps, step_size, reg_eps));
   }
 
   [[nodiscard]] auto configure(std::size_t num_taps, T step_size = T{0.15}, T reg_eps = T{1e-4}) noexcept -> result_t<void>
@@ -240,7 +240,7 @@ public:
       T step_size = T{0.10},
       T modulus_r2 = T{1.0}) noexcept
   {
-    (void)configure(num_taps, step_size, modulus_r2);
+    sig::detail::check_constructor_settings(configure(num_taps, step_size, modulus_r2));
   }
 
   [[nodiscard]] auto configure(

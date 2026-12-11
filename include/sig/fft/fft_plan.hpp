@@ -56,7 +56,7 @@ public:
 
   explicit fft_plan_t(std::size_t n) noexcept
   {
-    (void)configure(n);
+    sig::detail::check_constructor_settings(configure(n));
   }
 
   fft_plan_t(fft_plan_t&&) noexcept = default;
@@ -634,7 +634,8 @@ private:
     }
     else
     {
-      detail::fft_small::KERNELS<detail::fft_small::scalar_ops<T>>[m_n](in, out, is_inverse);
+      using ops = std::conditional_t<std::is_same_v<T, double>, detail::fft_small::f64_ops, detail::fft_small::scalar_ops<T>>;
+      detail::fft_small::KERNELS<ops>[m_n](in, out, is_inverse);
       return true;
     }
   }

@@ -40,7 +40,7 @@ bool ok = sig::crc24a_lte_t::check_bits(tb_with_crc);
 
 ## 3. Additive & self-synchronizing LFSR scramblers (`<sig/fec/scrambler.hpp>`)
 
-* **`additive_scrambler_t`**: Frame-synchronous PRBS scrambler/descrambler (`process_bits`, `process_bytes`, and soft-domain `descramble_llrs` which flips LLR signs where PRBS bit == `1`). Presets: `ieee80211()`, `dvb()`, `ccsds()`, `prbs15()`, `prbs23()`.
+* **`additive_scrambler_t`**: Frame-synchronous PRBS scrambler/descrambler (`process_bits`, `process_bytes`, and soft-domain `descramble_llrs` which flips LLR signs where PRBS bit == `1`). Presets: `ieee80211()`, `dvb()` (DVB energy dispersal, starting 03 F6 08 34), `ccsds()`, `prbs15()`, `prbs23()` (ITU-T O.150, inverted as O.150 sends them; `prbs_output_e::direct` for the generator output).
 * **`multiplicative_scrambler_t`**: Self-synchronizing LFSR scrambler/descrambler (`scramble_bits`, `descramble_bits`) requiring no frame-sync reset (`g3ruh()`, `itu_v34()`).
 
 ---
@@ -118,14 +118,15 @@ auto stats = t_dec.decode(rx_llrs.span(), decoded_bits.span(), /*max_iterations=
 
 ### Choosing a turbo decoder
 
-One decoder object offers four ways to decode. They differ in speed, latency and coding gain, and the fastest is not always the right one:
+One decoder object offers five ways to decode. They differ in speed, latency and coding gain, and the fastest is not always the right one:
 
 | method | what it is | use it for |
 |---|---|---|
 | `decode` (float) | Max-Log-MAP, one frame at a time | the reference: full coding gain, one frame in and out |
 | `decode(..., log_map_e::exact)` | exact Log-MAP | sensitivity-limited links where 0.1–0.2 dB is worth 10–15× the time |
-| `decode_batch_i16` | int16, 16 frames in the 16 lanes | throughput: same coding gain as float, twice the speed, when you have 16 frames to hand |
-| `decode_windowed` | int16, one frame cut into 16 windows | latency: batch speed on a single frame, at some coding gain |
+| `decode_batch` | float Max-Log-MAP, 8 frames in the 8 lanes | throughput: the fastest, with `decode`'s coding gain, when you have 8 frames to hand |
+| `decode_batch_i16` | int16, 16 frames in the 16 lanes | throughput where 16 frames come together; slower than `decode_batch` on AVX2 |
+| `decode_windowed` | int16, one frame cut into 16 windows | latency: near batch speed on a single frame, at some coding gain |
 
 All need `configure_lte(k, sig::batch_e::enabled)` except `decode`. Measured on one P-core (AVX2), 6 iterations, 1024 frames per point, BLER (frame error rate) and µs per frame:
 
@@ -133,17 +134,21 @@ All need `configure_lte(k, sig::batch_e::enabled)` except `decode`. Measured on 
 |---|---:|---:|---:|---:|
 | `decode` | 0.28 | 0.041 | 0.0010 | 217–267 |
 | `decode`, exact | 0.13 | 0.0098 | 0 | ~3600 |
-| `decode_batch_i16` | 0.28 | 0.044 | 0.0010 | 134–136 |
-| `decode_windowed` | 0.39 | 0.076 | 0.0029 | 122–134 |
+| `decode_batch` | 0.28 | 0.036 | 0.0039 | 74–82 |
+| `decode_batch_i16` | 0.28 | 0.044 | 0.0010 | 103–108 |
+| `decode_windowed` | 0.39 | 0.076 | 0.0029 | ~109 |
 | turbofec | 0.77 | 0.34 | 0.061 | 169 |
 
 | K = 6144 | 0.25 dB | 0.5 dB | 0.75 dB | µs/frame |
 |---|---:|---:|---:|---:|
 | `decode` | 0.96 | 0.25 | 0.0020 | 1020–1208 |
 | `decode`, exact | 0.65 | 0.017 | 0 | ~17000 |
-| `decode_batch_i16` | 0.97 | 0.25 | 0.0020 | 586–597 |
-| `decode_windowed` | 0.98 | 0.32 | 0.0029 | 532–583 |
+| `decode_batch` | 0.95 | 0.25 | 0.0059 | 384–390 |
+| `decode_batch_i16` | 0.97 | 0.25 | 0.0020 | 466–479 |
+| `decode_windowed` | 0.98 | 0.32 | 0.0029 | ~521 |
 | turbofec | 1.00 | 0.98 | 0.36 | 761 |
+
+The `decode_batch` error rates come from a separate run with different noise; it runs `decode`'s algorithm, and on the same frames the two agree to within that run's sampling spread (1024 frames). The other rows share one run.
 
 **The windowed decoder's loss grows with fewer iterations.** Each window starts from its neighbours' edge metrics of the previous iteration, so every iteration also refines the window boundaries. At K = 1408 and 1 dB, with 4 iterations instead of 6, `decode` gives a BLER of 0.034 and `decode_windowed` 0.13: a quarter of a dB, where at 6 iterations it is a few hundredths. Give the windowed decoder at least 6 iterations, or use the batch decoder if frames can wait for each other.
 

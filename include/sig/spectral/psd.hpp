@@ -71,7 +71,7 @@ public:
 
   explicit welch_psd_t(const welch_options_t& opts) noexcept
   {
-    (void)configure(opts);
+    sig::detail::check_constructor_settings(configure(opts));
   }
 
   [[nodiscard]] auto configure(const welch_options_t& opts) noexcept -> result_t<void>

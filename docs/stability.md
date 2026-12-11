@@ -33,13 +33,14 @@ The version is in `include/sig/core/version.hpp` (`sig::VERSION`, `SIG_VERSION_M
 | | tested | how |
 |---|---|---|
 | GCC 15.2, Linux x86-64 | yes | full build at `-Wall -Wextra -Wpedantic` with no warnings, all tests |
-| Clang 21.1 with libstdc++ 15 | compiles | every SIMD target and most test files, syntax only |
+| Clang 21.1 with libstdc++ 15 | yes | full build with no warnings, all tests on scalar, SSE4.1 and AVX2 |
 | x86-64 scalar, SSE4.1, AVX2 | yes | the whole test suite under each, forced with `SIGCPP_FORCE_ARCH` |
 | x86-64 AVX-512 | compiles | not run: the test machine has no AVX-512 |
 | AArch64 NEON | yes, emulated | cross-built with GCC, the whole suite run under QEMU user mode |
 | freestanding, `-fno-exceptions -fno-rtti` | yes | a gate program built with both flags (`noexcept_freestanding_gate`) |
-| Debug with assertions | yes | the pipe and runtime tests |
-| GCC 13/14, Clang 17–20, MSVC, libc++ | no | the [requirements](getting_started.md#requirements) list what should work; none of it has been built |
+| Debug with assertions | yes | the whole suite |
+| GCC 14, Clang with libc++, macOS (Apple silicon), MSVC | in CI, not yet required | CI builds and tests each; they report without failing the run until they pass |
+| GCC 13, Clang 17–20 | no | the [requirements](getting_started.md#requirements) list what should work |
 | macOS, Windows | no | the ring buffer and file I/O have code for them; it has not been compiled |
 | install, then `find_package(sigcpp)` from another project | yes | `tests/install_consumer`, in CI |
 | real ARM hardware | no | NEON timings in [benchmarks](benchmarks.md) are not yet measured on hardware |
@@ -55,7 +56,7 @@ QEMU checks that the NEON kernels compute the right answers. It says nothing abo
 * **Reference libraries** (`SIGCPP_BENCH_REFERENCE=ON`): every block with a counterpart in FFTW, pocketfft, liquid-dsp or turbofec is checked for agreement before it is timed. See [Benchmarks](benchmarks.md).
 * **Known-answer tests** throughout: filter responses, constellation LLRs, CRC check values, BER curves against theory.
 
-Not yet verified against a published sequence: the DVB and PRBS scrambler presets.
+The DVB and ITU-T O.150 presets are checked against independent models of their standards' generators (those standards print no sequence), and the O.150 ones also against the run lengths O.150 specifies.
 
 ## Guarantees
 
@@ -63,7 +64,7 @@ Not yet verified against a published sequence: the DVB and PRBS scrambler preset
 
 **Exceptions.** None are thrown. Errors are returned as `sig::result_t<T>` (`std::expected<T, sig::error_e>`). Every per-block call is `noexcept`. The library builds and runs with `-fno-exceptions -fno-rtti`.
 
-**Construction.** `sig::create<T>(args...)` returns the block only if `configure(args...)` accepted the settings, and the error otherwise. The constructors that take settings remain, for `constexpr` and static use. They cannot report an error, and what a block does with settings it could not accept depends on the block (several have a `valid()` to ask). Use `create`, or check what `configure` returns, wherever settings come from outside the program.
+**Construction.** `sig::create<T>(args...)` returns the block only if `configure(args...)` accepted the settings, and the error otherwise. The constructors that take settings remain, for `constexpr` and static use. They cannot return an error, so they make it visible where they can: settings a `constexpr` or `constinit` object's constructor rejects stop compilation, and in a build with assertions (no `NDEBUG`) they assert. In a release build the block exists and reports `valid() == false`. Use `create`, or check what `configure` returns, wherever settings come from outside the program.
 
 **Validation.** `configure()` rejects settings it cannot honour (`error_e::invalid_argument`, `error_e::out_of_range`) instead of clamping them. Per-block calls check their arguments only as far as memory safety needs: a span too small for the output gives a short write, reported in the returned count, or an error, never an overrun.
 
@@ -73,7 +74,7 @@ Not yet verified against a published sequence: the DVB and PRBS scrambler preset
 
 **Real time.** No per-block call takes a lock, makes a system call or allocates. The flowgraph's idle workers sleep on a condition variable, which is a system call, but only when they have nothing to do.
 
-**Numerics.** Results match across ISAs to rounding, not bit for bit: SIMD kernels sum in a different order. Fixed-point and integer paths (int16 turbo, Viterbi, CRCs, scramblers, packed bits) are exact and match across ISAs.
+**Numerics.** Results match across ISAs to rounding, not bit for bit: SIMD kernels sum in a different order. The library builds with `-ffp-contract=off`: a multiply-add is fused only where the code asks for one, so GCC and Clang produce the same results. Fixed-point and integer paths (int16 turbo, Viterbi, CRCs, scramblers, packed bits) are exact and match across ISAs.
 
 ## Known limitations
 

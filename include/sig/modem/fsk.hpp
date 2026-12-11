@@ -42,7 +42,7 @@ public:
       double gaussian_bt = 0.5,
       std::size_t pulse_symbol_span = 4) noexcept
   {
-    (void)configure(samples_per_symbol, modulation_index, gaussian_bt, pulse_symbol_span);
+    sig::detail::check_constructor_settings(configure(samples_per_symbol, modulation_index, gaussian_bt, pulse_symbol_span));
   }
 
   [[nodiscard]] auto configure(
@@ -155,7 +155,7 @@ public:
 
   explicit gfsk_demodulator_t(std::size_t samples_per_symbol, double modulation_index = 0.5) noexcept
   {
-    (void)configure(samples_per_symbol, modulation_index);
+    sig::detail::check_constructor_settings(configure(samples_per_symbol, modulation_index));
   }
 
   [[nodiscard]] auto configure(std::size_t samples_per_symbol, double modulation_index = 0.5) noexcept -> result_t<void>

@@ -215,7 +215,7 @@ public:
 
   explicit frame_correlator_t(std::span<const complex_t> preamble, T threshold = T{0.70}) noexcept
   {
-    (void)configure(preamble, threshold);
+    sig::detail::check_constructor_settings(configure(preamble, threshold));
   }
 
   [[nodiscard]] auto configure(std::span<const complex_t> preamble, T threshold = T{0.70}) noexcept -> result_t<void>

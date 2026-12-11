@@ -260,12 +260,12 @@ class conv_encoder_t
 public:
   constexpr conv_encoder_t() noexcept
   {
-    (void)configure(conv_presets::wlan_k7_r12());
+    sig::detail::check_constructor_settings(configure(conv_presets::wlan_k7_r12()));
   }
 
   explicit constexpr conv_encoder_t(const conv_code_spec_t& spec) noexcept
   {
-    (void)configure(spec);
+    sig::detail::check_constructor_settings(configure(spec));
   }
 
   constexpr auto configure(const conv_code_spec_t& spec) noexcept -> result_t<void>
@@ -389,7 +389,7 @@ public:
 
   viterbi_decoder_t(const conv_code_spec_t& spec, std::size_t max_info_bits = 4096) noexcept
   {
-    (void)configure(spec, max_info_bits);
+    sig::detail::check_constructor_settings(configure(spec, max_info_bits));
   }
 
   [[nodiscard]] auto configure(const conv_code_spec_t& spec, std::size_t max_info_bits = 4096) noexcept -> result_t<void>

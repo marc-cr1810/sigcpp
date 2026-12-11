@@ -90,7 +90,7 @@ public:
 
   lte_rate_matcher_t() noexcept = default;
 
-  explicit lte_rate_matcher_t(std::size_t block_size) noexcept { (void)configure(block_size); }
+  explicit lte_rate_matcher_t(std::size_t block_size) noexcept { sig::detail::check_constructor_settings(configure(block_size)); }
 
   // `block_size` is K, the number of information bits -- the same K the turbo
   // encoder and decoder are configured with. Any K is accepted, not only the

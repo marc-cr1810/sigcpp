@@ -75,7 +75,7 @@ public:
       polar_crc_e crc_mode = polar_crc_e::crc11,
       double design_snr_db = 2.5) noexcept
   {
-    (void)configure(codeword_n, info_k, crc_mode, design_snr_db);
+    sig::detail::check_constructor_settings(configure(codeword_n, info_k, crc_mode, design_snr_db));
   }
 
   [[nodiscard]] auto configure(
@@ -445,7 +445,7 @@ public:
 
   polar_decoder_t(const polar_code_t& code, std::size_t max_list_size = 8) noexcept
   {
-    (void)configure(code, max_list_size);
+    sig::detail::check_constructor_settings(configure(code, max_list_size));
   }
 
   [[nodiscard]] auto configure(const polar_code_t& code, std::size_t max_list_size = 8) noexcept -> result_t<void>

@@ -41,6 +41,19 @@ is a compile error at the old call site, not a silent change of meaning.
 - `agc_t`'s settings constructor requires the target level.
 - `additive_scrambler_t::ccsds()` takes no seed: CCSDS fixes the starting
   state.
+- **Constructors with bad settings fail visibly.** A constructor that takes
+  settings still cannot return `configure()`'s error, but it no longer drops
+  it: in a `constexpr` or `constinit` object the settings stop compilation, and
+  in a build with assertions (no `NDEBUG`) they assert. Release builds behave
+  as before (the block reports `valid() == false`). Code that built a block
+  from untrusted settings through its constructor and then checked `valid()`
+  should use `sig::create` instead. The FM blocks' `from_hz()` behaves the same
+  way; `configure_hz()` is new, so `sig::create<&fm_demodulator_t<>::configure_hz>`
+  returns the error.
+- `additive_scrambler_t::prbs15()` and `prbs23()` produce ITU-T O.150's
+  patterns, which O.150 sends inverted (longest run: 15 or 23 zeros). They
+  produced the uninverted generator output before; pass
+  `sig::prbs_output_e::direct` for that.
 - Pipes size their tiles themselves. `DEFAULT_PIPE_TILE_SAMPLES` is now
   `PIPE_TILE_AUTO` (0) rather than 512, so a chain's `TILE_SAMPLES` is 0
   unless built with `make_pipeline<N>()`; `tile_samples<InT>()` gives the size
@@ -50,6 +63,18 @@ is a compile error at the old call site, not a silent change of meaning.
 
 - `sig::create<T>(args...)` and `sig::create<&T::configure_x>(args...)`:
   checked construction that returns the block only if it configured.
+- `sig::prbs_output_e` and an optional last argument to
+  `additive_scrambler_t`'s constructor and `configure()`: a PRBS used as
+  generated or inverted.
+- Clang is supported: the whole suite builds without warnings and passes on
+  every x86 target with Clang 21 and libstdc++, and CI checks it.
+- Double-precision transforms of 2 to 24 points (all but 19 and 23) run on
+  SSE2 or NEON registers, one complex per register: 1.1–2.2x faster, and level
+  with or ahead of FFTW at every one of those lengths when the caller builds
+  with `-march=native`.
+- `tools/check_target_symbols.sh`: fails the build check if any function is
+  defined in more than one per-ISA object (see Fixed). CI runs it on GCC,
+  Clang and AArch64 builds.
 - `fft_plan_t::staged_scratch_size()`. A transform into an output that is not
   64-byte aligned runs in aligned scratch and copies out once, recovering part
   of the 15-40% such outputs cost.
@@ -114,6 +139,31 @@ is a compile error at the old call site, not a silent change of meaning.
 
 ### Fixed
 
+- **Per-ISA kernels could run another ISA's code.** Several templates and
+  inline functions in the shared kernel headers (the batched turbo decoders,
+  the FM modulator, the FIR and resampler block loops, the FFT fallback stages,
+  a polar-decoder transpose) were compiled into every SIMD target with external
+  linkage, and the linker kept one copy for all. The AVX2 target ran the
+  scalar target's batched turbo decoder and non-AVX copies of the others, and
+  the AVX2 polar transpose could have come from the AVX-512 object, which
+  would crash an AVX2-only CPU on a different link order. Each target now has
+  its own copy. Float batch turbo decoding (`decode_batch`) is 2.2x faster on
+  AVX2 (K = 1408: 74–82 µs a frame, from 173–187), int16 batch decoding 1.3x
+  and the windowed decoder 1.25x.
+- The DVB energy-dispersal preset (`additive_scrambler_t::dvb()`) loaded its
+  start value bit-reversed (0x4A80 instead of 0x00A9) and did not produce the
+  DVB sequence. It now does (03 F6 08 34 ...), checked against a model of the
+  standard's generator.
+- The library is built with `-ffp-contract=off`, so the compiler fuses no
+  multiply-add the code does not ask for. GCC's default for C++ fuses freely
+  and Clang's does not, so results differed between them; the FM modulator's
+  `process()` matched its `step()` bit for bit only because of the linkage bug
+  above. The odd-radix FFT stages that relied on GCC fusing now ask for FMA
+  explicitly, at the same speed.
+- The installed CMake package said any 0.x release satisfied a request for any
+  other 0.x; it now requires the same minor version, as the versioning policy
+  says.
+- The pkg-config file adds `-std=c++23` and, for static linking, `-pthread`.
 - `find_package(sigcpp)` failed in any CMake project that had not already
   found Threads: the installed package links `Threads::Threads` but never
   looked it up.

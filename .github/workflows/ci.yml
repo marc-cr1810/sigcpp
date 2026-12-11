@@ -3,13 +3,25 @@
 # Each job runs in an Ubuntu 26.04 container for GCC 15, which the library's
 # C++23 use needs and the stock runner images may not have.
 #
-#   x86-64      Release, warnings as errors; the whole suite on the scalar,
+#   x86-64      GCC Release, warnings as errors; the whole suite on the scalar,
 #               SSE4.1 and AVX2 targets, and on the best one the runner has
-#               (AVX-512 when the machine offers it); then an install and a
-#               downstream project built against it.
-#   sanitizers  AddressSanitizer and UBSan over the whole suite, scalar and AVX2.
+#               (AVX-512 when the machine offers it); a check that no function
+#               is shared between per-ISA objects; then an install, with a
+#               downstream project built against it through CMake and through
+#               pkg-config.
+#   clang       The same with Clang and libstdc++.
+#   sanitizers  AddressSanitizer and UBSan over the whole suite, scalar and AVX2,
+#               in a Debug build so assertions run too.
 #   aarch64     NEON cross-build, the suite run under QEMU. Correctness only:
 #               emulated timings mean nothing.
+#
+# Not yet known to work, so they report without failing the run
+# (continue-on-error); each becomes a required job once it passes:
+#   gcc-14, clang-libcxx   older GCC; Clang with libc++
+#   macos                  Apple Clang and libc++ on Apple silicon: the suite
+#                          on real NEON hardware, and the benchmark tables
+#                          uploaded as an artifact
+#   windows                MSVC
 name: CI
 
 on:
@@ -35,7 +47,7 @@ jobs:
       - name: Install tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends g++ cmake ninja-build git ca-certificates
+          apt-get install -y --no-install-recommends g++ cmake ninja-build git ca-certificates pkg-config binutils
       - uses: actions/checkout@v4
       - name: CPU
         run: grep -m1 -o -w -E 'avx2|avx512f' /proc/cpuinfo | sort -u || true
@@ -57,12 +69,45 @@ jobs:
         run: SIGCPP_FORCE_ARCH=sse41 ./build/sigcpp-tests
       - name: Test (AVX2)
         run: SIGCPP_FORCE_ARCH=avx2 ./build/sigcpp-tests
+      - name: No function shared between SIMD targets
+        run: tools/check_target_symbols.sh build
       - name: Install and build a project against it
         run: |
           cmake --install build
           cmake -S tests/install_consumer -B consumer -G Ninja -DCMAKE_PREFIX_PATH="$PWD/stage"
           cmake --build consumer
           ./consumer/consumer
+          g++ tests/install_consumer/main.cpp -o consumer/pc \
+            $(PKG_CONFIG_PATH="$PWD/stage/lib/pkgconfig" pkg-config --cflags --libs --static sigcpp)
+          ./consumer/pc
+
+  clang:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends clang g++ cmake ninja-build git ca-certificates
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test (best target on this runner)
+        run: ctest --test-dir build --output-on-failure --parallel 4
+      - name: Test (scalar)
+        run: SIGCPP_FORCE_ARCH=scalar ./build/sigcpp-tests
+      - name: Test (SSE4.1)
+        run: SIGCPP_FORCE_ARCH=sse41 ./build/sigcpp-tests
+      - name: Test (AVX2)
+        run: SIGCPP_FORCE_ARCH=avx2 ./build/sigcpp-tests
+      - name: No function shared between SIMD targets
+        run: tools/check_target_symbols.sh build
 
   sanitizers:
     runs-on: ubuntu-latest
@@ -82,9 +127,9 @@ jobs:
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja
-          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_BUILD_TYPE=Debug
           -DSIGCPP_BUILD_BENCHMARKS=OFF
-          "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+          "-DCMAKE_CXX_FLAGS=-O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
       - name: Build
         run: cmake --build build --parallel
       - name: Test (scalar)
@@ -116,3 +161,80 @@ jobs:
         run: SIGCPP_FORCE_ARCH=scalar qemu-aarch64 -L /usr/aarch64-linux-gnu ./build/sigcpp-tests
       - name: Freestanding gate (under QEMU)
         run: qemu-aarch64 -L /usr/aarch64-linux-gnu ./build/sigcpp-noexcept-gate
+      - name: No function shared between SIMD targets
+        run: tools/check_target_symbols.sh build
+
+  gcc-14:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    continue-on-error: true
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends g++-14 cmake ninja-build git ca-certificates
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
+          -DSIGCPP_BUILD_BENCHMARKS=OFF
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --parallel 4
+
+  clang-libcxx:
+    runs-on: ubuntu-latest
+    container: ubuntu:26.04
+    continue-on-error: true
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends clang libc++-dev libc++abi-dev cmake ninja-build git ca-certificates
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_CXX_FLAGS=-stdlib=libc++
+          -DSIGCPP_BUILD_BENCHMARKS=OFF
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --parallel 4
+
+  macos:
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --parallel 4
+      - name: Test (scalar)
+        run: SIGCPP_FORCE_ARCH=scalar ./build/sigcpp-tests
+      - name: Benchmark
+        run: |
+          sysctl -n machdep.cpu.brand_string | tee bench-macos.txt
+          ./build/sigcpp-bench | tee -a bench-macos.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-macos
+          path: bench-macos.txt
+
+  windows:
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DSIGCPP_BUILD_BENCHMARKS=OFF
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure --parallel 4

@@ -38,12 +38,12 @@ public:
 
   explicit turbo_encoder_t(std::size_t lte_block_size) noexcept
   {
-    (void)configure_lte(lte_block_size);
+    sig::detail::check_constructor_settings(configure_lte(lte_block_size));
   }
 
   turbo_encoder_t(std::size_t block_size, uint32_t qpp_f1, uint32_t qpp_f2) noexcept
   {
-    (void)configure(block_size, qpp_f1, qpp_f2);
+    sig::detail::check_constructor_settings(configure(block_size, qpp_f1, qpp_f2));
   }
 
   [[nodiscard]] auto configure_lte(std::size_t lte_block_size) noexcept -> result_t<void>
@@ -244,13 +244,13 @@ public:
   explicit turbo_decoder_t(std::size_t lte_block_size) noexcept
   {
     init_trellis_tables();
-    (void)configure_lte(lte_block_size);
+    sig::detail::check_constructor_settings(configure_lte(lte_block_size));
   }
 
   turbo_decoder_t(std::size_t block_size, uint32_t qpp_f1, uint32_t qpp_f2) noexcept
   {
     init_trellis_tables();
-    (void)configure(block_size, qpp_f1, qpp_f2);
+    sig::detail::check_constructor_settings(configure(block_size, qpp_f1, qpp_f2));
   }
 
   // `batch_e::enabled` additionally allocates the interleaved working set

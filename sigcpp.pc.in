@@ -7,4 +7,5 @@ Name: sigcpp
 Description: Modern C++23 DSP, spectral, communications, and FEC library
 Version: @PROJECT_VERSION@
 Libs: -L${libdir} -lsigcpp
-Cflags: -I${includedir}
+Libs.private: -pthread
+Cflags: -I${includedir} -std=c++23

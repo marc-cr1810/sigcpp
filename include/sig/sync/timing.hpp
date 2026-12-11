@@ -96,7 +96,7 @@ public:
 
   constexpr symbol_sync_gardner_t() noexcept
   {
-    (void)configure(4.0, 0.01);
+    sig::detail::check_constructor_settings(configure(4.0, 0.01));
   }
 
   explicit constexpr symbol_sync_gardner_t(
@@ -105,7 +105,7 @@ public:
       double damping = INV_SQRT2<double>,
       double max_rate_deviation_ratio = 0.05) noexcept
   {
-    (void)configure(samples_per_symbol, loop_bw, damping, max_rate_deviation_ratio);
+    sig::detail::check_constructor_settings(configure(samples_per_symbol, loop_bw, damping, max_rate_deviation_ratio));
   }
 
   // `samples_per_symbol` is at least 2; `loop_bw` and `damping` as for
@@ -264,7 +264,7 @@ public:
 
   constexpr symbol_sync_mm_t() noexcept
   {
-    (void)configure(2.0, 0.01);
+    sig::detail::check_constructor_settings(configure(2.0, 0.01));
   }
 
   explicit constexpr symbol_sync_mm_t(
@@ -273,7 +273,7 @@ public:
       double damping = INV_SQRT2<double>,
       double max_rate_deviation_ratio = 0.05) noexcept
   {
-    (void)configure(samples_per_symbol, loop_bw, damping, max_rate_deviation_ratio);
+    sig::detail::check_constructor_settings(configure(samples_per_symbol, loop_bw, damping, max_rate_deviation_ratio));
   }
 
   // `samples_per_symbol` is at least 1.5; `loop_bw` and `damping` as for

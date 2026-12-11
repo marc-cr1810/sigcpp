@@ -346,7 +346,7 @@ public:
 
   explicit mirrored_delay_t(std::size_t length, const T& init = T{}) noexcept
   {
-    (void)configure(length, init);
+    sig::detail::check_constructor_settings(configure(length, init));
   }
 
   [[nodiscard]] auto configure(std::size_t length, const T& init = T{}) noexcept -> result_t<void>

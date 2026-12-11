@@ -31,6 +31,12 @@ namespace sig::simd::detail
 namespace
 {
 
+// Instantiating the shared scalar stages with this type keeps each target's
+// copy of them its own (see fft_dit::dit_stage).
+struct dit_local_tag
+{
+};
+
 template <class Ops>
 struct fft_dit_simd
 {
@@ -192,14 +198,15 @@ struct fft_dit_simd
         Ops::store(p + j, total);
         for (unsigned u = 1; u <= H; ++u)
         {
-          v r = x[0];
+          // Fused multiply-adds, written out: the library builds with
+          // -ffp-contract=off, so nothing is fused that the code does not ask for.
+          v r = Ops::madd(x[0], sum[1], c::COS[u - 1]);
           v q = Ops::scale(dif[1], c::SIN[u - 1]);
-          r = Ops::add(r, Ops::scale(sum[1], c::COS[u - 1]));
           for (unsigned k = 2; k <= H; ++k)
           {
             const unsigned m = (k * u) % P;
-            r = Ops::add(r, Ops::scale(sum[k], c::COS[m - 1]));
-            q = Ops::add(q, Ops::scale(dif[k], c::SIN[m - 1]));
+            r = Ops::madd(r, sum[k], c::COS[m - 1]);
+            q = Ops::madd(q, dif[k], c::SIN[m - 1]);
           }
           const v rq = Ops::template rot<Inv>(q);
           Ops::store(p + u * l + j, Ops::add(r, rq));
@@ -409,7 +416,7 @@ struct fft_dit_simd
   {
     if (sub_len % K != 0)
     {
-      sig::detail::fft_dit::dit_stage(data, tw, n, sub_len, static_cast<unsigned>(radix), inverse);
+      sig::detail::fft_dit::dit_stage<float, dit_local_tag>(data, tw, n, sub_len, static_cast<unsigned>(radix), inverse);
       return;
     }
     switch (radix)
@@ -458,7 +465,7 @@ struct fft_dit_simd
     {
       inverse ? first_vec<true, R>(in, out, first_dest, n, blocks) : first_vec<false, R>(in, out, first_dest, n, blocks);
     }
-    sig::detail::fft_dit::first_pass<R>(in, out, first_dest, n, inverse, blocks * K);
+    sig::detail::fft_dit::first_pass<R, float, uint32_t, dit_local_tag>(in, out, first_dest, n, inverse, blocks * K);
   }
 
   static auto first4_inplace(std::complex<float>* data, std::size_t n, bool inverse) noexcept -> void

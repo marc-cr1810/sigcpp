@@ -52,7 +52,7 @@ public:
       std::size_t guard_band_each_side = 6,
       std::size_t pilot_spacing = 8) noexcept
   {
-    (void)configure_standard(n_fft, cp_len, guard_band_each_side, pilot_spacing);
+    sig::detail::check_constructor_settings(configure_standard(n_fft, cp_len, guard_band_each_side, pilot_spacing));
   }
 
   [[nodiscard]] auto configure_standard(

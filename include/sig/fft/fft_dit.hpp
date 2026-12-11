@@ -51,6 +51,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "sig/core/config.hpp"
 #include "sig/core/math.hpp"
 
 namespace sig::detail::fft_dit
@@ -428,7 +429,7 @@ template <typename T>
 
 // Natural-order DFTs, in place in `x`.
 template <typename T>
-constexpr auto dft4(std::complex<T>* x, bool inverse) noexcept -> void
+SIG_ALWAYS_INLINE constexpr auto dft4(std::complex<T>* x, bool inverse) noexcept -> void
 {
   const auto a0 = add(x[0], x[2]);
   const auto a1 = sub(x[0], x[2]);
@@ -441,7 +442,7 @@ constexpr auto dft4(std::complex<T>* x, bool inverse) noexcept -> void
 }
 
 template <typename T>
-constexpr auto dft8(std::complex<T>* x, bool inverse) noexcept -> void
+SIG_ALWAYS_INLINE constexpr auto dft8(std::complex<T>* x, bool inverse) noexcept -> void
 {
   constexpr T S = static_cast<T>(0.70710678118654752440L);
   std::array<std::complex<T>, 4> e{x[0], x[2], x[4], x[6]};
@@ -470,7 +471,7 @@ constexpr auto dft8(std::complex<T>* x, bool inverse) noexcept -> void
 //
 // with rot the -i (forward) or +i (inverse) of the direction.
 template <unsigned P, typename T>
-constexpr auto dft_odd(std::complex<T>* x, bool inverse) noexcept -> void
+SIG_ALWAYS_INLINE constexpr auto dft_odd(std::complex<T>* x, bool inverse) noexcept -> void
 {
   constexpr unsigned H = (P - 1) / 2;
   using c = odd_consts<T, P>;
@@ -506,7 +507,7 @@ constexpr auto dft_odd(std::complex<T>* x, bool inverse) noexcept -> void
 // constants from the table fill_prime_consts lays out: PRIME_BLOCK outputs at
 // a time, each pass over j reading one row of the table.
 template <typename T>
-constexpr auto dft_prime(std::complex<T>* x, unsigned p, const T* c, bool inverse) noexcept -> void
+SIG_ALWAYS_INLINE constexpr auto dft_prime(std::complex<T>* x, unsigned p, const T* c, bool inverse) noexcept -> void
 {
   // Plain T, left uninitialized: std::complex would zero all of them on
   // every butterfly, which cost more than the butterfly at P = 17.
@@ -572,7 +573,7 @@ constexpr auto dft_prime(std::complex<T>* x, unsigned p, const T* c, bool invers
 }
 
 template <unsigned R, typename T>
-constexpr auto dft(std::complex<T>* x, bool inverse) noexcept -> void
+SIG_ALWAYS_INLINE constexpr auto dft(std::complex<T>* x, bool inverse) noexcept -> void
 {
   if constexpr (R == 2)
   {
@@ -596,8 +597,8 @@ constexpr auto dft(std::complex<T>* x, bool inverse) noexcept -> void
 }
 
 // Out-of-place first pass over groups [c_begin, n / R). `in` and `out` must
-// not alias.
-template <unsigned R, typename T, typename Index>
+// not alias. `Tag` only sets the linkage, as for dit_stage.
+template <unsigned R, typename T, typename Index, typename Tag = void>
 constexpr auto first_pass(
     const std::complex<T>* in,
     std::complex<T>* out,
@@ -671,7 +672,12 @@ constexpr auto first4_inplace(std::complex<T>* data, std::size_t n, bool inverse
 }
 
 // One radix-R stage at sub-length L, columns [j_begin, L) of every block.
-template <unsigned R, typename T>
+//
+// `Tag` changes nothing but the instantiation's linkage. The SIMD targets fall
+// back to these stages, each compiled with its own instruction set; passing a
+// type with internal linkage gives each target its own copy, where otherwise
+// the linker keeps one for all (tools/check_target_symbols.sh).
+template <unsigned R, typename T, typename Tag = void>
 constexpr auto dit_stage(
     std::complex<T>* data,
     const T* tw,
@@ -702,7 +708,7 @@ constexpr auto dit_stage(
 }
 
 // A prime-radix stage (is_prime_radix), columns [j_begin, L) of every block.
-template <typename T>
+template <typename T, typename Tag = void>
 constexpr auto dit_stage_prime(
     std::complex<T>* data,
     const T* tw,
@@ -733,7 +739,7 @@ constexpr auto dit_stage_prime(
   }
 }
 
-template <typename T>
+template <typename T, typename Tag = void>
 constexpr auto dit_stage(
     std::complex<T>* data,
     const T* tw,
@@ -745,31 +751,31 @@ constexpr auto dit_stage(
   switch (radix)
   {
   case 2:
-    dit_stage<2>(data, tw, n, sub_len, inverse);
+    dit_stage<2, T, Tag>(data, tw, n, sub_len, inverse);
     return;
   case 3:
-    dit_stage<3>(data, tw, n, sub_len, inverse);
+    dit_stage<3, T, Tag>(data, tw, n, sub_len, inverse);
     return;
   case 4:
-    dit_stage<4>(data, tw, n, sub_len, inverse);
+    dit_stage<4, T, Tag>(data, tw, n, sub_len, inverse);
     return;
   case 5:
-    dit_stage<5>(data, tw, n, sub_len, inverse);
+    dit_stage<5, T, Tag>(data, tw, n, sub_len, inverse);
     return;
   case 7:
-    dit_stage<7>(data, tw, n, sub_len, inverse);
+    dit_stage<7, T, Tag>(data, tw, n, sub_len, inverse);
     return;
   case 8:
-    dit_stage<8>(data, tw, n, sub_len, inverse);
+    dit_stage<8, T, Tag>(data, tw, n, sub_len, inverse);
     return;
   case 11:
-    dit_stage<11>(data, tw, n, sub_len, inverse);
+    dit_stage<11, T, Tag>(data, tw, n, sub_len, inverse);
     return;
   case 13:
-    dit_stage<13>(data, tw, n, sub_len, inverse);
+    dit_stage<13, T, Tag>(data, tw, n, sub_len, inverse);
     return;
   default:
-    dit_stage_prime(data, tw, n, sub_len, radix, inverse);
+    dit_stage_prime<T, Tag>(data, tw, n, sub_len, radix, inverse);
     return;
   }
 }

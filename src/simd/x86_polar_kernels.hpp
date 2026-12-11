@@ -15,6 +15,12 @@
 namespace sig::simd::detail
 {
 
+// Internal linkage: the AVX2 and AVX-512 targets both compile this, and with
+// external linkage the linker keeps one copy for both -- if the AVX-512 one,
+// the AVX2 target would run AVX-512 instructions.
+namespace
+{
+
 #if defined(__AVX2__)
 
 // Register 8x8 single-precision transpose: eight contiguous loads per frame,
@@ -61,5 +67,7 @@ inline auto polar_batch_interleave_avx2(
 }
 
 #endif
+
+} // namespace
 
 }  // namespace sig::simd::detail

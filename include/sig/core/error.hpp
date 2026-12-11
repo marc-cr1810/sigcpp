@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <cassert>
 #include <cstdint>
 #include <expected>
 #include <string_view>
@@ -52,6 +53,34 @@ enum class error_e : uint8_t
 
 template <typename T>
 using result_t = std::expected<T, error_e>;
+
+namespace detail
+{
+
+// Never defined as constexpr: calling it is what makes a rejected setting a
+// compile error in constant evaluation, under a name that says why.
+inline auto constructor_settings_rejected_use_sig_create() noexcept -> void
+{
+}
+
+// A constructor that takes settings cannot return configure()'s error, so it
+// passes it here to make the failure visible where it can: in a constexpr or
+// constinit object the settings stop compilation, and in a build with
+// assertions (no NDEBUG) they assert. A release build keeps the object, which
+// then reports itself invalid. sig::create returns the error instead.
+constexpr auto check_constructor_settings(const result_t<void>& res) noexcept -> void
+{
+  if (!res)
+  {
+    if consteval
+    {
+      constructor_settings_rejected_use_sig_create();
+    }
+    assert(false && "sig: a constructor was given settings its configure() rejected; use sig::create to get the error");
+  }
+}
+
+} // namespace detail
 
 } // namespace sig
 

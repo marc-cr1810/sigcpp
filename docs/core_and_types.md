@@ -45,7 +45,7 @@ fir->process(in, out);
 auto dec = sig::create<&sig::turbo_decoder_t::configure_lte>(6144, sig::batch_e::enabled);
 ```
 
-It works for every block with a `configure` returning `result_t<void>`, except `channel_t`, which cannot be moved. Use it wherever settings come from outside the program; the constructors remain for `constexpr` and static use.
+It works for every block with a `configure` returning `result_t<void>`, except `channel_t`, which cannot be moved. Use it wherever settings come from outside the program; the constructors remain for `constexpr` and static use. A constructor given settings its `configure()` rejects stops compilation in a `constexpr` object and asserts in a build with assertions; in a release build the block reports `valid() == false`.
 
 ### Named settings instead of booleans
 

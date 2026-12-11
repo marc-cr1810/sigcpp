@@ -46,7 +46,7 @@ public:
       std::size_t taps_per_arm = 16,
       double stopband_atten_db = 80.0) noexcept
   {
-    (void)configure(interp_l, decim_m, taps_per_arm, stopband_atten_db);
+    sig::detail::check_constructor_settings(configure(interp_l, decim_m, taps_per_arm, stopband_atten_db));
   }
 
   polyphase_resampler_t(
@@ -55,7 +55,7 @@ public:
       std::span<const TapT> prototype_taps,
       tap_gain_e gain = tap_gain_e::unity) noexcept
   {
-    (void)configure(interp_l, decim_m, prototype_taps, gain);
+    sig::detail::check_constructor_settings(configure(interp_l, decim_m, prototype_taps, gain));
   }
 
   [[nodiscard]] auto configure(
@@ -337,7 +337,7 @@ public:
 
   explicit halfband_interpolator_t(std::size_t half_taps, double stopband_atten_db = 80.0) noexcept
   {
-    (void)configure(half_taps, stopband_atten_db);
+    sig::detail::check_constructor_settings(configure(half_taps, stopband_atten_db));
   }
 
   // `half_taps` is the number of non-zero taps in the working arm, and must be
@@ -548,7 +548,7 @@ public:
       std::size_t num_arms = 64,
       double stopband_atten_db = 80.0) noexcept
   {
-    (void)configure(rate, taps_per_arm, num_arms, stopband_atten_db);
+    sig::detail::check_constructor_settings(configure(rate, taps_per_arm, num_arms, stopband_atten_db));
   }
 
   [[nodiscard]] auto configure(

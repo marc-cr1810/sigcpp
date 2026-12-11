@@ -35,7 +35,7 @@ public:
 
   explicit hilbert_t(std::size_t n) noexcept
   {
-    (void)configure(n);
+    sig::detail::check_constructor_settings(configure(n));
   }
 
   [[nodiscard]] auto configure(std::size_t n) noexcept -> result_t<void>

@@ -10,6 +10,14 @@
 #include "sig/core/config.hpp"
 #include "sig/core/math.hpp"
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define SIG_FFT_SMALL_SSE2 1
+#elif defined(__aarch64__) && !defined(_MSC_VER)
+#include <arm_neon.h>
+#define SIG_FFT_SMALL_NEON_F64 1
+#endif
+
 // Straight-line kernels for short transforms.
 //
 // Below a few dozen points the staged algorithms spend more on their own
@@ -164,6 +172,106 @@ struct scalar_ops
     return {a.r * wr - a.i * wi, a.i * wr + a.r * wi};
   }
 };
+
+// Double precision, one complex per 128-bit register. Double-precision plans run
+// these in the caller's translation unit, not through dispatch, so they use
+// only what every x86-64 and AArch64 CPU has: SSE2, or NEON. Without them the
+// compiler is left to pair the scalar operations itself, which it does unevenly.
+#if defined(SIG_FFT_SMALL_SSE2)
+struct sse2_f64_ops
+{
+  using T = double;
+  using c = __m128d; // (re, im)
+
+  SIG_ALWAYS_INLINE static auto load(const std::complex<T>* p) noexcept -> c
+  {
+    return _mm_loadu_pd(reinterpret_cast<const double*>(p));
+  }
+  SIG_ALWAYS_INLINE static auto store(std::complex<T>* p, c v) noexcept -> void
+  {
+    _mm_storeu_pd(reinterpret_cast<double*>(p), v);
+  }
+  SIG_ALWAYS_INLINE static auto add(c a, c b) noexcept -> c
+  {
+    return _mm_add_pd(a, b);
+  }
+  SIG_ALWAYS_INLINE static auto sub(c a, c b) noexcept -> c
+  {
+    return _mm_sub_pd(a, b);
+  }
+  SIG_ALWAYS_INLINE static auto neg(c a) noexcept -> c
+  {
+    return _mm_xor_pd(a, _mm_set1_pd(-0.0));
+  }
+  SIG_ALWAYS_INLINE static auto scale(c a, T s) noexcept -> c
+  {
+    return _mm_mul_pd(a, _mm_set1_pd(s));
+  }
+  SIG_ALWAYS_INLINE static auto mul_add(c a, T s, c acc) noexcept -> c
+  {
+    return _mm_add_pd(acc, _mm_mul_pd(a, _mm_set1_pd(s)));
+  }
+  // -i a = (a.i, -a.r)
+  SIG_ALWAYS_INLINE static auto rot(c a) noexcept -> c
+  {
+    return _mm_xor_pd(_mm_shuffle_pd(a, a, 1), _mm_set_pd(-0.0, 0.0));
+  }
+  // a (wr + i wi) = a wr + (a.i, a.r) (-wi, wi)
+  SIG_ALWAYS_INLINE static auto mul(c a, T wr, T wi) noexcept -> c
+  {
+    return _mm_add_pd(_mm_mul_pd(a, _mm_set1_pd(wr)), _mm_mul_pd(_mm_shuffle_pd(a, a, 1), _mm_set_pd(wi, -wi)));
+  }
+};
+using f64_ops = sse2_f64_ops;
+#elif defined(SIG_FFT_SMALL_NEON_F64)
+struct neon_f64_ops
+{
+  using T = double;
+  using c = float64x2_t; // (re, im)
+
+  SIG_ALWAYS_INLINE static auto load(const std::complex<T>* p) noexcept -> c
+  {
+    return vld1q_f64(reinterpret_cast<const double*>(p));
+  }
+  SIG_ALWAYS_INLINE static auto store(std::complex<T>* p, c v) noexcept -> void
+  {
+    vst1q_f64(reinterpret_cast<double*>(p), v);
+  }
+  SIG_ALWAYS_INLINE static auto add(c a, c b) noexcept -> c
+  {
+    return vaddq_f64(a, b);
+  }
+  SIG_ALWAYS_INLINE static auto sub(c a, c b) noexcept -> c
+  {
+    return vsubq_f64(a, b);
+  }
+  SIG_ALWAYS_INLINE static auto neg(c a) noexcept -> c
+  {
+    return vnegq_f64(a);
+  }
+  SIG_ALWAYS_INLINE static auto scale(c a, T s) noexcept -> c
+  {
+    return vmulq_n_f64(a, s);
+  }
+  SIG_ALWAYS_INLINE static auto mul_add(c a, T s, c acc) noexcept -> c
+  {
+    return vaddq_f64(acc, vmulq_n_f64(a, s));
+  }
+  // -i a = (a.i, -a.r)
+  SIG_ALWAYS_INLINE static auto rot(c a) noexcept -> c
+  {
+    return vmulq_f64(vextq_f64(a, a, 1), c{1.0, -1.0});
+  }
+  // a (wr + i wi) = a wr + (a.i, a.r) (-wi, wi)
+  SIG_ALWAYS_INLINE static auto mul(c a, T wr, T wi) noexcept -> c
+  {
+    return vaddq_f64(vmulq_n_f64(a, wr), vmulq_f64(vextq_f64(a, a, 1), c{-wi, wi}));
+  }
+};
+using f64_ops = neon_f64_ops;
+#else
+using f64_ops = scalar_ops<double>;
+#endif
 
 // The forward DFT of N points, generated for the operations `O`.
 template <class O>

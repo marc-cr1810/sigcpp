@@ -136,6 +136,10 @@ auto get_neon64_table() noexcept -> const target_table_t&;
 
 // Shared scalar reference primitives: used directly by target_scalar.cpp (the
 // differential oracle) and for non-multiple-of-vector-width tail elements.
+// Internal linkage, since every per-ISA target compiles them with its own
+// instruction set (tools/check_target_symbols.sh).
+namespace
+{
 namespace scalar
 {
 
@@ -469,5 +473,6 @@ SIG_ALWAYS_INLINE auto turbo_lte_siso_scalar(
 }
 
 } // namespace scalar
+} // namespace
 
 } // namespace sig::simd::detail

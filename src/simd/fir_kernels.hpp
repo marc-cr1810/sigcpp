@@ -9,6 +9,11 @@
 namespace sig::simd::detail
 {
 
+// Internal linkage: every per-ISA target compiles this with its own
+// instruction set (tools/check_target_symbols.sh).
+namespace
+{
+
 // Block FIR: `count` outputs, output j being the dot of `taps` against the
 // window starting at `in + j * stride`.
 //
@@ -159,5 +164,7 @@ inline auto fir_block_f32_generic(
     out[j * out_stride] = a;
   }
 }
+
+} // namespace
 
 }  // namespace sig::simd::detail

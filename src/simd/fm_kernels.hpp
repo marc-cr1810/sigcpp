@@ -13,6 +13,11 @@
 namespace sig::simd::detail
 {
 
+// Internal linkage: every per-ISA target compiles this with its own
+// instruction set (tools/check_target_symbols.sh).
+namespace
+{
+
 // FM discriminator: out[k] = gain * arg(in[k] * conj(in[k - 1])), with
 // in[-1] = `prev`.
 //
@@ -117,5 +122,7 @@ inline auto fm_modulate_generic(const float* __restrict in, float scale, uint32_
   }
   phase_inout = p;
 }
+
+} // namespace
 
 } // namespace sig::simd::detail

@@ -10,6 +10,11 @@
 namespace sig::simd::detail
 {
 
+// Internal linkage: every per-ISA target compiles this with its own
+// instruction set (tools/check_target_symbols.sh).
+namespace
+{
+
 // Arbitrary-ratio resampler output block.
 //
 // The resampler used to call the dispatched `dot_product` once or twice per
@@ -221,5 +226,7 @@ inline auto resamp_arb_block_f32_generic(
     resamp_arb_block_f32_impl<false>(in, bank_rev, diff_rev, pos, arm, frac, count, taps, out);
   }
 }
+
+} // namespace
 
 }  // namespace sig::simd::detail

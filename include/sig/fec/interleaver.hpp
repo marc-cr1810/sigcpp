@@ -89,7 +89,7 @@ public:
 
   constexpr block_interleaver_t(std::size_t rows, std::size_t cols) noexcept
   {
-    (void)configure(rows, cols);
+    sig::detail::check_constructor_settings(configure(rows, cols));
   }
 
   constexpr auto configure(std::size_t rows, std::size_t cols) noexcept -> result_t<void>
@@ -204,7 +204,7 @@ public:
 
   convolutional_interleaver_t(std::size_t branches, std::size_t slope, interleave_dir_e dir = interleave_dir_e::interleave) noexcept
   {
-    (void)configure(branches, slope, dir);
+    sig::detail::check_constructor_settings(configure(branches, slope, dir));
   }
 
   [[nodiscard]] auto configure(std::size_t branches, std::size_t slope, interleave_dir_e dir = interleave_dir_e::interleave) noexcept -> result_t<void>
@@ -433,12 +433,12 @@ public:
 
   explicit qpp_interleaver_t(std::size_t lte_block_size) noexcept
   {
-    (void)configure_lte(lte_block_size);
+    sig::detail::check_constructor_settings(configure_lte(lte_block_size));
   }
 
   qpp_interleaver_t(std::size_t block_size, uint32_t f1, uint32_t f2) noexcept
   {
-    (void)configure(block_size, f1, f2);
+    sig::detail::check_constructor_settings(configure(block_size, f1, f2));
   }
 
   [[nodiscard]] auto configure_lte(std::size_t lte_block_size) noexcept -> result_t<void>

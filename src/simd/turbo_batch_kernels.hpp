@@ -23,8 +23,16 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <type_traits>
 
 namespace sig::simd::detail
+{
+
+// Internal linkage: every per-ISA translation unit compiles these with its own
+// instruction set, and with external linkage the linker would keep one copy of
+// each template for all of them -- possibly the scalar target's.
+namespace
 {
 
 // Widest batch a single kernel invocation accepts.
@@ -44,40 +52,209 @@ inline constexpr std::array<float, TURBO_STATES> TURBO_BWD_PAR{1.0f, 1.0f, -1.0f
 
 inline constexpr float TURBO_NEG_INF = -1.0e9f;
 
-template <bool Exact>
-[[nodiscard]] SIG_ALWAYS_INLINE auto turbo_max_star(float a, float b) noexcept -> float
+// One frame per lane, held in `turbo_lanes_t<Batch>`: either a vector type of
+// exactly `Batch` floats, so each lane loop below is a few whole-register
+// operations whatever the compiler's loop vectorizer decides, or an array the
+// same operations loop over.
+//
+//   Clang: always the vector type. Written as plain loops, Clang left much of
+//          this kernel scalar (batch decoding 2.3x slower than GCC); it splits
+//          a vector wider than the target's registers cleanly.
+//   GCC:   the vector type when it fits the target's registers (8 lanes from
+//          AVX, 16 from AVX-512), otherwise the array. GCC vectorizes the loops
+//          well, but lowers an over-wide vector type poorly (3x slower on SSE).
+//   other: the array.
+//
+// SIG_TURBO_PORTABLE_LANES forces the array everywhere, to test that path.
+template <std::size_t Batch>
+struct turbo_lanes_array_t
 {
-  const float hi = a > b ? a : b;
-  if constexpr (!Exact)
+  std::array<float, Batch> v;
+
+  SIG_ALWAYS_INLINE auto operator[](std::size_t i) noexcept -> float& { return v[i]; }
+  SIG_ALWAYS_INLINE auto operator[](std::size_t i) const noexcept -> float { return v[i]; }
+
+  template <typename F>
+  SIG_ALWAYS_INLINE static auto map(F f) noexcept -> turbo_lanes_array_t
   {
-    return hi;
+    turbo_lanes_array_t r{};
+    for (std::size_t i = 0; i < Batch; ++i)
+    {
+      r.v[i] = f(i);
+    }
+    return r;
+  }
+  SIG_ALWAYS_INLINE friend auto operator+(turbo_lanes_array_t a, turbo_lanes_array_t b) noexcept -> turbo_lanes_array_t
+  {
+    return map([&](std::size_t i) { return a.v[i] + b.v[i]; });
+  }
+  SIG_ALWAYS_INLINE friend auto operator-(turbo_lanes_array_t a, turbo_lanes_array_t b) noexcept -> turbo_lanes_array_t
+  {
+    return map([&](std::size_t i) { return a.v[i] - b.v[i]; });
+  }
+  SIG_ALWAYS_INLINE friend auto operator+(turbo_lanes_array_t a, float b) noexcept -> turbo_lanes_array_t
+  {
+    return map([&](std::size_t i) { return a.v[i] + b; });
+  }
+  SIG_ALWAYS_INLINE friend auto operator*(float a, turbo_lanes_array_t b) noexcept -> turbo_lanes_array_t
+  {
+    return map([&](std::size_t i) { return a * b.v[i]; });
+  }
+  SIG_ALWAYS_INLINE friend auto operator*(turbo_lanes_array_t a, float b) noexcept -> turbo_lanes_array_t
+  {
+    return map([&](std::size_t i) { return a.v[i] * b; });
+  }
+  SIG_ALWAYS_INLINE auto operator-=(turbo_lanes_array_t b) noexcept -> turbo_lanes_array_t&
+  {
+    *this = *this - b;
+    return *this;
+  }
+};
+
+#if defined(__GNUC__) && !defined(SIG_TURBO_PORTABLE_LANES)
+template <std::size_t Batch>
+struct turbo_lanes_vector_of
+{
+  typedef float type __attribute__((vector_size(Batch * sizeof(float)))); // NOLINT(modernize-use-using): attribute
+};
+
+// Widest lane vector, in bytes, to use the vector type for.
+#if defined(__clang__)
+inline constexpr std::size_t TURBO_LANES_MAX_BYTES = 64;
+#elif defined(__AVX512F__)
+inline constexpr std::size_t TURBO_LANES_MAX_BYTES = 64;
+#elif defined(__AVX__)
+inline constexpr std::size_t TURBO_LANES_MAX_BYTES = 32;
+#else
+inline constexpr std::size_t TURBO_LANES_MAX_BYTES = 16;
+#endif
+
+// The helpers pass vectors wider than the baseline ISA by value, which GCC and
+// Clang note (-Wpsabi) as an ABI change in the SSE and scalar targets. Every
+// helper is always inlined into the kernel, so no such call exists; the
+// library's build turns the note off (GCC reports it at the end of the
+// translation unit, out of reach of a diagnostic pragma).
+template <std::size_t Batch>
+using turbo_lanes_t = std::conditional_t<(Batch * sizeof(float) <= TURBO_LANES_MAX_BYTES),
+                                         typename turbo_lanes_vector_of<Batch>::type,
+                                         turbo_lanes_array_t<Batch>>;
+#else
+template <std::size_t Batch>
+using turbo_lanes_t = turbo_lanes_array_t<Batch>;
+#endif
+
+template <typename V>
+SIG_ALWAYS_INLINE auto turbo_lanes_max(V a, V b) noexcept -> V
+{
+  if constexpr (requires { a.v; })
+  {
+    return V::map([&](std::size_t i) { return a.v[i] > b.v[i] ? a.v[i] : b.v[i]; });
   }
   else
   {
-    const float lo = a > b ? b : a;
-    return hi + std::log1p(std::exp(lo - hi));
+    return a > b ? a : b;
   }
 }
 
-// Subtract state 0 from every state, in place, to keep the recursion bounded.
-// Descending `s` lets state 0 be its own last reader, so no copy is needed.
-//
-// Every lane loop below carries `#pragma omp simd` (enabled by `-fopenmp-simd`,
-// a vectorization directive only -- no OpenMP runtime, nothing linked). Without
-// it GCC rules these fixed eight-iteration loops "not profitable", scalarizes
-// the small local arrays and reassembles vectors element by element, which is
-// slower than the single-frame kernel it is meant to beat.
-template <std::size_t Batch>
-SIG_ALWAYS_INLINE auto turbo_batch_normalize(float* m) noexcept -> void
+template <typename V>
+SIG_ALWAYS_INLINE auto turbo_lanes_min(V a, V b) noexcept -> V
 {
-  for (std::size_t s = TURBO_STATES; s-- > 0;)
+  if constexpr (requires { a.v; })
   {
-    float* row = m + s * Batch;
-    #pragma omp simd
-    for (std::size_t b = 0; b < Batch; ++b)
+    return V::map([&](std::size_t i) { return a.v[i] > b.v[i] ? b.v[i] : a.v[i]; });
+  }
+  else
+  {
+    return a > b ? b : a;
+  }
+}
+
+template <typename V>
+SIG_ALWAYS_INLINE auto turbo_lanes_load(const float* p) noexcept -> V
+{
+  V v;
+  std::memcpy(&v, p, sizeof(V));
+  return v;
+}
+
+template <typename V>
+SIG_ALWAYS_INLINE auto turbo_lanes_store(float* p, const V& v) noexcept -> void
+{
+  std::memcpy(p, &v, sizeof(V));
+}
+
+template <typename V>
+SIG_ALWAYS_INLINE auto turbo_lanes_splat(float x) noexcept -> V
+{
+  return V{} + x;
+}
+
+template <bool Exact, std::size_t Batch>
+SIG_ALWAYS_INLINE auto turbo_lanes_max_star(turbo_lanes_t<Batch> a, turbo_lanes_t<Batch> b) noexcept
+    -> turbo_lanes_t<Batch>
+{
+  auto hi = turbo_lanes_max(a, b);
+  if constexpr (Exact)
+  {
+    const auto lo = turbo_lanes_min(a, b);
+    for (std::size_t i = 0; i < Batch; ++i)
     {
-      row[b] -= m[b];
+      hi[i] += std::log1p(std::exp(lo[i] - hi[i]));
     }
+  }
+  return hi;
+}
+
+template <std::size_t Batch>
+using turbo_lane_states_t = std::array<turbo_lanes_t<Batch>, TURBO_STATES>;
+
+// Subtract state 0 from every state to keep the recursion bounded.
+template <std::size_t Batch>
+SIG_ALWAYS_INLINE auto turbo_lanes_normalize(turbo_lane_states_t<Batch>& m) noexcept -> void
+{
+  const auto base = m[0];
+  for (auto& row : m)
+  {
+    row -= base;
+  }
+}
+
+// One trellis step: `next[s] = max*(cur[from0[s]] + g, cur[from1[s]] - g)` with
+// `g = hs + parity[s] * hp`, then normalized.
+template <bool Exact, std::size_t Batch>
+SIG_ALWAYS_INLINE auto turbo_lanes_step(
+    turbo_lanes_t<Batch> hs,
+    turbo_lanes_t<Batch> hp,
+    const std::array<uint8_t, TURBO_STATES>& from0,
+    const std::array<uint8_t, TURBO_STATES>& from1,
+    const std::array<float, TURBO_STATES>& parity,
+    const turbo_lane_states_t<Batch>& cur) noexcept -> turbo_lane_states_t<Batch>
+{
+  turbo_lane_states_t<Batch> next;
+  for (std::size_t s = 0; s < TURBO_STATES; ++s)
+  {
+    const auto g = hs + parity[s] * hp;
+    next[s] = turbo_lanes_max_star<Exact, Batch>(cur[from0[s]] + g, cur[from1[s]] - g);
+  }
+  turbo_lanes_normalize<Batch>(next);
+  return next;
+}
+
+template <std::size_t Batch>
+SIG_ALWAYS_INLINE auto turbo_lanes_initial() noexcept -> turbo_lane_states_t<Batch>
+{
+  turbo_lane_states_t<Batch> m;
+  m.fill(turbo_lanes_splat<turbo_lanes_t<Batch>>(TURBO_NEG_INF));
+  m[0] = turbo_lanes_splat<turbo_lanes_t<Batch>>(0.0f);
+  return m;
+}
+
+template <std::size_t Batch>
+SIG_ALWAYS_INLINE auto turbo_lanes_store_states(float* p, const turbo_lane_states_t<Batch>& m) noexcept -> void
+{
+  for (std::size_t s = 0; s < TURBO_STATES; ++s)
+  {
+    turbo_lanes_store(p + s * Batch, m[s]);
   }
 }
 
@@ -93,184 +270,70 @@ inline auto turbo_lte_siso_batch_impl(
     float* __restrict ext_out,
     float* __restrict app_out) noexcept -> void
 {
+  using lanes = turbo_lanes_t<Batch>;
+  using states = turbo_lane_states_t<Batch>;
   constexpr std::size_t SB = TURBO_STATES * Batch;
 
-  // Both recursions run entirely in local double buffers. Reading the previous
-  // step straight out of `alpha_scratch` would leave the compiler unable to
-  // prove the next step does not overlap it, and it then emits the lane loops
-  // scalar -- the whole point of this layout is that they are one vector op.
-  alignas(64) float a_store[2 * SB];
-  alignas(64) float b_store[2 * SB];
-  alignas(64) float b0v[SB];
-  alignas(64) float b1v[SB];
-  alignas(64) float hs[Batch];
-  alignas(64) float hp[Batch];
-  alignas(64) float l_in[Batch];
-  alignas(64) float m0[Batch];
-  alignas(64) float m1[Batch];
-
-  float* acur = a_store;
-  float* anext = a_store + SB;
-
-  // ---- Forward recursion, every step mirrored out for the backward sweep ----
-  for (std::size_t s = 0; s < TURBO_STATES; ++s)
-  {
-    const float init = (s == 0) ? 0.0f : TURBO_NEG_INF;
-    #pragma omp simd
-    for (std::size_t b = 0; b < Batch; ++b)
-    {
-      acur[s * Batch + b] = init;
-    }
-  }
-  std::copy_n(acur, SB, alpha_scratch);
-
+  // ---- Forward recursion, every step stored for the backward sweep ----------
+  states alpha = turbo_lanes_initial<Batch>();
+  turbo_lanes_store_states<Batch>(alpha_scratch, alpha);
   for (std::size_t i = 0; i < k; ++i)
   {
-    const float* sys_i = sys + i * Batch;
-    const float* apr_i = apriori + i * Batch;
-    const float* par_i = par + i * Batch;
-    #pragma omp simd
-    for (std::size_t b = 0; b < Batch; ++b)
-    {
-      hs[b] = 0.5f * (sys_i[b] + apr_i[b]);
-      hp[b] = 0.5f * par_i[b];
-    }
-
-    for (std::size_t s = 0; s < TURBO_STATES; ++s)
-    {
-      const float* p0 = acur + static_cast<std::size_t>(TURBO_PRE0[s]) * Batch;
-      const float* p1 = acur + static_cast<std::size_t>(TURBO_PRE1[s]) * Batch;
-      const float fs = TURBO_FWD_PAR[s];
-      float* out = anext + s * Batch;
-      #pragma omp simd
-      for (std::size_t b = 0; b < Batch; ++b)
-      {
-        const float g = hs[b] + fs * hp[b];
-        out[b] = turbo_max_star<Exact>(p0[b] + g, p1[b] - g);
-      }
-    }
-    turbo_batch_normalize<Batch>(anext);
-    std::copy_n(anext, SB, alpha_scratch + (i + 1) * SB);
-    std::swap(acur, anext);
+    const auto hs = 0.5f * (turbo_lanes_load<lanes>(sys + i * Batch) + turbo_lanes_load<lanes>(apriori + i * Batch));
+    const auto hp = 0.5f * turbo_lanes_load<lanes>(par + i * Batch);
+    alpha = turbo_lanes_step<Exact, Batch>(hs, hp, TURBO_PRE0, TURBO_PRE1, TURBO_FWD_PAR, alpha);
+    turbo_lanes_store_states<Batch>(alpha_scratch + (i + 1) * SB, alpha);
   }
 
   // ---- Backward recursion ---------------------------------------------------
-  float* beta = b_store;
-  float* beta_next = b_store + SB;
-
-  for (std::size_t s = 0; s < TURBO_STATES; ++s)
-  {
-    const float init = (s == 0) ? 0.0f : TURBO_NEG_INF;
-    #pragma omp simd
-    for (std::size_t b = 0; b < Batch; ++b)
-    {
-      beta[s * Batch + b] = init;
-    }
-  }
+  states beta = turbo_lanes_initial<Batch>();
 
   // Three tail steps terminate the trellis before the data sweep begins.
   for (std::size_t t = 3; t-- > 0;)
   {
-    const float* ts = tail6 + (2 * t) * Batch;
-    const float* tp = tail6 + (2 * t + 1) * Batch;
-    #pragma omp simd
-    for (std::size_t b = 0; b < Batch; ++b)
-    {
-      hs[b] = 0.5f * ts[b];
-      hp[b] = 0.5f * tp[b];
-    }
-    for (std::size_t s = 0; s < TURBO_STATES; ++s)
-    {
-      const float* n0 = beta + static_cast<std::size_t>(TURBO_NXT0[s]) * Batch;
-      const float* n1 = beta + static_cast<std::size_t>(TURBO_NXT1[s]) * Batch;
-      const float bs = TURBO_BWD_PAR[s];
-      float* out = beta_next + s * Batch;
-      #pragma omp simd
-      for (std::size_t b = 0; b < Batch; ++b)
-      {
-        const float bg = hs[b] + bs * hp[b];
-        out[b] = turbo_max_star<Exact>(n0[b] + bg, n1[b] - bg);
-      }
-    }
-    turbo_batch_normalize<Batch>(beta_next);
-    std::swap(beta, beta_next);
+    const auto hs = 0.5f * turbo_lanes_load<lanes>(tail6 + (2 * t) * Batch);
+    const auto hp = 0.5f * turbo_lanes_load<lanes>(tail6 + (2 * t + 1) * Batch);
+    beta = turbo_lanes_step<Exact, Batch>(hs, hp, TURBO_NXT0, TURBO_NXT1, TURBO_BWD_PAR, beta);
   }
 
+  const auto ext_lo = turbo_lanes_splat<lanes>(-24.0f);
+  const auto ext_hi = turbo_lanes_splat<lanes>(24.0f);
   for (std::size_t ii = k; ii-- > 0;)
   {
     const float* cur_a = alpha_scratch + ii * SB;
-    const float* sys_i = sys + ii * Batch;
-    const float* apr_i = apriori + ii * Batch;
-    const float* par_i = par + ii * Batch;
+    const auto l_in = turbo_lanes_load<lanes>(sys + ii * Batch) + turbo_lanes_load<lanes>(apriori + ii * Batch);
+    const auto hs = 0.5f * l_in;
+    const auto hp = 0.5f * turbo_lanes_load<lanes>(par + ii * Batch);
 
-    #pragma omp simd
-    for (std::size_t b = 0; b < Batch; ++b)
-    {
-      l_in[b] = sys_i[b] + apr_i[b];
-      hs[b] = 0.5f * l_in[b];
-      hp[b] = 0.5f * par_i[b];
-    }
-
+    states b0;
+    states b1;
     for (std::size_t s = 0; s < TURBO_STATES; ++s)
     {
-      const float* n0 = beta + static_cast<std::size_t>(TURBO_NXT0[s]) * Batch;
-      const float* n1 = beta + static_cast<std::size_t>(TURBO_NXT1[s]) * Batch;
-      const float bs = TURBO_BWD_PAR[s];
-      float* o0 = b0v + s * Batch;
-      float* o1 = b1v + s * Batch;
-      #pragma omp simd
-      for (std::size_t b = 0; b < Batch; ++b)
-      {
-        const float bg = hs[b] + bs * hp[b];
-        o0[b] = n0[b] + bg;
-        o1[b] = n1[b] - bg;
-      }
+      const auto bg = hs + TURBO_BWD_PAR[s] * hp;
+      b0[s] = beta[TURBO_NXT0[s]] + bg;
+      b1[s] = beta[TURBO_NXT1[s]] - bg;
     }
 
-    // Per-frame APP: what was a horizontal max* over the state lanes is now a
-    // vertical one over the eight state rows, so each lane keeps its own frame.
-    #pragma omp simd
-    for (std::size_t b = 0; b < Batch; ++b)
-    {
-      m0[b] = cur_a[b] + b0v[b];
-      m1[b] = cur_a[b] + b1v[b];
-    }
+    // Per-frame APP: a max* over the eight state rows, each lane its own frame.
+    const auto a0 = turbo_lanes_load<lanes>(cur_a);
+    auto m0 = a0 + b0[0];
+    auto m1 = a0 + b1[0];
     for (std::size_t s = 1; s < TURBO_STATES; ++s)
     {
-      const float* a_s = cur_a + s * Batch;
-      const float* c0 = b0v + s * Batch;
-      const float* c1 = b1v + s * Batch;
-      #pragma omp simd
-      for (std::size_t b = 0; b < Batch; ++b)
-      {
-        m0[b] = turbo_max_star<Exact>(m0[b], a_s[b] + c0[b]);
-        m1[b] = turbo_max_star<Exact>(m1[b], a_s[b] + c1[b]);
-      }
+      const auto a_s = turbo_lanes_load<lanes>(cur_a + s * Batch);
+      m0 = turbo_lanes_max_star<Exact, Batch>(m0, a_s + b0[s]);
+      m1 = turbo_lanes_max_star<Exact, Batch>(m1, a_s + b1[s]);
     }
 
-    float* ext_i = ext_out + ii * Batch;
-    float* app_i = app_out + ii * Batch;
-    #pragma omp simd
-    for (std::size_t b = 0; b < Batch; ++b)
-    {
-      const float app = m0[b] - m1[b];
-      app_i[b] = app;
-      ext_i[b] = std::clamp((app - l_in[b]) * ext_scale, -24.0f, 24.0f);
-    }
+    const auto app = m0 - m1;
+    turbo_lanes_store(app_out + ii * Batch, app);
+    turbo_lanes_store(ext_out + ii * Batch, turbo_lanes_min(turbo_lanes_max((app - l_in) * ext_scale, ext_lo), ext_hi));
 
     for (std::size_t s = 0; s < TURBO_STATES; ++s)
     {
-      const float* c0 = b0v + s * Batch;
-      const float* c1 = b1v + s * Batch;
-      float* out = beta_next + s * Batch;
-      #pragma omp simd
-      for (std::size_t b = 0; b < Batch; ++b)
-      {
-        out[b] = turbo_max_star<Exact>(c0[b], c1[b]);
-      }
+      beta[s] = turbo_lanes_max_star<Exact, Batch>(b0[s], b1[s]);
     }
-    turbo_batch_normalize<Batch>(beta_next);
-    std::swap(beta, beta_next);
+    turbo_lanes_normalize<Batch>(beta);
   }
 }
 
@@ -313,5 +376,7 @@ inline auto turbo_lte_siso_batch_generic(
     }
   }
 }
+
+} // namespace
 
 }  // namespace sig::simd::detail

@@ -46,7 +46,7 @@ public:
 
   explicit qc_ldpc_code_t(wlan_ldpc_rate_e preset) noexcept
   {
-    (void)configure_ieee80211_n648(preset);
+    sig::detail::check_constructor_settings(configure_ieee80211_n648(preset));
   }
 
   qc_ldpc_code_t(
@@ -55,7 +55,7 @@ public:
       std::size_t expansion_z,
       std::span<const int16_t> base_shifts) noexcept
   {
-    (void)configure(base_rows, base_cols, expansion_z, base_shifts);
+    sig::detail::check_constructor_settings(configure(base_rows, base_cols, expansion_z, base_shifts));
   }
 
   [[nodiscard]] auto configure_ieee80211_n648(wlan_ldpc_rate_e rate) noexcept -> result_t<void>
@@ -599,7 +599,7 @@ public:
 
   explicit ldpc_decoder_t(const qc_ldpc_code_t& code) noexcept
   {
-    (void)configure(code);
+    sig::detail::check_constructor_settings(configure(code));
   }
 
   // `batch_e::enabled` additionally allocates the interleaved working set

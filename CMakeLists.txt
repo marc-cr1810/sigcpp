@@ -365,6 +365,12 @@ foreach(target ${SIGCPP_WARNING_TARGETS})
     target_compile_options(${target} PRIVATE /W4)
   else()
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    # Fuse a * b + c into one FMA only where the code asks for it (the SIMD
+    # kernels use FMA intrinsics). GCC already does this in ISO mode, but Clang
+    # contracts on its own wherever the target has FMA, which changes rounding
+    # between compilers and between ISAs of one build, and breaks the kernels
+    # that promise bit-identical results to their scalar steps.
+    target_compile_options(${target} PRIVATE -ffp-contract=off)
   endif()
 endforeach()
 
@@ -373,6 +379,10 @@ endforeach()
 # missing one a build error rather than a warning.
 if(NOT MSVC)
   target_compile_options(sigcpp PRIVATE -Werror=missing-field-initializers)
+  # The batched turbo kernel passes AVX-wide lane vectors between always-inlined
+  # helpers inside the scalar and SSE targets; GCC notes the ABI such a call
+  # would have, though none is ever made (src/simd/turbo_batch_kernels.hpp).
+  target_compile_options(sigcpp PRIVATE -Wno-psabi)
 endif()
 
 if(SIGCPP_INSTALL)
@@ -396,10 +406,17 @@ if(SIGCPP_INSTALL)
     INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/sigcpp
   )
 
+  # Before 1.0 a minor release may break source compatibility, so a request
+  # for 0.2 must not be satisfied by 0.3 (docs/stability.md).
+  if(PROJECT_VERSION_MAJOR EQUAL 0)
+    set(SIGCPP_COMPATIBILITY SameMinorVersion)
+  else()
+    set(SIGCPP_COMPATIBILITY SameMajorVersion)
+  endif()
   write_basic_package_version_file(
     "${CMAKE_CURRENT_BINARY_DIR}/sigcppConfigVersion.cmake"
     VERSION       ${PROJECT_VERSION}
-    COMPATIBILITY SameMajorVersion
+    COMPATIBILITY ${SIGCPP_COMPATIBILITY}
   )
 
   configure_file(

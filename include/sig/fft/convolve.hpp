@@ -38,7 +38,7 @@ public:
 
   explicit fast_convolver_t(std::span<const SampleT> taps, std::size_t fft_len = 0) noexcept
   {
-    (void)configure(taps, fft_len);
+    sig::detail::check_constructor_settings(configure(taps, fft_len));
   }
 
   [[nodiscard]] auto configure(std::span<const SampleT> taps, std::size_t fft_len = 0) noexcept -> result_t<void>

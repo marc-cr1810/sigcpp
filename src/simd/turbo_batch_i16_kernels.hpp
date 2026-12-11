@@ -44,6 +44,12 @@
 namespace sig::simd::detail
 {
 
+// Internal linkage: every per-ISA translation unit compiles these with its own
+// instruction set, and with external linkage the linker would keep one copy of
+// each template for all of them -- possibly the scalar target's.
+namespace
+{
+
 // The LLR format and batch width are public (sig/simd/kernels.hpp) because
 // callers have to quantize into them; the sentinel below is not.
 using sig::simd::TURBO_BATCH_I16;
@@ -375,5 +381,7 @@ inline auto turbo_lte_siso_batch_i16_generic(
                                                    bounds);
   }
 }
+
+} // namespace
 
 }  // namespace sig::simd::detail

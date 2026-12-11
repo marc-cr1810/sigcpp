@@ -188,7 +188,7 @@ public:
 
   explicit vm_ring_buffer_t(std::size_t min_capacity_elements, std::size_t num_readers = 1) noexcept
   {
-    (void)configure(min_capacity_elements, num_readers);
+    sig::detail::check_constructor_settings(configure(min_capacity_elements, num_readers));
   }
 
   [[nodiscard]] static auto create(

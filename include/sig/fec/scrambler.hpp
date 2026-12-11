@@ -14,6 +14,15 @@
 namespace sig
 {
 
+// Whether a PRBS is used as its generator produces it or inverted. ITU-T O.150
+// transmits its 2^15 - 1 and 2^23 - 1 patterns inverted (zeros' longest run is
+// then the register length); the register runs the same either way.
+enum class prbs_output_e : uint8_t
+{
+  direct,
+  inverted,
+};
+
 // Frame-synchronous additive (XOR) LFSR PRBS scrambler / descrambler.
 //
 // Convention:
@@ -22,8 +31,9 @@ namespace sig
 // - `tap_mask` has bit (k - 1) set for each feedback tap x^-k in 1 + sum c_k x^-k.
 //   For example, IEEE 802.11 WLAN 1 + x^-4 + x^-7 has degree = 7 and
 //   tap_mask = (1u << 3) | (1u << 6) = 0x48.
-// - At each step, `prbs_bit = popcount(m_state & tap_mask) & 1`, and the register
-//   shifts left by 1 (`m_state = ((m_state << 1) | prbs_bit) & reg_mask`).
+// - At each step, `fb = popcount(m_state & tap_mask) & 1`, the register shifts
+//   left by 1 (`m_state = ((m_state << 1) | fb) & reg_mask`), and the PRBS bit is
+//   `fb`, or `fb ^ 1` with `prbs_output_e::inverted`.
 //
 // Because XOR is its own inverse, calling `process_bits` or `process_bytes` with
 // the same initial seed scrambles on TX and descrambles on RX; for soft-decision
@@ -33,13 +43,20 @@ class additive_scrambler_t
 public:
   constexpr additive_scrambler_t() noexcept = default;
 
-  constexpr additive_scrambler_t(unsigned degree, uint32_t tap_mask, uint32_t init_state) noexcept
+  constexpr additive_scrambler_t(
+      unsigned degree,
+      uint32_t tap_mask,
+      uint32_t init_state,
+      prbs_output_e output = prbs_output_e::direct) noexcept
   {
-    (void)configure(degree, tap_mask, init_state);
+    sig::detail::check_constructor_settings(configure(degree, tap_mask, init_state, output));
   }
 
-  [[nodiscard]] constexpr auto configure(unsigned degree, uint32_t tap_mask, uint32_t init_state) noexcept
-      -> result_t<void>
+  [[nodiscard]] constexpr auto configure(
+      unsigned degree,
+      uint32_t tap_mask,
+      uint32_t init_state,
+      prbs_output_e output = prbs_output_e::direct) noexcept -> result_t<void>
   {
     if (degree < 2 || degree > 32)
     {
@@ -55,6 +72,7 @@ public:
       return std::unexpected(error_e::invalid_argument);
     }
     m_state = m_init;
+    m_out_xor = (output == prbs_output_e::inverted) ? 1U : 0U;
     m_valid = true;
     return {};
   }
@@ -84,7 +102,7 @@ public:
   {
     const auto fb = static_cast<uint32_t>(std::popcount(m_state & m_tap_mask) & 1);
     m_state = ((m_state << 1) | fb) & m_reg_mask;
-    return static_cast<uint8_t>(fb);
+    return static_cast<uint8_t>(fb ^ m_out_xor);
   }
 
   // Scramble or descramble unpacked {0, 1} bits (in-place safe).
@@ -156,8 +174,13 @@ public:
     return additive_scrambler_t{7, (1U << 3) | (1U << 6), seed};
   }
 
-  // DVB-S / DVB-T / MPEG-2 energy dispersal: 1 + x^-14 + x^-15 (init 0b100101010000000 reflected -> 0x00A9).
-  [[nodiscard]] static constexpr auto dvb(uint32_t seed = 0x4A80U) noexcept -> additive_scrambler_t
+  // DVB-S / DVB-T energy dispersal (EN 300 421, EN 300 744): 1 + x^14 + x^15,
+  // registers 1 to 15 loaded with 100101010000000 at the start of every eighth
+  // packet. Register k is bit k - 1 here, so that is 0x00A9, and the sequence
+  // starts 03 F6 08 34 30 B8 A3 93. Framing (which bytes it skips) is the
+  // caller's. (Before 0.2 the default seed was the start value bit-reversed,
+  // 0x4A80, which does not produce the DVB sequence.)
+  [[nodiscard]] static constexpr auto dvb(uint32_t seed = 0x00A9U) noexcept -> additive_scrambler_t
   {
     return additive_scrambler_t{15, (1U << 13) | (1U << 14), seed};
   }
@@ -176,16 +199,23 @@ public:
     return additive_scrambler_t{8, (1U << 0) | (1U << 2) | (1U << 4) | (1U << 7), 0x58U};
   }
 
-  // ITU-T O.150 PRBS-15: 1 + x^-14 + x^-15.
-  [[nodiscard]] static constexpr auto prbs15(uint32_t seed = 0x7FFFU) noexcept -> additive_scrambler_t
+  // ITU-T O.150 2^15 - 1 pattern: 1 + x^14 + x^15, inverted as O.150 specifies
+  // (longest run: 15 zeros). Pass prbs_output_e::direct for the uninverted
+  // generator output, which some equipment uses. (Before 0.2 it was direct.)
+  [[nodiscard]] static constexpr auto prbs15(
+      uint32_t seed = 0x7FFFU,
+      prbs_output_e output = prbs_output_e::inverted) noexcept -> additive_scrambler_t
   {
-    return additive_scrambler_t{15, (1U << 13) | (1U << 14), seed};
+    return additive_scrambler_t{15, (1U << 13) | (1U << 14), seed, output};
   }
 
-  // ITU-T O.150 PRBS-23: 1 + x^-18 + x^-23.
-  [[nodiscard]] static constexpr auto prbs23(uint32_t seed = 0x7FFFFFU) noexcept -> additive_scrambler_t
+  // ITU-T O.150 2^23 - 1 pattern: 1 + x^18 + x^23, inverted as O.150 specifies
+  // (longest run: 23 zeros). (Before 0.2 it was direct.)
+  [[nodiscard]] static constexpr auto prbs23(
+      uint32_t seed = 0x7FFFFFU,
+      prbs_output_e output = prbs_output_e::inverted) noexcept -> additive_scrambler_t
   {
-    return additive_scrambler_t{23, (1U << 17) | (1U << 22), seed};
+    return additive_scrambler_t{23, (1U << 17) | (1U << 22), seed, output};
   }
 
 private:
@@ -193,6 +223,7 @@ private:
   uint32_t m_reg_mask = 0x7FU;
   uint32_t m_init = 0x7FU;
   uint32_t m_state = 0x7FU;
+  uint32_t m_out_xor = 0U;
   bool m_valid = true;
 };
 
@@ -210,7 +241,7 @@ public:
 
   constexpr multiplicative_scrambler_t(unsigned degree, uint32_t tap_mask, uint32_t init_state = 0U) noexcept
   {
-    (void)configure(degree, tap_mask, init_state);
+    sig::detail::check_constructor_settings(configure(degree, tap_mask, init_state));
   }
 
   [[nodiscard]] constexpr auto configure(unsigned degree, uint32_t tap_mask, uint32_t init_state = 0U) noexcept

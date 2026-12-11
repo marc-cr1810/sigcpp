@@ -551,7 +551,8 @@ TEST_CASE("FM blocks reject deviations they cannot represent", "[modem][fm]")
   REQUIRE(d.configure(0.5).has_value());
   fm_modulator_t<float> m;
   REQUIRE_FALSE(m.configure(0.6).has_value());
-  REQUIRE_FALSE(fm_demodulator_t<float>::from_hz(5'000.0, 0.0).valid());
+  REQUIRE_FALSE(sig::create<&fm_demodulator_t<float>::configure_hz>(5'000.0, 0.0).has_value());
+  REQUIRE(sig::create<&fm_modulator_t<float>::configure_hz>(75'000.0, 250'000.0).has_value());
 }
 
 TEST_CASE("FM de-emphasis is unity at DC and -3 dB at its corner", "[modem][fm][iir]")

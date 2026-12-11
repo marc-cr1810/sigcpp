@@ -342,7 +342,7 @@ public:
       std::size_t taps_per_channel = 12,
       double stopband_atten_db = 80.0) noexcept
   {
-    (void)configure(num_channels, taps_per_channel, stopband_atten_db);
+    sig::detail::check_constructor_settings(configure(num_channels, taps_per_channel, stopband_atten_db));
   }
 
   [[nodiscard]] auto configure(
@@ -532,7 +532,7 @@ public:
       std::size_t taps_per_channel = 12,
       double stopband_atten_db = 80.0) noexcept
   {
-    (void)configure(num_channels, taps_per_channel, stopband_atten_db);
+    sig::detail::check_constructor_settings(configure(num_channels, taps_per_channel, stopband_atten_db));
   }
 
   [[nodiscard]] auto configure(

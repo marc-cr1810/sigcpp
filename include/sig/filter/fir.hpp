@@ -292,7 +292,7 @@ public:
 
   explicit fir_t(std::span<const TapT> taps) noexcept
   {
-    (void)configure(taps);
+    sig::detail::check_constructor_settings(configure(taps));
   }
 
   [[nodiscard]] auto configure(std::span<const TapT> taps) noexcept -> result_t<void>
@@ -528,7 +528,7 @@ public:
 
   fir_decimator_t(std::span<const TapT> taps, std::size_t factor) noexcept
   {
-    (void)configure(taps, factor);
+    sig::detail::check_constructor_settings(configure(taps, factor));
   }
 
   [[nodiscard]] auto configure(std::span<const TapT> taps, std::size_t factor) noexcept -> result_t<void>
@@ -671,7 +671,7 @@ public:
 
   fir_interpolator_t(std::span<const TapT> taps, std::size_t factor, tap_gain_e gain = tap_gain_e::unity) noexcept
   {
-    (void)configure(taps, factor, gain);
+    sig::detail::check_constructor_settings(configure(taps, factor, gain));
   }
 
   [[nodiscard]] auto configure(

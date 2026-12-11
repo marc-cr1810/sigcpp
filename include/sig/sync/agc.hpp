@@ -35,7 +35,7 @@ public:
       real_t bandwidth = real_t{0.01},
       real_t max_gain_linear = real_t{10000}) noexcept
   {
-    (void)configure(target_level, bandwidth, bandwidth, max_gain_linear);
+    sig::detail::check_constructor_settings(configure(target_level, bandwidth, bandwidth, max_gain_linear));
   }
 
   // `target_level` is the output RMS to hold, above 0; the attack and decay

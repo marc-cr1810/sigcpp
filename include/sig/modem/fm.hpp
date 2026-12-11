@@ -59,12 +59,22 @@ public:
 
   explicit fm_demodulator_t(double deviation_norm) noexcept
   {
-    (void)configure(deviation_norm);
+    sig::detail::check_constructor_settings(configure(deviation_norm));
   }
 
+  // Settings in Hz. Like the constructor, it asserts on settings configure()
+  // rejects (a non-positive rate among them); sig::create<&fm_demodulator_t::configure_hz>
+  // returns the error instead.
   [[nodiscard]] static auto from_hz(double deviation_hz, double sample_rate_hz) noexcept -> fm_demodulator_t
   {
-    return fm_demodulator_t(sample_rate_hz > 0.0 ? deviation_hz / sample_rate_hz : 0.0);
+    fm_demodulator_t block;
+    sig::detail::check_constructor_settings(block.configure_hz(deviation_hz, sample_rate_hz));
+    return block;
+  }
+
+  [[nodiscard]] auto configure_hz(double deviation_hz, double sample_rate_hz) noexcept -> result_t<void>
+  {
+    return configure(sample_rate_hz > 0.0 ? deviation_hz / sample_rate_hz : 0.0);
   }
 
   // `deviation_norm` in (0, 0.5]: past half the sample rate the phase step
@@ -157,12 +167,22 @@ public:
 
   explicit fm_modulator_t(double deviation_norm) noexcept
   {
-    (void)configure(deviation_norm);
+    sig::detail::check_constructor_settings(configure(deviation_norm));
   }
 
+  // Settings in Hz. Like the constructor, it asserts on settings configure()
+  // rejects (a non-positive rate among them); sig::create<&fm_modulator_t::configure_hz>
+  // returns the error instead.
   [[nodiscard]] static auto from_hz(double deviation_hz, double sample_rate_hz) noexcept -> fm_modulator_t
   {
-    return fm_modulator_t(sample_rate_hz > 0.0 ? deviation_hz / sample_rate_hz : 0.0);
+    fm_modulator_t block;
+    sig::detail::check_constructor_settings(block.configure_hz(deviation_hz, sample_rate_hz));
+    return block;
+  }
+
+  [[nodiscard]] auto configure_hz(double deviation_hz, double sample_rate_hz) noexcept -> result_t<void>
+  {
+    return configure(sample_rate_hz > 0.0 ? deviation_hz / sample_rate_hz : 0.0);
   }
 
   [[nodiscard]] auto configure(double deviation_norm) noexcept -> result_t<void>

@@ -57,12 +57,12 @@ class pll_t
 public:
   constexpr pll_t() noexcept
   {
-    (void)configure(0.02);
+    sig::detail::check_constructor_settings(configure(0.02));
   }
 
   explicit constexpr pll_t(double loop_bw, double damping = INV_SQRT2<double>) noexcept
   {
-    (void)configure(loop_bw, damping);
+    sig::detail::check_constructor_settings(configure(loop_bw, damping));
   }
 
   // `loop_bw` is the normalized noise bandwidth B_L * T_s, in (0, 0.25];
@@ -201,12 +201,12 @@ class costas_loop_t
 public:
   constexpr costas_loop_t() noexcept
   {
-    (void)configure(costas_mode_e::qpsk, 0.02);
+    sig::detail::check_constructor_settings(configure(costas_mode_e::qpsk, 0.02));
   }
 
   constexpr costas_loop_t(costas_mode_e mode, double loop_bw, double damping = INV_SQRT2<double>) noexcept
   {
-    (void)configure(mode, loop_bw, damping);
+    sig::detail::check_constructor_settings(configure(mode, loop_bw, damping));
   }
 
   // As for pll_t::configure, with the detector for `mode`.

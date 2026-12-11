@@ -12,6 +12,7 @@
 // - Scrambler sequences are the ones printed in the standards.
 // - CRC check values on "123456789" are tested in fec_framing_test.cpp.
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -213,5 +214,64 @@ TEST_CASE("Scramblers produce the sequences printed in their standards", "[fec][
     std::vector<uint8_t> seq(128);
     (void)scr.process_bits(zeros, seq);
     CHECK(seq == expected);
+  }
+
+  // The standards below define a generator and its start but print no output,
+  // so the expected bytes come from an independent model of each standard's
+  // shift-register figure (stages 1..n, feedback from the named stages into
+  // stage 1), written apart from this library.
+  SECTION("DVB energy dispersal (EN 300 421 4.4.1): starts 03 F6 08 34 from 100101010000000")
+  {
+    const auto expected = bits_msb_first({0x03, 0xF6, 0x08, 0x34, 0x30, 0xB8, 0xA3, 0x93, 0xC9, 0x68, 0xB7, 0x73,
+                                          0xB3, 0x29, 0xAA, 0xF5},
+                                         128);
+    auto scr = sig::additive_scrambler_t::dvb();
+    std::vector<uint8_t> zeros(128, 0);
+    std::vector<uint8_t> seq(128);
+    (void)scr.process_bits(zeros, seq);
+    CHECK(seq == expected);
+  }
+
+  // O.150 gives each pattern's generator, that it is sent inverted, and the
+  // longest run of zeros; check all three over a whole period.
+  const auto check_o150 = [&](sig::additive_scrambler_t scr, unsigned degree, std::initializer_list<uint8_t> head) {
+    const std::size_t period = (std::size_t{1} << degree) - 1;
+    std::vector<uint8_t> zeros(period + 128, 0);
+    std::vector<uint8_t> seq(period + 128);
+    (void)scr.process_bits(zeros, seq);
+    CHECK(std::vector<uint8_t>(seq.begin(), seq.begin() + 128) == bits_msb_first(head, 128));
+    CHECK(std::equal(seq.begin(), seq.begin() + 128, seq.begin() + static_cast<std::ptrdiff_t>(period)));
+    std::size_t run = 0;
+    std::size_t longest_zeros = 0;
+    std::size_t longest_ones = 0;
+    for (std::size_t i = 0; i < period; ++i)
+    {
+      run = (i > 0 && seq[i] == seq[i - 1]) ? run + 1 : 1;
+      (seq[i] == 0 ? longest_zeros : longest_ones) = std::max(seq[i] == 0 ? longest_zeros : longest_ones, run);
+    }
+    CHECK(longest_zeros == degree);
+    CHECK(longest_ones == degree - 1);
+  };
+
+  SECTION("ITU-T O.150 2^15 - 1: inverted, period 32767, longest run 15 zeros")
+  {
+    check_o150(sig::additive_scrambler_t::prbs15(), 15,
+               {0xFF, 0xFD, 0xFF, 0xF3, 0xFF, 0xD7, 0xFF, 0x0F, 0xFD, 0xDF, 0xF3, 0x3F, 0xD5, 0x7F, 0x00, 0xFD});
+  }
+
+  SECTION("ITU-T O.150 2^23 - 1: inverted, period 8388607, longest run 23 zeros")
+  {
+    check_o150(sig::additive_scrambler_t::prbs23(), 23,
+               {0xFF, 0xFF, 0xC1, 0xFF, 0xF0, 0x03, 0xFC, 0x1F, 0x07, 0x00, 0x00, 0x31, 0xFF, 0xF3, 0xE3, 0xFC});
+  }
+
+  SECTION("prbs_output_e::direct is the generator output, the complement of O.150's")
+  {
+    auto inverted = sig::additive_scrambler_t::prbs15();
+    auto direct = sig::additive_scrambler_t::prbs15(0x7FFFU, sig::prbs_output_e::direct);
+    for (int i = 0; i < 1000; ++i)
+    {
+      REQUIRE((inverted.next_bit() ^ direct.next_bit()) == 1U);
+    }
   }
 }
