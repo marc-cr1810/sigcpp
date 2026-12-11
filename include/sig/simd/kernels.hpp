@@ -207,7 +207,8 @@ auto fft_direct(
     bool inverse) noexcept -> void;
 
 // The split n1 * n2 the active target runs n points as in two passes, or
-// {0, 0} where it has none. The second argument picks the precision.
+// {0, 0} where it has none (always, on the scalar target, where two passes
+// lose). The second argument picks the precision.
 [[nodiscard]] auto fft_twopass_split(std::size_t n, float) noexcept -> std::array<std::size_t, 2>;
 [[nodiscard]] auto fft_twopass_split(std::size_t n, double) noexcept -> std::array<std::size_t, 2>;
 

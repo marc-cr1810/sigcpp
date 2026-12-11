@@ -118,16 +118,20 @@ auto main() -> int
               "Arch", "CFFT-1024", "RFFT-1024", "CFFT-1200", "Conv-129tap", "Welch-1024");
   std::printf("--------------------------------------------------------------------------------\n");
 
-  fft_plan_t<float> fft_1024(1024);
-  rfft_plan_t<float> rfft_1024(1024);
-  fft_plan_t<float> fft_1200(1200);
-  fast_convolver_t<std::complex<float>> conv_129(a.span().subspan(0, 129), 1024);
-  welch_psd_t<std::complex<float>> welch_1024({.segment_len = 1024, .overlap_len = 512, .n_fft = 1024, .sample_rate_hz = 1e6});
   aligned_buffer_t<float> psd_out(1024);
 
+  // Everything that holds an FFT plan is built after the switch: a plan picks
+  // its route for the target active when it is made (two passes or not, which
+  // short kernel), so each column is what a process on that target plans and
+  // runs, not a plan made for another target.
   for (const auto arch : simd::supported_archs())
   {
     (void)simd::select_arch(arch);
+    fft_plan_t<float> fft_1024(1024);
+    rfft_plan_t<float> rfft_1024(1024);
+    fft_plan_t<float> fft_1200(1200);
+    fast_convolver_t<std::complex<float>> conv_129(a.span().subspan(0, 129), 1024);
+    welch_psd_t<std::complex<float>> welch_1024({.segment_len = 1024, .overlap_len = 512, .n_fft = 1024, .sample_rate_hz = 1e6});
 
     const double c1024_msps = measure_msps(1024, 6000, [&]()
                                            {
@@ -177,11 +181,11 @@ auto main() -> int
   polyphase_resampler_t<std::complex<float>> res34(3, 4, 16, 80.0);
   biquad_sos_t<std::complex<float>, 8> sos6;
   (void)design_butterworth_lowpass<std::complex<float>, 8>(6, 0.15, sos6);
-  pfb_channelizer_t<float> pfb8(8, 12, 80.0);
 
   for (const auto arch : simd::supported_archs())
   {
     (void)simd::select_arch(arch);
+    pfb_channelizer_t<float> pfb8(8, 12, 80.0); // holds an FFT plan: made per target
 
     const double fir_msps = measure_msps(N, 600, [&]()
                                          {
@@ -227,8 +231,7 @@ auto main() -> int
 
   qam_modem_t<float, 64> qam64;
   aligned_buffer_t<llr8_t> qam_llrs(N * 6);
-  ofdm_transceiver_t<float> ofdm64(64, 16, 6, 12);
-  aligned_buffer_t<std::complex<float>> ofdm_payload((N / 80) * ofdm64.num_data_carriers());
+  aligned_buffer_t<std::complex<float>> ofdm_payload((N / 80) * ofdm_transceiver_t<float>(64, 16, 6, 12).num_data_carriers());
   costas_loop_t<float> costas_qpsk(costas_mode_e::qpsk, 0.02);
   symbol_sync_gardner_t<float> gardner4(4.0, 0.01);
   aligned_buffer_t<std::complex<float>> zc63(63);
@@ -238,6 +241,7 @@ auto main() -> int
   for (const auto arch : simd::supported_archs())
   {
     (void)simd::select_arch(arch);
+    ofdm_transceiver_t<float> ofdm64(64, 16, 6, 12); // holds an FFT plan: made per target
 
     const double qam_msyms = measure_msps(N, 800, [&]()
                                           {
@@ -623,12 +627,6 @@ auto main() -> int
 
     for (const auto& fc : CASES)
     {
-      fft_plan_t<float> plan;
-      if (!plan.configure(fc.n))
-      {
-        std::printf("%-7zu %-22s  configure failed\n", fc.n, fc.routing);
-        continue;
-      }
       aligned_buffer_t<std::complex<float>> fin(fc.n);
       aligned_buffer_t<std::complex<float>> fout(fc.n);
       for (std::size_t i = 0; i < fc.n; ++i)
@@ -640,6 +638,12 @@ auto main() -> int
       for (const auto arch : simd::supported_archs())
       {
         (void)simd::select_arch(arch);
+        fft_plan_t<float> plan; // planned for this target, as a process on it would
+        if (!plan.configure(fc.n))
+        {
+          std::printf("  configure failed");
+          continue;
+        }
         const int iters = static_cast<int>(std::max<std::size_t>(200, 4000000 / fc.n));
         const double msps = measure_msps(fc.n, iters, [&]()
                                          {

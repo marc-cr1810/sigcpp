@@ -1200,3 +1200,51 @@ TEST_CASE("Short lengths with a kernel of their own match an independent referen
     }
   }
 }
+
+TEST_CASE("The scalar target plans no two-pass splits, and runs a split planned elsewhere", "[fft][twopass]")
+{
+  // Lengths with a two-pass split on the vector targets, a 19- and a 23-point
+  // pass among them (the ones two passes lose worst at on one lane).
+  constexpr std::array<std::size_t, 5> LENGTHS = {64, 76, 92, 256, 768};
+  std::mt19937 rng(91);
+  std::normal_distribution<double> g(0.0, 1.0);
+  for (const std::size_t n : LENGTHS)
+  {
+    INFO("n=" << n);
+    std::vector<std::complex<double>> src(n);
+    for (auto& v : src)
+    {
+      v = {g(rng), g(rng)};
+    }
+    const auto ref = ref_dft_any(src, false);
+    aligned_buffer_t<std::complex<float>> in(n);
+    aligned_buffer_t<std::complex<float>> out(n);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      in[i] = {static_cast<float>(src[i].real()), static_cast<float>(src[i].imag())};
+    }
+
+    REQUIRE(simd::select_arch(simd::arch_e::scalar));
+    REQUIRE(simd::fft_twopass_split(n, 0.0f) == std::array<std::size_t, 2>{0, 0});
+    REQUIRE(simd::fft_twopass_split(n, 0.0) == std::array<std::size_t, 2>{0, 0});
+    fft_plan_t<float> on_scalar(n);
+    REQUIRE(on_scalar.forward(in.span(), out.span()));
+    REQUIRE(rel_rms_error(out.data(), ref) < 2e-6);
+
+    for (const auto arch : simd::supported_archs())
+    {
+      if (arch == simd::arch_e::scalar)
+      {
+        continue;
+      }
+      INFO("planned on " << simd::to_string(arch));
+      REQUIRE(simd::select_arch(arch));
+      REQUIRE(simd::fft_twopass_split(n, 0.0f)[0] != 0);
+      fft_plan_t<float> planned(n);
+      REQUIRE(simd::select_arch(simd::arch_e::scalar));
+      REQUIRE(planned.forward(in.span(), out.span()));
+      REQUIRE(rel_rms_error(out.data(), ref) < 2e-6);
+    }
+    (void)simd::reset_arch();
+  }
+}

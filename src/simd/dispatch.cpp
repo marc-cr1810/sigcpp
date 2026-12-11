@@ -578,8 +578,28 @@ auto twopass_split(std::size_t n) noexcept -> std::array<std::size_t, 2>
 // measured faster.
 constexpr std::array<std::size_t, 7> TWOPASS_FLOAT_SKIP = {104, 140, 168, 196, 208, 224, 252};
 
+// The two-pass codelets pay by running one transform per vector lane. The
+// scalar target has one lane, and there they lost to the path a plan takes
+// otherwise at 99 of the 130 float lengths with a split (0.56x geometric mean;
+// 0.13x to 0.25x at those with a 19- or 23-point pass) and at 80 of 137 in
+// double (0.69x), where SSE4.1 and AVX2 won at all but a handful (1.33x to
+// 1.39x). So a plan made while the scalar target is active takes no split. A
+// plan made on another target keeps its split if the process later switches to
+// scalar: the scalar codelets still run it, just not fast.
+namespace
+{
+auto twopass_pays() noexcept -> bool
+{
+  return active_arch() != arch_e::scalar;
+}
+} // namespace
+
 auto fft_twopass_split(std::size_t n, float) noexcept -> std::array<std::size_t, 2>
 {
+  if (!twopass_pays())
+  {
+    return {0, 0};
+  }
   for (const std::size_t skip : TWOPASS_FLOAT_SKIP)
   {
     if (n == skip)
@@ -592,6 +612,10 @@ auto fft_twopass_split(std::size_t n, float) noexcept -> std::array<std::size_t,
 
 auto fft_twopass_split(std::size_t n, double) noexcept -> std::array<std::size_t, 2>
 {
+  if (!twopass_pays())
+  {
+    return {0, 0};
+  }
   return twopass_split(n);
 }
 
