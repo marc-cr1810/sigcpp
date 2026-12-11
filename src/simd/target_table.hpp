@@ -111,16 +111,14 @@ struct target_table_t
 
   void (*nco_mix_cf32)(const std::complex<float>* in_nullable, std::complex<float>* out, std::size_t n, uint64_t& phase_inout, uint64_t phase_inc, float sign) noexcept;
   void (*fft_stockham_stage_cf32)(const std::complex<float>* src, std::complex<float>* dst, const std::complex<float>* twiddles, std::size_t radix, std::size_t sub_len, std::size_t next_stride, bool inverse) noexcept;
-  void (*viterbi_acs_i16)(
-      const int16_t* prev_metrics,
-      const int8_t* sym_lut16,
-      const uint8_t* out_lo_u0,
-      const uint8_t* out_hi_u0,
-      const uint8_t* out_lo_u1,
-      const uint8_t* out_hi_u1,
-      int16_t* next_metrics,
+  int16_t* (*viterbi_forward_i16)(
+      const viterbi_trellis_t& trellis,
+      const llr8_t* llrs,
+      std::size_t steps,
+      int16_t* metrics,
+      int16_t* scratch,
       uint8_t* decisions,
-      std::size_t half_states) noexcept;
+      std::size_t row_bytes) noexcept;
   uint32_t (*crc32_ieee)(uint32_t state, const uint8_t* data, std::size_t len) noexcept;
   uint32_t (*crc32c)(uint32_t state, const uint8_t* data, std::size_t len) noexcept;
   void (*ldpc_qc_layer_f32)(float* post_rot, float* c2v_base, std::size_t deg, std::size_t z, float norm_factor, float offset_beta) noexcept;
@@ -297,6 +295,10 @@ SIG_ALWAYS_INLINE auto viterbi_acs_tail(
     std::size_t start_j,
     std::size_t half_states) noexcept -> void
 {
+  // Decisions are packed: bit (ns & 7) of byte ns / 8 for next state ns. A
+  // byte holds four butterflies, so `start_j` is a multiple of 4 (the vector
+  // loops stop on one) and every byte here is written whole.
+  unsigned acc = 0;
   for (std::size_t j = start_j; j < half_states; ++j)
   {
     const int16_t m_lo = prev_metrics[j];
@@ -306,14 +308,158 @@ SIG_ALWAYS_INLINE auto viterbi_acs_tail(
     const int16_t c0_hi = sat_add_i16(m_hi, static_cast<int16_t>(sym_lut16[out_hi_u0[j] & 0x0FU]));
     const bool pick0_hi = (c0_hi > c0_lo);
     next_metrics[2 * j] = pick0_hi ? c0_hi : c0_lo;
-    decisions[2 * j] = pick0_hi ? uint8_t{1} : uint8_t{0};
 
     const int16_t c1_lo = sat_add_i16(m_lo, static_cast<int16_t>(sym_lut16[out_lo_u1[j] & 0x0FU]));
     const int16_t c1_hi = sat_add_i16(m_hi, static_cast<int16_t>(sym_lut16[out_hi_u1[j] & 0x0FU]));
     const bool pick1_hi = (c1_hi > c1_lo);
     next_metrics[2 * j + 1] = pick1_hi ? c1_hi : c1_lo;
-    decisions[2 * j + 1] = pick1_hi ? uint8_t{1} : uint8_t{0};
+
+    const unsigned shift = static_cast<unsigned>(2 * j) & 7U;
+    acc |= ((pick0_hi ? 1U : 0U) | (pick1_hi ? 2U : 0U)) << shift;
+    if (shift == 6U || j + 1 == half_states)
+    {
+      decisions[(2 * j) >> 3] = static_cast<uint8_t>(acc);
+      acc = 0;
+    }
   }
+}
+
+// A step's branch correlations, codeword c at lut[c]: the sum over streams of
+// +L for a 0 bit and -L for a 1, the LLRs first halved toward zero until the
+// sum of their magnitudes fits an int8_t, so low-SNR LLRs keep full resolution
+// and high-SNR ones never clip. The rate is a constant: through loops on a
+// runtime rate this was about 200 instructions a step, more than the ACS.
+template <unsigned RInv>
+SIG_ALWAYS_INLINE auto viterbi_branch_lut(const llr8_t* llrs, int8_t* lut) noexcept -> void
+{
+  std::array<int32_t, RInv> l{};
+  int32_t abs_sum = 0;
+  for (unsigned r = 0; r < RInv; ++r)
+  {
+    const int32_t v = llrs[r].raw;
+    l[r] = v;
+    abs_sum += (v < 0) ? -v : v;
+  }
+  while (abs_sum > 127)
+  {
+    abs_sum = 0;
+    for (unsigned r = 0; r < RInv; ++r)
+    {
+      l[r] /= 2;
+      abs_sum += (l[r] < 0) ? -l[r] : l[r];
+    }
+  }
+  for (unsigned c = 0; c < (1U << RInv); ++c)
+  {
+    int32_t corr = 0;
+    for (unsigned r = 0; r < RInv; ++r)
+    {
+      corr += ((c >> r) & 1U) != 0U ? -l[r] : l[r];
+    }
+    lut[c] = static_cast<int8_t>(corr);
+  }
+}
+
+// Shift the metrics so the best is 0, floored at -24000, so int16_t never
+// overflows on a long block.
+SIG_ALWAYS_INLINE auto viterbi_renormalize(int16_t* m, std::size_t n_states) noexcept -> void
+{
+  int16_t anchor = m[0];
+  for (std::size_t s = 1; s < n_states; ++s)
+  {
+    anchor = std::max(anchor, m[s]);
+  }
+  for (std::size_t s = 0; s < n_states; ++s)
+  {
+    m[s] = static_cast<int16_t>(std::max<int32_t>(static_cast<int32_t>(m[s]) - anchor, -24000));
+  }
+}
+
+// The forward recursion every target runs, around its own ACS step:
+// step(prev, lut, next, decisions) for one trellis step.
+template <unsigned RInv, typename Step>
+SIG_ALWAYS_INLINE auto viterbi_forward_loop(
+    const llr8_t* llrs,
+    std::size_t steps,
+    std::size_t n_states,
+    int16_t* a,
+    int16_t* b,
+    uint8_t* decisions,
+    std::size_t row_bytes,
+    Step step) noexcept -> int16_t*
+{
+  alignas(16) int8_t lut[16]{};
+  for (std::size_t t = 0; t < steps; ++t)
+  {
+    viterbi_branch_lut<RInv>(llrs + t * RInv, lut);
+    step(a, lut, b, decisions + t * row_bytes);
+    std::swap(a, b);
+    if (((t + 1) & 31U) == 0U)
+    {
+      viterbi_renormalize(a, n_states);
+    }
+  }
+  return a;
+}
+
+template <typename Step>
+SIG_ALWAYS_INLINE auto viterbi_forward_rates(
+    unsigned rate_inv,
+    const llr8_t* llrs,
+    std::size_t steps,
+    std::size_t n_states,
+    int16_t* a,
+    int16_t* b,
+    uint8_t* decisions,
+    std::size_t row_bytes,
+    Step step) noexcept -> int16_t*
+{
+  switch (rate_inv)
+  {
+    case 2:
+      return viterbi_forward_loop<2>(llrs, steps, n_states, a, b, decisions, row_bytes, step);
+    case 3:
+      return viterbi_forward_loop<3>(llrs, steps, n_states, a, b, decisions, row_bytes, step);
+    default:
+      return viterbi_forward_loop<4>(llrs, steps, n_states, a, b, decisions, row_bytes, step);
+  }
+}
+
+// The whole recursion on a target whose vector ACS step is `general` (four
+// table lookups a butterfly) and `symmetric` (one), each returning the first
+// butterfly it left to the scalar tail.
+template <typename General, typename Symmetric>
+SIG_ALWAYS_INLINE auto viterbi_forward_target(
+    const viterbi_trellis_t& tr,
+    const llr8_t* llrs,
+    std::size_t steps,
+    int16_t* metrics,
+    int16_t* scratch,
+    uint8_t* decisions,
+    std::size_t row_bytes,
+    General general,
+    Symmetric symmetric) noexcept -> int16_t*
+{
+  const std::size_t half = tr.half_states;
+  const uint8_t* const lo0 = tr.out_lo_u0;
+  const uint8_t* const hi0 = tr.out_hi_u0;
+  const uint8_t* const lo1 = tr.out_lo_u1;
+  const uint8_t* const hi1 = tr.out_hi_u1;
+  if (tr.symmetric)
+  {
+    return viterbi_forward_rates(tr.rate_inv, llrs, steps, 2 * half, metrics, scratch, decisions, row_bytes,
+                                 [=](const int16_t* prev, const int8_t* lut, int16_t* next, uint8_t* dec)
+                                 {
+                                   const std::size_t j = symmetric(prev, lut, lo0, next, dec, half);
+                                   viterbi_acs_tail(prev, lut, lo0, hi0, lo1, hi1, next, dec, j, half);
+                                 });
+  }
+  return viterbi_forward_rates(tr.rate_inv, llrs, steps, 2 * half, metrics, scratch, decisions, row_bytes,
+                               [=](const int16_t* prev, const int8_t* lut, int16_t* next, uint8_t* dec)
+                               {
+                                 const std::size_t j = general(prev, lut, lo0, hi0, lo1, hi1, next, dec, half);
+                                 viterbi_acs_tail(prev, lut, lo0, hi0, lo1, hi1, next, dec, j, half);
+                               });
 }
 
 template <uint32_t RefPoly>

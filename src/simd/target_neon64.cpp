@@ -711,7 +711,10 @@ auto neon64_fft_stockham_stage_cf32(
   fft_stockham_simd<neon64_fft_ops>::stage(src, dst, twiddles, radix, sub_len, next_stride, inverse);
 }
 
-auto neon64_viterbi_acs_i16(
+// TBL as the 16-entry branch-metric table, 8 butterflies per iteration; `Sym`
+// as in acs_i16_sse_impl (x86_fec_kernels.hpp): one lookup a butterfly.
+template <bool Sym>
+SIG_ALWAYS_INLINE auto neon64_acs_i16_impl(
     const int16_t* prev,
     const int8_t* sym_lut16,
     const uint8_t* lo_u0,
@@ -720,33 +723,63 @@ auto neon64_viterbi_acs_i16(
     const uint8_t* hi_u1,
     int16_t* next,
     uint8_t* dec,
-    std::size_t half) noexcept -> void
+    std::size_t half) noexcept -> std::size_t
 {
-  // NEON: TBL-based 16-entry branch-metric lookup, 8 butterflies per iteration.
   const int8x16_t lut = vld1q_s8(sym_lut16);
+  // Bit weights for a movemask: a byte's eight lanes summed give its bits.
+  const uint8x16_t weights = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+  const auto metric = [&](const uint8_t* codes) noexcept { return vmovl_s8(vqtbl1_s8(lut, vld1_u8(codes))); };
   std::size_t j = 0;
   for (; j + 8 <= half; j += 8)
   {
-    const int16x8_t b_lo0 = vmovl_s8(vqtbl1_s8(lut, vld1_u8(lo_u0 + j)));
-    const int16x8_t b_hi0 = vmovl_s8(vqtbl1_s8(lut, vld1_u8(hi_u0 + j)));
-    const int16x8_t b_lo1 = vmovl_s8(vqtbl1_s8(lut, vld1_u8(lo_u1 + j)));
-    const int16x8_t b_hi1 = vmovl_s8(vqtbl1_s8(lut, vld1_u8(hi_u1 + j)));
     const int16x8_t m_lo = vld1q_s16(prev + j);
     const int16x8_t m_hi = vld1q_s16(prev + j + half);
-    const int16x8_t c0l = vqaddq_s16(m_lo, b_lo0);
-    const int16x8_t c0h = vqaddq_s16(m_hi, b_hi0);
-    const int16x8_t c1l = vqaddq_s16(m_lo, b_lo1);
-    const int16x8_t c1h = vqaddq_s16(m_hi, b_hi1);
+    int16x8_t c0l, c0h, c1l, c1h;
+    if constexpr (Sym)
+    {
+      const int16x8_t b = metric(lo_u0 + j);
+      c0l = vqaddq_s16(m_lo, b);
+      c0h = vqsubq_s16(m_hi, b);
+      c1l = vqsubq_s16(m_lo, b);
+      c1h = vqaddq_s16(m_hi, b);
+    }
+    else
+    {
+      c0l = vqaddq_s16(m_lo, metric(lo_u0 + j));
+      c0h = vqaddq_s16(m_hi, metric(hi_u0 + j));
+      c1l = vqaddq_s16(m_lo, metric(lo_u1 + j));
+      c1h = vqaddq_s16(m_hi, metric(hi_u1 + j));
+    }
     int16x8x2_t nm;
     nm.val[0] = vmaxq_s16(c0l, c0h);
     nm.val[1] = vmaxq_s16(c1l, c1h);
     vst2q_s16(next + 2 * j, nm);
-    uint8x8x2_t dm;
-    dm.val[0] = vand_u8(vmovn_u16(vcgtq_s16(c0h, c0l)), vdup_n_u8(1));
-    dm.val[1] = vand_u8(vmovn_u16(vcgtq_s16(c1h, c1l)), vdup_n_u8(1));
-    vst2_u8(dec + 2 * j, dm);
+    // One bit per next state, in state order: 16 states, two bytes. The zip
+    // puts the u=0 and u=1 decisions of each butterfly side by side.
+    const uint8x8x2_t z = vzip_u8(vmovn_u16(vcgtq_s16(c0h, c0l)), vmovn_u16(vcgtq_s16(c1h, c1l)));
+    const uint8x16_t m = vandq_u8(vcombine_u8(z.val[0], z.val[1]), weights);
+    dec[j / 4] = vaddv_u8(vget_low_u8(m));
+    dec[j / 4 + 1] = vaddv_u8(vget_high_u8(m));
   }
-  scalar::viterbi_acs_tail(prev, sym_lut16, lo_u0, hi_u0, lo_u1, hi_u1, next, dec, j, half);
+  return j;
+}
+
+auto neon64_viterbi_forward_i16(
+    const viterbi_trellis_t& trellis,
+    const llr8_t* llrs,
+    std::size_t steps,
+    int16_t* metrics,
+    int16_t* scratch,
+    uint8_t* decisions,
+    std::size_t row_bytes) noexcept -> int16_t*
+{
+  const auto general = [](const int16_t* prev, const int8_t* lut, const uint8_t* lo0, const uint8_t* hi0, const uint8_t* lo1,
+                          const uint8_t* hi1, int16_t* next, uint8_t* dec, std::size_t half) noexcept
+  { return neon64_acs_i16_impl<false>(prev, lut, lo0, hi0, lo1, hi1, next, dec, half); };
+  const auto symmetric = [](const int16_t* prev, const int8_t* lut, const uint8_t* lo0, int16_t* next, uint8_t* dec,
+                            std::size_t half) noexcept
+  { return neon64_acs_i16_impl<true>(prev, lut, lo0, nullptr, nullptr, nullptr, next, dec, half); };
+  return scalar::viterbi_forward_target(trellis, llrs, steps, metrics, scratch, decisions, row_bytes, general, symmetric);
 }
 
 auto neon64_crc32_ieee(uint32_t state, const uint8_t* data, std::size_t len) noexcept -> uint32_t
@@ -1124,7 +1157,7 @@ const target_table_t NEON64_TABLE = {
     .llr8_sat_add = neon64_llr8_sat_add,
     .nco_mix_cf32 = neon64_nco_mix_cf32,
     .fft_stockham_stage_cf32 = neon64_fft_stockham_stage_cf32,
-    .viterbi_acs_i16 = neon64_viterbi_acs_i16,
+    .viterbi_forward_i16 = neon64_viterbi_forward_i16,
     .crc32_ieee = neon64_crc32_ieee,
     .crc32c = neon64_crc32c,
     .ldpc_qc_layer_f32 = neon64_ldpc_qc_layer_f32,

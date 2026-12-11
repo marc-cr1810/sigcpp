@@ -512,20 +512,43 @@ auto turbo_lte_siso_f32(
     float* ext_out,
     float* app_out) noexcept -> void;
 
-// Vectorized Viterbi Add-Compare-Select (ACS) trellis butterfly for
-// `num_states = 2 * half_states` states (saturating int16_t path metrics).
-// `sym_lut16` holds the 16 branch correlations for 4-bit output codewords [0..15];
-// `decisions[ns]` receives 0 if predecessor `ns / 2` won, 1 if `ns / 2 + half_states` won.
-auto viterbi_acs_step(
-    const int16_t* prev_metrics,
-    const int8_t* sym_lut16,
-    const uint8_t* out_lo_u0,
-    const uint8_t* out_hi_u0,
-    const uint8_t* out_lo_u1,
-    const uint8_t* out_hi_u1,
-    int16_t* next_metrics,
+// A rate-1/rate_inv feed-forward trellis of `2 * half_states` states, as the
+// Viterbi forward recursion reads it. Next state ns = 2j + u has predecessors
+// j ("lo") and j + half_states ("hi"); out_{lo,hi}_u{0,1}[j] is the codeword
+// (bit r for output stream r) on the branch from that predecessor with input u.
+// `symmetric` says every hi and u=1 codeword is the lo u=0 one or its
+// complement, as in any code whose generators all tap both ends of the
+// register: out_hi_u0 = out_lo_u1 = ~out_lo_u0 and out_hi_u1 = out_lo_u0. The
+// kernels then need one branch metric per butterfly where they looked up four.
+struct viterbi_trellis_t
+{
+  const uint8_t* out_lo_u0 = nullptr;
+  const uint8_t* out_hi_u0 = nullptr;
+  const uint8_t* out_lo_u1 = nullptr;
+  const uint8_t* out_hi_u1 = nullptr;
+  std::size_t half_states = 0;
+  unsigned rate_inv = 2;
+  bool symmetric = false;
+};
+
+// The Viterbi forward recursion over `llrs.size() / rate_inv` steps, with
+// saturating int16_t path metrics (larger is better) and add-compare-select on
+// the active target. A step's branch metric for codeword c is the sum over
+// streams r of +L_r for a 0 bit and -L_r for a 1, its LLRs first halved
+// (toward zero) until the sum of their magnitudes fits an int8_t; every 32
+// steps the metrics are shifted so the best is 0, floored at -24000.
+// `metrics` holds the starting metrics and `scratch` is as large; the result is
+// whichever of the two holds the final metrics. Step t's decisions go to the
+// `row_bytes` (at least (2 * half_states + 7) / 8) at `decisions + t * row_bytes`:
+// bit ns & 7 of byte ns / 8 is 0 if predecessor ns / 2 won, 1 if
+// ns / 2 + half_states did (ties go to ns / 2).
+auto viterbi_forward(
+    const viterbi_trellis_t& trellis,
+    std::span<const llr8_t> llrs,
+    int16_t* metrics,
+    int16_t* scratch,
     uint8_t* decisions,
-    std::size_t half_states) noexcept -> void;
+    std::size_t row_bytes) noexcept -> int16_t*;
 
 // Fast-SSCL polar decoder tree kernels.
 //

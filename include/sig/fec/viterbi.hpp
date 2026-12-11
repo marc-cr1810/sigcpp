@@ -6,6 +6,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <span>
 #include <type_traits>
@@ -379,7 +380,7 @@ private:
 //
 // Pre-allocates the survivor decision matrix and branch-index LUTs once in
 // `configure(spec, max_info_bits)`. Every `decode_*()` call executes with
-// zero dynamic heap allocations, dispatching through `sig::simd::viterbi_acs_step`
+// zero dynamic heap allocations, dispatching through `sig::simd::viterbi_forward`
 // (PSHUFB/VPSHUFB/VTBL 16-entry LUT + saturating int16 ACS butterflies) and
 // supporting zero-tailed, truncated, and WAVA wrap-around tail-biting modes!
 class viterbi_decoder_t
@@ -417,7 +418,7 @@ public:
         !m_out_hi_u1.resize(half) ||
         !m_metrics_a.resize(n_states) ||
         !m_metrics_b.resize(n_states) ||
-        !m_decisions.resize(max_steps * n_states) ||
+        !m_decisions.resize(max_steps * decision_row_bytes(n_states)) ||
         !m_llr_scratch.resize(max_steps * spec.rate_inv))
     {
       return std::unexpected(error_e::out_of_memory);
@@ -432,6 +433,17 @@ public:
       m_out_lo_u1[j] = detail::conv_output_codeword((s_lo << 1) | 1U, spec.rate_inv, m_rev_polys, spec.invert_mask);
       m_out_hi_u1[j] = detail::conv_output_codeword((s_hi << 1) | 1U, spec.rate_inv, m_rev_polys, spec.invert_mask);
     }
+
+    // Symmetric when every generator taps both ends of the register (true of
+    // all the presets): checked on the tables themselves.
+    const auto all_streams = static_cast<uint8_t>((1U << spec.rate_inv) - 1U);
+    bool symmetric = true;
+    for (std::size_t j = 0; j < half; ++j)
+    {
+      const auto complement = static_cast<uint8_t>(~m_out_lo_u0[j] & all_streams);
+      symmetric = symmetric && m_out_hi_u0[j] == complement && m_out_lo_u1[j] == complement && m_out_hi_u1[j] == m_out_lo_u0[j];
+    }
+    m_symmetric = symmetric;
 
     m_valid = true;
     return {};
@@ -491,7 +503,6 @@ public:
     }
 
     const std::size_t n_states = m_spec.num_states();
-    const std::size_t half = n_states / 2;
 
     int16_t* prev_m = m_metrics_a.data();
     int16_t* next_m = m_metrics_b.data();
@@ -536,8 +547,7 @@ public:
     std::size_t st = final_state;
     for (std::size_t t = total_steps; t > info_len; --t)
     {
-      const uint8_t dec = m_decisions[(t - 1) * n_states + st];
-      st = (st >> 1) | (static_cast<std::size_t>(dec) * half);
+      st = (st >> 1) | (decision(t - 1, st) << (mem - 1));
     }
     (void)traceback_steps(info_len, st, info_out.first(info_len));
     return info_len;
@@ -592,76 +602,29 @@ private:
       int16_t*& prev_m,
       int16_t*& next_m) noexcept -> void
   {
-    const std::size_t n_states = m_spec.num_states();
-    const std::size_t half = n_states / 2;
-    const unsigned r_inv = m_spec.rate_inv;
-    const unsigned n_syms = 1U << r_inv;
-
-    alignas(16) int8_t sym_lut16[16]{};
-
-    for (std::size_t t = 0; t < total_steps; ++t)
-    {
-      std::array<int32_t, 4> l{};
-      int32_t abs_sum = 0;
-      for (unsigned r = 0; r < r_inv; ++r)
-      {
-        const int32_t v = coded_llrs[t * r_inv + r].raw;
-        l[r] = v;
-        abs_sum += (v < 0) ? -v : v;
-      }
-      // Dynamically right-shift only if sum of |L_r| exceeds 127 so low-SNR LLRs
-      // keep full 1-LSB resolution while high-SNR LLRs never clip int8_t!
-      while (abs_sum > 127)
-      {
-        abs_sum = 0;
-        for (unsigned r = 0; r < r_inv; ++r)
-        {
-          l[r] /= 2;
-          abs_sum += (l[r] < 0) ? -l[r] : l[r];
-        }
-      }
-
-      for (unsigned c = 0; c < n_syms; ++c)
-      {
-        int32_t corr = 0;
-        for (unsigned r = 0; r < r_inv; ++r)
-        {
-          corr += ((c >> r) & 1U) != 0U ? -l[r] : l[r];
-        }
-        sym_lut16[c] = static_cast<int8_t>(corr);
-      }
-
-      simd::viterbi_acs_step(
-          prev_m,
-          sym_lut16,
-          m_out_lo_u0.data(),
-          m_out_hi_u0.data(),
-          m_out_lo_u1.data(),
-          m_out_hi_u1.data(),
-          next_m,
-          m_decisions.data() + t * n_states,
-          half);
-
-      std::swap(prev_m, next_m);
-
-      // Periodic renormalization every 32 steps prevents int16_t overflow on arbitrarily long blocks.
-      if (((t + 1) & 31U) == 0U)
-      {
-        int16_t anchor = prev_m[0];
-        for (std::size_t s = 1; s < n_states; ++s)
-        {
-          if (prev_m[s] > anchor)
-          {
-            anchor = prev_m[s];
-          }
-        }
-        for (std::size_t s = 0; s < n_states; ++s)
-        {
-          const int32_t shifted = static_cast<int32_t>(prev_m[s]) - static_cast<int32_t>(anchor);
-          prev_m[s] = static_cast<int16_t>(std::max<int32_t>(shifted, -24000));
-        }
-      }
-    }
+    // One call for the whole recursion: through a call a step (two, with the
+    // dispatch), its nine arguments and the branch-metric table built around it
+    // cost the decoder about as much as the add-compare-select itself.
+    // Made here, not kept: it points into this decoder's buffers, which a copy
+    // does not share.
+    const simd::viterbi_trellis_t trellis{
+        .out_lo_u0 = m_out_lo_u0.data(),
+        .out_hi_u0 = m_out_hi_u0.data(),
+        .out_lo_u1 = m_out_lo_u1.data(),
+        .out_hi_u1 = m_out_hi_u1.data(),
+        .half_states = m_spec.num_states() / 2,
+        .rate_inv = m_spec.rate_inv,
+        .symmetric = m_symmetric,
+    };
+    int16_t* const final_m = simd::viterbi_forward(
+        trellis,
+        coded_llrs.first(total_steps * m_spec.rate_inv),
+        prev_m,
+        next_m,
+        m_decisions.data(),
+        decision_row_bytes(m_spec.num_states()));
+    next_m = (final_m == prev_m) ? next_m : prev_m;
+    prev_m = final_m;
   }
 
   [[nodiscard]] static auto argmax_state(const int16_t* metrics, std::size_t n_states) noexcept -> std::size_t
@@ -683,16 +646,43 @@ private:
   // writing decoded bits into `out` and returning the initial state at step 0.
   auto traceback_steps(std::size_t steps, std::size_t end_state, std::span<uint8_t> out) const noexcept -> std::size_t
   {
-    const std::size_t n_states = m_spec.num_states();
-    const std::size_t half = n_states / 2;
+    // half = n_states / 2 = 2^(memory - 1): a shift on the chain from one
+    // step's state to the next, where a multiply by `half` cost two cycles more.
+    const std::size_t top = m_spec.memory() - 1;
     std::size_t st = end_state;
     for (std::size_t t = steps; t > 0; --t)
     {
       out[t - 1] = static_cast<uint8_t>(st & 1U);
-      const uint8_t dec = m_decisions[(t - 1) * n_states + st];
-      st = (st >> 1) | (static_cast<std::size_t>(dec) * half);
+      st = (st >> 1) | (decision(t - 1, st) << top);
     }
     return st;
+  }
+
+  // Decisions are one bit per state (bit ns & 7 of byte ns / 8), in a row of at
+  // least 8 bytes per step. As bytes per state they were 64 a step at K = 7,
+  // 131 KB for a 2048-bit block: out of L1, so each load of the traceback, the
+  // chain from one step's state to the next, waited on L2. Packed they are 16
+  // KB, and up to 64 states a step's row is one 64-bit word whose address does
+  // not depend on the state, so the load leaves that chain.
+  [[nodiscard]] static constexpr auto decision_row_bytes(std::size_t n_states) noexcept -> std::size_t
+  {
+    return std::max<std::size_t>(8, n_states / 8);
+  }
+
+  [[nodiscard]] auto decision(std::size_t t, std::size_t st) const noexcept -> std::size_t
+  {
+    const std::size_t n_states = m_spec.num_states();
+    const uint8_t* const row = m_decisions.data() + t * decision_row_bytes(n_states);
+    if constexpr (std::endian::native == std::endian::little)
+    {
+      if (n_states <= 64)
+      {
+        uint64_t word = 0;
+        std::memcpy(&word, row, sizeof word);
+        return static_cast<std::size_t>((word >> st) & 1U);
+      }
+    }
+    return static_cast<std::size_t>((row[st >> 3] >> (st & 7U)) & 1U);
   }
 
   conv_code_spec_t m_spec{};
@@ -703,6 +693,7 @@ private:
   aligned_buffer_t<uint8_t> m_out_hi_u0;
   aligned_buffer_t<uint8_t> m_out_lo_u1;
   aligned_buffer_t<uint8_t> m_out_hi_u1;
+  bool m_symmetric = false;
   aligned_buffer_t<int16_t> m_metrics_a;
   aligned_buffer_t<int16_t> m_metrics_b;
   aligned_buffer_t<uint8_t> m_decisions;

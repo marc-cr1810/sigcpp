@@ -1114,21 +1114,19 @@ auto polar_transform_bytes(uint8_t* bits, std::size_t n) noexcept -> void
   }
 }
 
-auto viterbi_acs_step(
-    const int16_t* prev_metrics,
-    const int8_t* sym_lut16,
-    const uint8_t* out_lo_u0,
-    const uint8_t* out_hi_u0,
-    const uint8_t* out_lo_u1,
-    const uint8_t* out_hi_u1,
-    int16_t* next_metrics,
+auto viterbi_forward(
+    const viterbi_trellis_t& trellis,
+    std::span<const llr8_t> llrs,
+    int16_t* metrics,
+    int16_t* scratch,
     uint8_t* decisions,
-    std::size_t half_states) noexcept -> void
+    std::size_t row_bytes) noexcept -> int16_t*
 {
-  if (half_states > 0)
+  if (trellis.half_states == 0 || trellis.rate_inv < 2 || trellis.rate_inv > 4)
   {
-    active_table().viterbi_acs_i16(prev_metrics, sym_lut16, out_lo_u0, out_hi_u0, out_lo_u1, out_hi_u1, next_metrics, decisions, half_states);
+    return metrics;
   }
+  return active_table().viterbi_forward_i16(trellis, llrs.data(), llrs.size() / trellis.rate_inv, metrics, scratch, decisions, row_bytes);
 }
 
 auto crc32_ieee_update(

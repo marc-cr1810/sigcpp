@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -126,6 +127,176 @@ TEST_CASE("SIMD Viterbi decoder matches scalar oracle across all ISAs, K=5..9, p
       REQUIRE(count_bit_errors(info.span(), out.span()) == 0U);
     }
   }
+}
+
+namespace
+{
+
+// A plain Viterbi decoder for the reference: int32 metrics with no saturation
+// or renormalization, one byte per decision, and the branch metrics the
+// library's decoder documents (LLRs halved toward zero until the sum of their
+// magnitudes fits an int8_t; correlation +L for a 0 bit, -L for a 1). Ties go
+// to the lower predecessor and to the lowest final state, as the library's do.
+auto reference_viterbi(const conv_code_spec_t& spec, std::span<const llr8_t> llrs, std::span<uint8_t> out) -> void
+{
+  const std::size_t n_states = spec.num_states();
+  const std::size_t half = n_states / 2;
+  const std::size_t mem = spec.memory();
+  const unsigned r_inv = spec.rate_inv;
+  const std::size_t steps = llrs.size() / r_inv;
+  std::array<uint16_t, 4> rev{};
+  for (unsigned r = 0; r < r_inv; ++r)
+  {
+    rev[r] = detail::reflect_poly_k(spec.polys[r], spec.constraint_len);
+  }
+
+  constexpr int32_t NEG_INF = std::numeric_limits<int32_t>::min() / 2;
+  std::vector<int32_t> metric(n_states, NEG_INF);
+  std::vector<int32_t> next(n_states);
+  std::vector<uint8_t> dec(steps * n_states);
+  metric[0] = 0;
+  for (std::size_t t = 0; t < steps; ++t)
+  {
+    std::array<int32_t, 4> l{};
+    int32_t sum = 0;
+    for (unsigned r = 0; r < r_inv; ++r)
+    {
+      l[r] = llrs[t * r_inv + r].raw;
+      sum += l[r] < 0 ? -l[r] : l[r];
+    }
+    while (sum > 127)
+    {
+      sum = 0;
+      for (unsigned r = 0; r < r_inv; ++r)
+      {
+        l[r] /= 2;
+        sum += l[r] < 0 ? -l[r] : l[r];
+      }
+    }
+    for (std::size_t ns = 0; ns < n_states; ++ns)
+    {
+      int32_t cand[2]{};
+      for (std::size_t which = 0; which < 2; ++which)
+      {
+        const std::size_t p = (ns >> 1) + which * half;
+        const uint8_t code = detail::conv_output_codeword(static_cast<uint32_t>((p << 1) | (ns & 1U)), r_inv, rev, spec.invert_mask);
+        int32_t corr = 0;
+        for (unsigned r = 0; r < r_inv; ++r)
+        {
+          corr += ((code >> r) & 1U) != 0U ? -l[r] : l[r];
+        }
+        cand[which] = metric[p] + corr;
+      }
+      dec[t * n_states + ns] = cand[1] > cand[0] ? 1U : 0U;
+      next[ns] = std::max(cand[0], cand[1]);
+    }
+    std::swap(metric, next);
+  }
+
+  std::size_t st = 0;
+  if (spec.termination == conv_term_e::truncated)
+  {
+    st = static_cast<std::size_t>(std::max_element(metric.begin(), metric.end()) - metric.begin());
+  }
+  const std::size_t info_len = spec.termination == conv_term_e::zero_tailed ? steps - mem : steps;
+  for (std::size_t t = steps; t > 0; --t)
+  {
+    if (t <= info_len)
+    {
+      out[t - 1] = static_cast<uint8_t>(st & 1U);
+    }
+    st = (st >> 1) | (static_cast<std::size_t>(dec[(t - 1) * n_states + st]) << (mem - 1));
+  }
+}
+
+} // namespace
+
+TEST_CASE("Viterbi decoder matches a plain reference decoder bit for bit at K=3..9 on every ISA", "[fec][viterbi]")
+{
+  // Noisy enough that every block decodes with errors, so the survivors and the
+  // traceback are checked, not just a clean path; K=3 and 4 fill part of one
+  // decision byte, K=8 and 9 take more than one word a step. Large LLRs (to
+  // the halving rule) and erasures (zero) are mixed in. Each code comes in a
+  // form whose generators all tap both ends of the register (one table lookup
+  // a butterfly) and one whose last generator skips the oldest tap (four).
+  constexpr std::array<std::array<uint16_t, 2>, 7> POLYS = {{
+      {07U, 05U},
+      {017U, 015U},
+      {023U, 035U},
+      {053U, 075U},
+      {0133U, 0171U},
+      {0247U, 0371U},
+      {0561U, 0753U},
+  }};
+  prng_t rng(7019);
+  for (unsigned k = 3; k <= 9; ++k)
+  {
+    for (const unsigned r_inv : {2U, 3U, 4U})
+    {
+      for (const auto term : {conv_term_e::zero_tailed, conv_term_e::truncated})
+      {
+        for (const bool symmetric : {true, false})
+        {
+          conv_code_spec_t spec{};
+          spec.constraint_len = k;
+          spec.rate_inv = r_inv;
+          const uint16_t top = static_cast<uint16_t>(1U << (k - 1));
+          spec.polys = {POLYS[k - 3][0], POLYS[k - 3][1],
+                        static_cast<uint16_t>(POLYS[k - 3][0] ^ POLYS[k - 3][1] ^ top ^ 1U),
+                        static_cast<uint16_t>(top | 3U)};
+          if (!symmetric)
+          {
+            spec.polys[r_inv - 1] = static_cast<uint16_t>(spec.polys[r_inv - 1] & ~1U);
+          }
+          spec.termination = term;
+          spec.invert_mask = static_cast<uint8_t>(k & 1U);
+          REQUIRE(spec.valid());
+
+          const std::size_t info_len = (k & 1U) != 0U ? 333 : 1000;
+          conv_encoder_t enc(spec);
+          viterbi_decoder_t dec(spec, info_len);
+          REQUIRE(dec.valid());
+          std::vector<uint8_t> info(info_len);
+          for (auto& b : info)
+          {
+            b = static_cast<uint8_t>(rng.next_u64() & 1U);
+          }
+          std::vector<uint8_t> coded(enc.coded_length(info_len));
+          REQUIRE(enc.encode(info, coded).value() == coded.size());
+          aligned_buffer_t<llr8_t> llrs(coded.size());
+          for (std::size_t i = 0; i < coded.size(); ++i)
+          {
+            const double noise = rng.complex_normal_unit<double>().real() * 30.0 * std::sqrt(static_cast<double>(r_inv));
+            double v = (coded[i] != 0U ? -24.0 : 24.0) + noise;
+            if ((rng.next_u64() % 16U) == 0U)
+            {
+              v *= 6.0;
+            }
+            if ((rng.next_u64() % 32U) == 0U)
+            {
+              v = 0.0;
+            }
+            llrs[i].raw = static_cast<int8_t>(std::clamp(v, -127.0, 127.0));
+          }
+
+          std::vector<uint8_t> expected(info_len);
+          reference_viterbi(spec, llrs.span(), expected);
+          INFO("K=" << k << " rate 1/" << r_inv << (term == conv_term_e::truncated ? " truncated" : " zero-tailed")
+                    << (symmetric ? "" : ", asymmetric"));
+          CHECK(count_bit_errors(std::span<const uint8_t>(info), std::span<const uint8_t>(expected)) > 0U);
+          for (const auto arch : simd::supported_archs())
+          {
+            (void)simd::select_arch(arch);
+            std::vector<uint8_t> got(info_len, 2U);
+            REQUIRE(dec.decode(llrs.span(), got).value() == info_len);
+            INFO("arch " << simd::to_string(arch));
+            CHECK(got == expected);
+          }
+        }
+      }
+    }
+  }
+  (void)simd::reset_arch();
 }
 
 TEST_CASE("LTE QPP parameter table covers all 188 36.212 block sizes and every row is a valid permutation", "[fec][turbo][qpp]")

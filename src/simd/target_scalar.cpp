@@ -302,18 +302,18 @@ auto scalar_fft_stockham_stage_cf32(
   stockham_stage_portable(src, dst, twiddles, radix, sub_len, next_stride, inverse);
 }
 
-auto scalar_viterbi_acs_i16(
-    const int16_t* prev,
-    const int8_t* sym_lut16,
-    const uint8_t* lo_u0,
-    const uint8_t* hi_u0,
-    const uint8_t* lo_u1,
-    const uint8_t* hi_u1,
-    int16_t* next,
-    uint8_t* dec,
-    std::size_t half) noexcept -> void
+auto scalar_viterbi_forward_i16(
+    const viterbi_trellis_t& trellis,
+    const llr8_t* llrs,
+    std::size_t steps,
+    int16_t* metrics,
+    int16_t* scratch,
+    uint8_t* decisions,
+    std::size_t row_bytes) noexcept -> int16_t*
 {
-  scalar::viterbi_acs_tail(prev, sym_lut16, lo_u0, hi_u0, lo_u1, hi_u1, next, dec, 0, half);
+  // No vector step: the scalar tail runs every butterfly.
+  const auto none = [](auto&&...) noexcept -> std::size_t { return 0; };
+  return scalar::viterbi_forward_target(trellis, llrs, steps, metrics, scratch, decisions, row_bytes, none, none);
 }
 
 auto scalar_crc32_ieee(uint32_t state, const uint8_t* data, std::size_t len) noexcept -> uint32_t
@@ -770,7 +770,7 @@ const target_table_t SCALAR_TABLE = {
     .llr8_sat_add = scalar_llr8_sat_add,
     .nco_mix_cf32 = scalar_nco_mix_cf32,
     .fft_stockham_stage_cf32 = scalar_fft_stockham_stage_cf32,
-    .viterbi_acs_i16 = scalar_viterbi_acs_i16,
+    .viterbi_forward_i16 = scalar_viterbi_forward_i16,
     .crc32_ieee = scalar_crc32_ieee,
     .crc32c = scalar_crc32c,
     .ldpc_qc_layer_f32 = scalar_ldpc_qc_layer_f32,

@@ -813,19 +813,18 @@ auto sse41_turbo_lte_siso_f32(
   scalar::turbo_lte_siso_scalar(sys, apriori, par, tail6, k, ext_scale, exact_log_map, alpha_scratch, ext_out, app_out);
 }
 
-auto sse41_viterbi_acs_i16(
-    const int16_t* prev,
-    const int8_t* sym_lut16,
-    const uint8_t* lo_u0,
-    const uint8_t* hi_u0,
-    const uint8_t* lo_u1,
-    const uint8_t* hi_u1,
-    int16_t* next,
-    uint8_t* dec,
-    std::size_t half) noexcept -> void
+auto sse41_viterbi_forward_i16(
+    const viterbi_trellis_t& trellis,
+    const llr8_t* llrs,
+    std::size_t steps,
+    int16_t* metrics,
+    int16_t* scratch,
+    uint8_t* decisions,
+    std::size_t row_bytes) noexcept -> int16_t*
 {
-  const std::size_t j = acs_i16_sse(prev, sym_lut16, lo_u0, hi_u0, lo_u1, hi_u1, next, dec, half);
-  scalar::viterbi_acs_tail(prev, sym_lut16, lo_u0, hi_u0, lo_u1, hi_u1, next, dec, j, half);
+  return scalar::viterbi_forward_target(trellis, llrs, steps, metrics, scratch, decisions, row_bytes,
+                                        [](auto... a) noexcept { return acs_i16_sse(a...); },
+                                        [](auto... a) noexcept { return acs_i16_sse_sym(a...); });
 }
 
 auto sse41_crc32_ieee(uint32_t state, const uint8_t* data, std::size_t len) noexcept -> uint32_t
@@ -1135,7 +1134,7 @@ const target_table_t SSE41_TABLE = {
     .llr8_sat_add = sse41_llr8_sat_add,
     .nco_mix_cf32 = sse41_nco_mix_cf32,
     .fft_stockham_stage_cf32 = sse41_fft_stockham_stage_cf32,
-    .viterbi_acs_i16 = sse41_viterbi_acs_i16,
+    .viterbi_forward_i16 = sse41_viterbi_forward_i16,
     .crc32_ieee = sse41_crc32_ieee,
     .crc32c = sse41_crc32c,
     .ldpc_qc_layer_f32 = sse41_ldpc_qc_layer_f32,
