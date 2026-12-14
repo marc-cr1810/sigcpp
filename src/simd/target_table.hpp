@@ -51,13 +51,18 @@ inline constexpr std::size_t TWOPASS_MAX_M = 23;
 // 4-28% faster in double (384: 0.55 to 0.40 us) and up to 12% in float. Each
 // split costs 5-20 KB per target, precision and direction, so only these;
 // fft_twopass_split() picks them over any other split of the same length.
-// 512 points is 16 x 32, not 8 x 64: on a Cortex-A53 the 64-point codelet
+// 1024 points is 16 x 64, added for x86: in float 1.12x faster than
+// decimation in time on AVX2 and 1.11x on SSE4.1, which took it from 0.95x
+// of FFTW (MEASURE) to 1.01-1.04x; in double 1.10x and 1.19x. 32 x 32 was 2%
+// slower than decimation in time on AVX2 and 64 x 16 1.5% slower. On a
+// Cortex-A53 16 x 64 lost (float 6%, double 31%), so NEON skips it
+// (dispatch.cpp). 512 points is 16 x 32, not 8 x 64: on a Cortex-A53 the 64-point codelet
 // spills, and 8 x 64 ran 8% behind the decimation-in-time path (6.9 us)
 // where 16 x 32 takes 5.6; on SSE4.1 16 x 32 is 7% faster in float, and on
 // AVX2 level in float and 2% behind in double. 240 points is 12 x 20, not
 // 15 x 16: 12% faster on the A53 (2.73 to 2.40 us), 3-4% on SSE4.1 and AVX2
 // in float and 10% in double.
-inline constexpr std::array<std::array<std::size_t, 2>, 17> TWOPASS_FIXED = {{
+inline constexpr std::array<std::array<std::size_t, 2>, 18> TWOPASS_FIXED = {{
     {8, 8},
     {8, 9},
     {8, 10},
@@ -75,6 +80,7 @@ inline constexpr std::array<std::array<std::size_t, 2>, 17> TWOPASS_FIXED = {{
     {20, 32},
     {12, 64},
     {16, 32},
+    {16, 64},
 }};
 
 // The longest codelet any split has: the fixed ones go past TWOPASS_MAX_M.

@@ -587,8 +587,14 @@ constexpr std::array<std::size_t, 7> TWOPASS_FLOAT_SKIP = {104, 140, 168, 196, 2
 // codelets of 512, 640 and 768 spill. The 11-, 13- and 14-point codelets and
 // odd squares of small primes lost too. Other splits held up: 384 = 12 x 32
 // ran 1.21x faster than decimation in time.
-constexpr std::array<std::size_t, 18> TWOPASS_NEON_DOUBLE_SKIP = {
-    25, 36, 44, 49, 63, 77, 81, 121, 143, 169, 196, 224, 225, 252, 324, 512, 640, 768};
+// 1024 = 16 x 64 lost there too, by 31% (43.3 us against 33.0).
+constexpr std::array<std::size_t, 19> TWOPASS_NEON_DOUBLE_SKIP = {
+    25, 36, 44, 49, 63, 77, 81, 121, 143, 169, 196, 224, 225, 252, 324, 512, 640, 768, 1024};
+
+// Float lengths whose split ran slower on a Cortex-A53 than decimation in
+// time: 1024 = 16 x 64, by 6% (17.5 us against 16.5), the 64-point codelet
+// spilling as it does for 8 x 64.
+constexpr std::array<std::size_t, 1> TWOPASS_NEON_FLOAT_SKIP = {1024};
 
 template <std::size_t N>
 [[nodiscard]] constexpr auto listed(const std::array<std::size_t, N>& list, std::size_t n) noexcept -> bool
@@ -615,7 +621,8 @@ auto twopass_pays() noexcept -> bool
 auto fft_twopass_split(std::size_t n, float) noexcept -> std::array<std::size_t, 2>
 {
   const arch_e arch = active_arch();
-  if (!twopass_pays() || ((arch == arch_e::avx2 || arch == arch_e::avx512) && listed(TWOPASS_FLOAT_SKIP, n)))
+  if (!twopass_pays() || ((arch == arch_e::avx2 || arch == arch_e::avx512) && listed(TWOPASS_FLOAT_SKIP, n)) ||
+      (arch == arch_e::neon64 && listed(TWOPASS_NEON_FLOAT_SKIP, n)))
   {
     return {0, 0};
   }

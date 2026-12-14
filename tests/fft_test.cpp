@@ -1310,10 +1310,11 @@ TEST_CASE("Lengths the targets route differently match an independent reference 
   // is missing (19, 34, 38) and at even lengths (46, 58, 82), the float
   // two-pass skips (104, 252), the NEON double ones (121, 512, 768), Stockham
   // over decimation in time at 4 x odd (116, 260, 300, 396) and the lengths
-  // beside them that keep decimation in time (432, 720, 972, 1008), and a
-  // direct DFT past where it pays on x86 (71, 93).
-  constexpr std::array<std::size_t, 21> LENGTHS = {19, 34, 38, 46, 58, 71, 82, 93, 104, 116, 121,
-                                                   252, 260, 300, 396, 432, 512, 720, 768, 972, 1008};
+  // beside them that keep decimation in time (432, 720, 972, 1008), a direct
+  // DFT past where it pays on x86 (71, 93), and 1024, 16 x 64 on x86 and
+  // decimation in time on NEON.
+  constexpr std::array<std::size_t, 22> LENGTHS = {19, 34, 38, 46, 58, 71, 82, 93, 104, 116, 121,
+                                                   252, 260, 300, 396, 432, 512, 720, 768, 972, 1008, 1024};
   std::mt19937 rng(57);
   std::normal_distribution<double> g(0.0, 1.0);
   for (const std::size_t n : LENGTHS)

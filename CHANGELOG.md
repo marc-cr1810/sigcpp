@@ -332,6 +332,11 @@ is a compile error at the old call site, not a silent change of meaning.
     window energy as a running sum. It reports the same detections as calling
     `step()` on every sample, with scores equal to rounding, and leaves the
     same state. A53, 63-sample preamble: 2.7 to 15.5 MS/s; x86 5.8x.
+- 1024-point FFTs on x86 run as two passes of 16- and 64-point codelets
+  instead of decimation in time: float 1.12x faster on AVX2 and 1.11x on
+  SSE4.1, double 1.10x and 1.19x. Against FFTW (MEASURE) on AVX2 that is
+  1.01-1.04x, was 0.95x. NEON keeps decimation in time, which the split lost
+  to on a Cortex-A53 (float 6%, double 31%).
 - Faster single-frame QC-LDPC decoding: each layer's check rows sit a whole
   number of vectors apart (802.11's z = 27 padded to 28 on ARM, 32 on x86),
   the extra rows unread, so the layer kernel no longer finishes 3 rows of
