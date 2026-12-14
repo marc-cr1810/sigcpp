@@ -123,7 +123,7 @@ Real-input FFT (`rfft_plan_t` against FFTW r2c `MEASURE`): sigcpp runs at 0.88�
 | FFT convolution (overlap-save) | 1025 taps | 386 | 4908 | 13× | same taps, 4e-7 |
 | FIR decimator | ×4, 65 taps | 208 | 472 | 2.3× | same taps, 1e-7 |
 | FIR interpolator | ×4, 65 taps | 1484 | 3515 | 2.4× | same taps, 1e-7 |
-| rational resampler | 3/2, 16 taps/arm | 1275 | 2553 | 2.0× | own designs |
+| rational resampler | 3/2, 16 taps/arm | 409 | 1588 | 3.9× | own designs |
 | arbitrary resampler | rate 1.2345 | 1153 | 2929 | 2.5× | see below |
 | NCO mix down | | 76 | 847 | 11× | error vs exact: sigcpp 3e-7, liquid 3e-3 |
 | IIR Butterworth | order 6 | 337 | 3356 | 10× | each designs its own, 6e-7 |
@@ -139,7 +139,7 @@ The arbitrary resampler is 1.8–5.8× faster than liquid's `resamp` across rati
 | AGC | `set_gain_interval(64)` | 112 | 3327 | 30× | settles at RMS 1.00 |
 | PFB channelizer | 16 channels, 12 taps/ch | 575 | 1590 | 2.8× | own prototypes |
 | PFB channelizer | 64 channels, 12 taps/ch | 463 | 1805 | 3.9× | own prototypes |
-| CMA equalizer | 11 taps | 4160 | 9385 | 2.3× | own update rules |
+| CMA equalizer | 11 taps | 1512 | 5133 | 3.4× | own update rules |
 | Welch PSD | 1024, 50% overlap, Hann | 234 | 3303 | 14× | spectra agree to 0.09 dB |
 
 The two AGC loops regulate different things. sigcpp's per-sample loop works in the log domain, so it holds the geometric mean of |y| at the target. On complex Gaussian noise that puts the RMS at e^(γ/2) ≈ 1.33. liquid regulates power. On a constant-envelope signal both settle at the same level. The block-gain mode regulates mean power.
@@ -312,13 +312,13 @@ The power-of-two tables store each twiddle once on AArch64, half the x86 layout.
 | FIR, 129 taps | 8317 | 17215 | 2.07× | **0.92×** |
 | FIR decimator ×4, 65 taps | 1361 | 3814 | 2.80× | 1.48× |
 | FIR interpolator ×4, 65 taps | 7269 | 26800 | 3.69× | 1.77× |
-| rational resampler 3/2 | 6771 | 10329 | 1.53× | |
+| rational resampler 3/2 | 4105 | 10280 | 2.50× | 1.53× |
 | PFB channelizer, 16 / 64 ch | 3625 / 3512 | 7613 / 9966 | 2.10× / 2.84× | 1.59× / 2.13× |
 | IIR, 6th-order Butterworth | 1231 | 5758 | 4.68× | 3.45× |
 | DC blocker | 566 | 4514 | 7.98× | |
 | NCO mix down | 854 | 3773 | 4.42× | |
 | AGC, block gain | 689 | 12124 | 17.6× | |
-| CMA equalizer, 11 taps | 18066 | 47108 | 2.61× | |
+| CMA equalizer, 11 taps | 10510 | 47033 | 4.47× | 2.61× |
 | Welch PSD, 1024 | 3245 | 14234 | 4.39× | |
 | real FFT, 1024 / 65536 | 9.0 / 3369 | 17.6 / 3735 | 1.96× / 1.11× | |
 | 16-QAM / 64-QAM hard demod | 535 / 648 | 4185 / 5004 | 7.82× / 7.72× | 2.33× / 2.60× |
@@ -343,6 +343,10 @@ The power-of-two tables store each twiddle once on AArch64, half the x86 layout.
 Every sigcpp decoder gives the same bit and block error rates as before its NEON kernel. Viterbi (K = 7, rate 1/2, 2048 bits) runs at 99 µs against turbofec's 200 µs, 2.02×, with the same six bit errors at 4 dB; it was 205 µs (0.97×) before its 64-state NEON kernel.
 
 **The modulators.** QPSK and QAM modulation looked each symbol up through a chain of byte loads, shifts and ors, then a table load waiting on it and a store waiting on that: 15 cycles a QPSK symbol and 22 a 64-QAM one, which an in-order core cannot overlap. A symbol's bits now come from one load and one multiply, four symbols a pass. GMSK modulation ran a FIR step, a phase wrap and a sine/cosine per sample, 200 cycles each; it now runs the Gaussian pulse through the block FIR and the phase through the FM modulator's NEON kernel. The real-valued block FIR under it was the generic one-output-at-a-time loop: now sixteen outputs a pass, 4.7× faster at 17 taps, 3.4× at 33, 2.7× at 65.
+
+**The resamplers and the CMA equalizer.**
+- **Resamplers.** NEON ran the generic block kernel, which compiled to one output at a time with separate multiplies and adds. A NEON kernel now computes two outputs at once with fused multiply-adds, and the rational resampler's scheduler compares where it used to divide (an integer divide per output, tens of cycles here). Rational 3/2 went from 6771 to 4105 µs, and the arbitrary resampler is 1.3x faster at every ratio (1.2345: 7225 to 5560 µs). What limits it now is a property of this core: a 128-bit load does not issue alongside NEON arithmetic, so the inner loop costs its loads plus its FMAs rather than the larger of the two (measured in a steady-state loop: 17.5 cycles for the 8 loads, 11.3 for the 4 FMAs, 33.6 together). Alignment makes no difference: windows all 16-byte aligned, all 8 bytes off, or mixed as a real run gives them all take 32 ns an output at 16 taps. Two-register `ld1` loads shorten a long loop by 15%, but for 16 taps the loop runs four times an output pair, and the saving is lost in the per-output setup and reduction.
+- **CMA equalizer.** Its tap update multiplied `std::complex` values, and without `-ffast-math` each product carries a NaN check and a library call for that case, which cost more than the update and kept it from vectorizing. Written out in real arithmetic, with the output and window energy summed in one inline pass instead of a dispatched call per sample, it runs 1.72x faster (18090 to 10510 µs).
 
 **The IIR cascade, the QAM slicer and the frame correlator.** These are header code, faster on x86 too, and none needed a NEON kernel:
 - **IIR.** `biquad_sos_t` ran its sections one after another on each sample, with the state stored and reloaded every sample and the section count known only at run time: about 100 cycles a complex sample for three sections. With the count fixed at compile time, the state in registers, a complex sample's I and Q as the two lanes of one vector, and the sections skewed so section i filters sample t - i, it is 2.5x faster (21.5 to 54 MS/s in `sigcpp-bench`). The output is bit for bit `step()`'s.

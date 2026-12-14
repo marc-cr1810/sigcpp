@@ -332,6 +332,18 @@ is a compile error at the old call site, not a silent change of meaning.
     window energy as a running sum. It reports the same detections as calling
     `step()` on every sample, with scores equal to rounding, and leaves the
     same state. A53, 63-sample preamble: 2.7 to 15.5 MS/s; x86 5.8x.
+- Faster resamplers on NEON and a faster CMA equalizer everywhere:
+  - A NEON kernel for the complex polyphase and arbitrary resamplers (NEON
+    ran the generic loop), two outputs at a time with fused multiply-adds,
+    and the rational scheduler compares where it divided per output.
+    Cortex-A53: rational 3/2 1.65x (6771 to 4105 µs per 65536 samples),
+    arbitrary 1.3x at every ratio; x86 rational 1.69x.
+  - `cma_equalizer_t` and `nlms_equalizer_t` spell their complex products out
+    in real arithmetic (`std::complex`'s operator* checks every product for
+    NaN and kept the tap update from vectorizing) and, up to 32 taps, sum the
+    output and window energy in one inline pass rather than a dispatched call
+    per sample. CMA, 11 taps: A53 1.72x, x86 1.57x. For finite values the
+    update is the same arithmetic.
 - The reference-vector tests read `SIGCPP_VECTORS_DIR` when it is set, so a
   cross-built test binary can run on a board that has no source tree.
 - [docs/stability.md](docs/stability.md): what is tested where, what is

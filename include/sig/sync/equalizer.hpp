@@ -29,6 +29,16 @@ namespace detail
 // CMA need the two together -- the energy is what normalizes the step -- and
 // taking them in one pass is why these are a kernel rather than a dispatched
 // dot_product followed by a dispatched energy over the same window.
+//
+// Up to ADAPTIVE_INLINE_TAPS taps the sweep is written out here instead: an
+// equalizer is a few taps (CMA's usual 11 is 22 complex multiply-adds), and
+// a dispatched call costs as much as the sweep. Complex products are spelled
+// out in real arithmetic, as std::complex's operator* is not: without
+// -ffast-math it checks every product for NaN and keeps a library call for
+// that case, which also stops it vectorizing. Two sets of accumulators, for
+// even and odd taps, let an in-order core overlap them.
+inline constexpr std::size_t ADAPTIVE_INLINE_TAPS = 32;
+
 template <real_sample_c T>
 inline auto adaptive_eval(
     std::span<const std::complex<T>> win,
@@ -39,20 +49,37 @@ inline auto adaptive_eval(
   const std::size_t n = std::min(win.size(), weights.size());
   if constexpr (std::is_same_v<T, float>)
   {
-    simd::adaptive_fir_eval_cf32(win.data(), weights.data(), n, &y_out, &energy_out);
-  }
-  else
-  {
-    std::complex<T> y{};
-    T en{0};
-    for (std::size_t i = 0; i < n; ++i)
+    if (n > ADAPTIVE_INLINE_TAPS)
     {
-      y += win[i] * weights[i];
-      en += win[i].real() * win[i].real() + win[i].imag() * win[i].imag();
+      simd::adaptive_fir_eval_cf32(win.data(), weights.data(), n, &y_out, &energy_out);
+      return;
     }
-    y_out = y;
-    energy_out = en;
   }
+  const T* w = reinterpret_cast<const T*>(win.data());
+  const T* h = reinterpret_cast<const T*>(weights.data());
+  T yr0{0}, yi0{0}, e0{0};
+  T yr1{0}, yi1{0}, e1{0};
+  std::size_t i = 0;
+  for (; i + 2 <= n; i += 2)
+  {
+    const T wr0 = w[2 * i], wi0 = w[2 * i + 1], hr0 = h[2 * i], hi0 = h[2 * i + 1];
+    const T wr1 = w[2 * i + 2], wi1 = w[2 * i + 3], hr1 = h[2 * i + 2], hi1 = h[2 * i + 3];
+    yr0 += wr0 * hr0 - wi0 * hi0;
+    yi0 += wr0 * hi0 + wi0 * hr0;
+    e0 += wr0 * wr0 + wi0 * wi0;
+    yr1 += wr1 * hr1 - wi1 * hi1;
+    yi1 += wr1 * hi1 + wi1 * hr1;
+    e1 += wr1 * wr1 + wi1 * wi1;
+  }
+  if (i < n)
+  {
+    const T wr0 = w[2 * i], wi0 = w[2 * i + 1], hr0 = h[2 * i], hi0 = h[2 * i + 1];
+    yr0 += wr0 * hr0 - wi0 * hi0;
+    yi0 += wr0 * hi0 + wi0 * hr0;
+    e0 += wr0 * wr0 + wi0 * wi0;
+  }
+  y_out = {yr0 + yr1, yi0 + yi1};
+  energy_out = e0 + e1;
 }
 
 // weights[i] += step * conj(win[i]).
@@ -65,6 +92,11 @@ inline auto adaptive_eval(
 // one machine is worse than a loop that is already fast everywhere.
 //
 // It is here rather than in each class so the two equalizers cannot drift apart.
+//
+// The product is written out in real arithmetic: std::complex's operator*
+// checks each result for NaN and keeps a library call for that case, which
+// cost more than the update itself and kept it from vectorizing. For finite
+// values it is the same arithmetic.
 template <real_sample_c T>
 inline auto adaptive_update(
     std::span<const std::complex<T>> win,
@@ -72,9 +104,17 @@ inline auto adaptive_update(
     std::complex<T> step) noexcept -> void
 {
   const std::size_t n = std::min(win.size(), weights.size());
+  const T* w = reinterpret_cast<const T*>(win.data());
+  T* h = reinterpret_cast<T*>(weights.data());
+  const T sr = step.real();
+  const T si = step.imag();
   for (std::size_t i = 0; i < n; ++i)
   {
-    weights[i] += step * std::conj(win[i]);
+    // (sr + j si)(wr - j wi) = (sr wr + si wi) + j (si wr - sr wi)
+    const T wr = w[2 * i];
+    const T wi = w[2 * i + 1];
+    h[2 * i] += sr * wr + si * wi;
+    h[2 * i + 1] += si * wr - sr * wi;
   }
 }
 

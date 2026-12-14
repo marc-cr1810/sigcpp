@@ -815,6 +815,87 @@ TEST_CASE("FIR block paths are invariant to how the input is chunked", "[filter]
 // only the outputs written, so the caller could not tell which inputs to offer
 // again; now it reports both counts, and resuming from `consumed` with small
 // output buffers reproduces one large call exactly.
+TEST_CASE("Complex resamplers equal resampling the real and imaginary parts apart", "[filter][resampler]")
+{
+  // The complex-float block kernel (NEON has its own) checked against the
+  // real-sample path, which has its own kernel: the same filter run on each
+  // part must give the same output to rounding. Odd tap counts reach the
+  // kernels' tails, odd output counts their single-output path, and the
+  // chunks the schedulers' resumption with input left over or short.
+  using cf = std::complex<float>;
+  constexpr std::size_t N = 3001;
+  std::mt19937 rng(9);
+  std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+  std::vector<cf> in(N);
+  std::vector<float> re(N);
+  std::vector<float> im(N);
+  for (std::size_t i = 0; i < N; ++i)
+  {
+    in[i] = {d(rng), d(rng)};
+    re[i] = in[i].real();
+    im[i] = in[i].imag();
+  }
+  const auto run = [&](auto& rc, auto& rr, auto& ri)
+  {
+    std::vector<cf> oc(4 * N);
+    std::vector<float> orr(4 * N);
+    std::vector<float> oi(4 * N);
+    std::size_t pc = 0;
+    std::size_t pr = 0;
+    std::size_t pi = 0;
+    std::size_t pos = 0;
+    for (const std::size_t chunk : {1U, 7U, 2U, 300U, 33U, 1000U, 5U, 2000U})
+    {
+      const std::size_t len = std::min(chunk, N - pos);
+      const auto c = rc.process(std::span<const cf>(in).subspan(pos, len), std::span(oc).subspan(pc));
+      const auto r = rr.process(std::span<const float>(re).subspan(pos, len), std::span(orr).subspan(pr));
+      const auto q = ri.process(std::span<const float>(im).subspan(pos, len), std::span(oi).subspan(pi));
+      REQUIRE(c.consumed == len);
+      REQUIRE(r.consumed == len);
+      REQUIRE(q.consumed == len);
+      pc += c.produced;
+      pr += r.produced;
+      pi += q.produced;
+      pos += len;
+    }
+    REQUIRE(pc == pr);
+    REQUIRE(pc == pi);
+    REQUIRE(pc > N / 3);
+    for (std::size_t k = 0; k < pc; ++k)
+    {
+      INFO("output " << k);
+      REQUIRE_THAT(oc[k].real(), WithinAbs(orr[k], 2e-5));
+      REQUIRE_THAT(oc[k].imag(), WithinAbs(oi[k], 2e-5));
+    }
+  };
+
+  for (const auto& [l, m, taps] : std::array<std::array<std::size_t, 3>, 4>{{{3, 2, 17}, {3, 4, 16}, {5, 7, 13}, {2, 1, 5}}})
+  {
+    INFO("polyphase " << l << "/" << m << ", " << taps << " taps");
+    polyphase_resampler_t<cf> rc(l, m, taps, 60.0);
+    polyphase_resampler_t<float> rr(l, m, taps, 60.0);
+    polyphase_resampler_t<float> ri(l, m, taps, 60.0);
+    run(rc, rr, ri);
+  }
+  for (const double rate : {1.5, 0.7183, 2.25})
+  {
+    for (const auto blend : {arm_blend_e::interpolated, arm_blend_e::nearest})
+    {
+      INFO("arbitrary " << rate << (blend == arm_blend_e::nearest ? " nearest" : " interpolated"));
+      arbitrary_resampler_t<cf> rc;
+      arbitrary_resampler_t<float> rr;
+      arbitrary_resampler_t<float> ri;
+      REQUIRE(rc.configure(rate, 15, 32, 60.0));
+      REQUIRE(rr.configure(rate, 15, 32, 60.0));
+      REQUIRE(ri.configure(rate, 15, 32, 60.0));
+      rc.set_arm_blend(blend);
+      rr.set_arm_blend(blend);
+      ri.set_arm_blend(blend);
+      run(rc, rr, ri);
+    }
+  }
+}
+
 TEST_CASE("Rate changers report where to resume when the output fills early", "[filter][multirate][io]")
 {
   constexpr std::size_t N = 1000;

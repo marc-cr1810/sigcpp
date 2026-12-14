@@ -227,6 +227,8 @@ public:
       std::array<uint32_t, BLOCK> pos{};
       std::array<uint32_t, BLOCK> arm{};
       std::array<float, BLOCK> frc{};
+      const std::size_t decim_whole = m_decim / m_interp;
+      const std::size_t decim_rem = m_decim % m_interp;
       while (out_idx < out.size() && in_idx >= taps)
       {
         std::size_t nb = 0;
@@ -238,18 +240,13 @@ public:
         const std::size_t room = std::min(BLOCK, out.size() - out_idx);
         while (nb < room)
         {
-          while (needed > 0)
+          // Take the samples this output still needs, or all there are.
+          const std::size_t take = std::min(needed, in.size() - bi);
+          bi += take;
+          needed -= take;
+          if (needed > 0)
           {
-            if (bi >= in.size())
-            {
-              starved = true;
-              break;
-            }
-            ++bi;
-            --needed;
-          }
-          if (starved)
-          {
+            starved = true;
             break;
           }
           // The newest sample of this window is in[bi - 1], so the oldest is
@@ -258,9 +255,12 @@ public:
           arm[nb] = static_cast<uint32_t>(a);
           ++nb;
 
-          const std::size_t next = a + m_decim;
-          needed = next / m_interp;
-          a = next % m_interp;
+          // a + decim = (a + rem) + whole * interp, with a + rem < 2 * interp:
+          // a compare instead of an integer divide (tens of cycles on small cores).
+          const std::size_t next = a + decim_rem;
+          const bool wraps = next >= m_interp;
+          needed = decim_whole + (wraps ? 1U : 0U);
+          a = wraps ? next - m_interp : next;
         }
 
         if (nb == 0)
@@ -849,18 +849,13 @@ private:
       const std::size_t room = std::min(BLOCK, out.size() - out_idx);
       while (nb < room)
       {
-        while (needed > 0)
+        // Take the samples this output still needs, or all there are.
+        const std::size_t take = std::min(needed, in.size() - bi);
+        bi += take;
+        needed -= take;
+        if (needed > 0)
         {
-          if (bi >= in.size())
-          {
-            starved = true;
-            break;
-          }
-          ++bi;
-          --needed;
-        }
-        if (starved)
-        {
+          starved = true;
           break;
         }
         const auto [a, f] = arm_and_frac(mu * arms_d);

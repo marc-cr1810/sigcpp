@@ -2022,6 +2022,140 @@ auto neon64_fir_block_f32(
   }
 }
 
+// Resampler outputs two at a time. The generic loop compiled to one output at
+// a time, fmul then fadd into two accumulators, and a reduction through the
+// stack: about 136 cycles a 16-tap output on the A53, where the loads alone
+// need about 35. Two independent outputs give the in-order core something to
+// issue while each FMA waits on the one before, and their reductions stay in
+// registers. The banks are the duplicated ones ([h0, h0, h1, h1, ...]), so a
+// complex window times real taps is a flat elementwise multiply-add whose
+// even and odd lanes are the real and imaginary sums. With interpolation the
+// taps are h + f * d, as in the generic kernel.
+template <bool Interpolated>
+SIG_ALWAYS_INLINE auto neon64_resamp_taps(const float* h, const float* d, float32x4_t f, std::size_t i) noexcept -> float32x4_t
+{
+  if constexpr (Interpolated)
+  {
+    return vfmaq_f32(vld1q_f32(h + i), vld1q_f32(d + i), f);
+  }
+  else
+  {
+    (void)d;
+    (void)f;
+    return vld1q_f32(h + i);
+  }
+}
+
+template <bool Interpolated>
+SIG_ALWAYS_INLINE auto neon64_resamp_taps2(const float* h, const float* d, float32x2_t f, std::size_t i) noexcept -> float32x2_t
+{
+  if constexpr (Interpolated)
+  {
+    return vfma_f32(vld1_f32(h + i), vld1_f32(d + i), f);
+  }
+  else
+  {
+    (void)d;
+    (void)f;
+    return vld1_f32(h + i);
+  }
+}
+
+// One complex output from its lane accumulators: the even lanes are real, the
+// odd ones imaginary.
+SIG_ALWAYS_INLINE auto neon64_resamp_reduce(float32x4_t a0, float32x4_t a1, float32x2_t t) noexcept -> float32x2_t
+{
+  const float32x4_t a = vaddq_f32(a0, a1);
+  return vadd_f32(vadd_f32(vget_low_f32(a), vget_high_f32(a)), t);
+}
+
+template <bool Interpolated>
+auto neon64_resamp_arb_block_impl(
+    const std::complex<float>* __restrict in,
+    const float* __restrict bank_dup,
+    const float* __restrict diff_dup,
+    const uint32_t* __restrict pos,
+    const uint32_t* __restrict arm,
+    const float* __restrict frac,
+    std::size_t count,
+    std::size_t taps,
+    std::complex<float>* __restrict out) noexcept -> void
+{
+  const std::size_t n2 = 2 * taps;
+  const std::size_t n8 = n2 - (n2 % 8);
+  const std::size_t n4 = n2 - (n2 % 4);
+  float* const of = reinterpret_cast<float*>(out);
+  const auto window = [&](std::size_t j) noexcept { return reinterpret_cast<const float*>(in + pos[j]); };
+  const auto bank = [&](const float* b, std::size_t j) noexcept { return b + static_cast<std::size_t>(arm[j]) * n2; };
+  const auto blend = [&](std::size_t j) noexcept { return Interpolated ? frac[j] : 0.0f; };
+
+  std::size_t j = 0;
+  for (; j + 2 <= count; j += 2)
+  {
+    const float* wa = window(j);
+    const float* wb = window(j + 1);
+    const float* ha = bank(bank_dup, j);
+    const float* hb = bank(bank_dup, j + 1);
+    const float* da = Interpolated ? bank(diff_dup, j) : nullptr;
+    const float* db = Interpolated ? bank(diff_dup, j + 1) : nullptr;
+    const float32x4_t fa = vdupq_n_f32(blend(j));
+    const float32x4_t fb = vdupq_n_f32(blend(j + 1));
+    float32x4_t a0 = vdupq_n_f32(0.0f);
+    float32x4_t a1 = a0;
+    float32x4_t b0 = a0;
+    float32x4_t b1 = a0;
+    std::size_t i = 0;
+    for (; i < n8; i += 8)
+    {
+      a0 = vfmaq_f32(a0, vld1q_f32(wa + i), neon64_resamp_taps<Interpolated>(ha, da, fa, i));
+      b0 = vfmaq_f32(b0, vld1q_f32(wb + i), neon64_resamp_taps<Interpolated>(hb, db, fb, i));
+      a1 = vfmaq_f32(a1, vld1q_f32(wa + i + 4), neon64_resamp_taps<Interpolated>(ha, da, fa, i + 4));
+      b1 = vfmaq_f32(b1, vld1q_f32(wb + i + 4), neon64_resamp_taps<Interpolated>(hb, db, fb, i + 4));
+    }
+    if (i < n4)
+    {
+      a0 = vfmaq_f32(a0, vld1q_f32(wa + i), neon64_resamp_taps<Interpolated>(ha, da, fa, i));
+      b0 = vfmaq_f32(b0, vld1q_f32(wb + i), neon64_resamp_taps<Interpolated>(hb, db, fb, i));
+      i += 4;
+    }
+    float32x2_t ta = vdup_n_f32(0.0f);
+    float32x2_t tb = ta;
+    if (i < n2)
+    {
+      ta = vmul_f32(vld1_f32(wa + i), neon64_resamp_taps2<Interpolated>(ha, da, vget_low_f32(fa), i));
+      tb = vmul_f32(vld1_f32(wb + i), neon64_resamp_taps2<Interpolated>(hb, db, vget_low_f32(fb), i));
+    }
+    vst1_f32(of + 2 * j, neon64_resamp_reduce(a0, a1, ta));
+    vst1_f32(of + 2 * j + 2, neon64_resamp_reduce(b0, b1, tb));
+  }
+  if (j < count)
+  {
+    const float* wa = window(j);
+    const float* ha = bank(bank_dup, j);
+    const float* da = Interpolated ? bank(diff_dup, j) : nullptr;
+    const float32x4_t fa = vdupq_n_f32(blend(j));
+    float32x4_t a0 = vdupq_n_f32(0.0f);
+    float32x4_t a1 = a0;
+    std::size_t i = 0;
+    for (; i < n8; i += 8)
+    {
+      a0 = vfmaq_f32(a0, vld1q_f32(wa + i), neon64_resamp_taps<Interpolated>(ha, da, fa, i));
+      a1 = vfmaq_f32(a1, vld1q_f32(wa + i + 4), neon64_resamp_taps<Interpolated>(ha, da, fa, i + 4));
+    }
+    if (i < n4)
+    {
+      a0 = vfmaq_f32(a0, vld1q_f32(wa + i), neon64_resamp_taps<Interpolated>(ha, da, fa, i));
+      i += 4;
+    }
+    float32x2_t ta = vdup_n_f32(0.0f);
+    if (i < n2)
+    {
+      ta = vmul_f32(vld1_f32(wa + i), neon64_resamp_taps2<Interpolated>(ha, da, vget_low_f32(fa), i));
+    }
+    vst1_f32(of + 2 * j, neon64_resamp_reduce(a0, a1, ta));
+  }
+}
+
 auto neon64_resamp_arb_block_cf32(
     const std::complex<float>* in,
     const float* bank_rev,
@@ -2034,7 +2168,14 @@ auto neon64_resamp_arb_block_cf32(
     bool interpolated,
     std::complex<float>* out) noexcept -> void
 {
-  resamp_arb_block_generic(in, bank_rev, diff_rev, pos, arm, frac, count, taps, interpolated, out);
+  if (interpolated)
+  {
+    neon64_resamp_arb_block_impl<true>(in, bank_rev, diff_rev, pos, arm, frac, count, taps, out);
+  }
+  else
+  {
+    neon64_resamp_arb_block_impl<false>(in, bank_rev, diff_rev, pos, arm, frac, count, taps, out);
+  }
 }
 
 auto neon64_fm_discriminate_cf32(
