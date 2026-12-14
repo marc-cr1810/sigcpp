@@ -997,6 +997,60 @@ TEST_CASE("A misaligned output gives the aligned output's bits, staged or not", 
   }
 }
 
+// Long powers of two in float run in four steps on ARM when the scratch
+// allows (staged_scratch_size()), and their DIT tables when it does not. On
+// any target: every way of calling gives the right transform, the plan's own
+// scratch and staged caller scratch give the same bits.
+TEST_CASE("Long power-of-two plans agree across scratch sizes and in place", "[fft][plan][fourstep]")
+{
+  using cf = std::complex<float>;
+  for (const std::size_t n : {std::size_t{65536}, std::size_t{131072}})
+  {
+    INFO("n=" << n);
+    sig::fft_plan_t<float> plan(n);
+    REQUIRE(plan.valid());
+    REQUIRE(plan.scratch_size() == 0U);
+    std::mt19937 rng(static_cast<unsigned>(n));
+    std::uniform_real_distribution<double> dist(-1.0, 1.0);
+    std::vector<std::complex<double>> src(n);
+    for (auto& x : src)
+    {
+      x = {dist(rng), dist(rng)};
+    }
+    for (const bool inverse : {false, true})
+    {
+      INFO("inverse=" << inverse);
+      const auto ref = ref_fft_pow2(src, inverse);
+      sig::aligned_buffer_t<cf> in(n);
+      for (std::size_t i = 0; i < n; ++i)
+      {
+        in[i] = {static_cast<float>(src[i].real()), static_cast<float>(src[i].imag())};
+      }
+      const auto run = [&](const sig::fft_plan_t<float>& p, std::span<const cf> x, std::span<cf> y, std::span<cf> scr) {
+        return inverse ? p.inverse(x, y, scr, sig::fft_norm_e::none) : p.forward(x, y, scr, sig::fft_norm_e::none);
+      };
+      sig::aligned_buffer_t<cf> own(n);
+      REQUIRE((inverse ? plan.inverse(in.span(), own.span(), sig::fft_norm_e::none)
+                       : plan.forward(in.span(), own.span(), sig::fft_norm_e::none)));
+      CHECK(rel_rms_error(own.data(), ref) < 2e-6);
+
+      sig::aligned_buffer_t<cf> scr(plan.staged_scratch_size() + 1);
+      sig::aligned_buffer_t<cf> got(n);
+      REQUIRE(run(plan, in.span(), got.span(), scr.span().first(plan.staged_scratch_size())));
+      CHECK(std::memcmp(got.data(), own.data(), n * sizeof(cf)) == 0);
+      REQUIRE(run(plan, in.span(), got.span(), scr.span().first(plan.scratch_size())));
+      CHECK(rel_rms_error(got.data(), ref) < 2e-6);
+
+      sig::aligned_buffer_t<cf> io(n);
+      std::copy_n(in.data(), n, io.data());
+      REQUIRE((inverse ? plan.inverse(io.span(), io.span(), sig::fft_norm_e::none)
+                       : plan.forward(io.span(), io.span(), sig::fft_norm_e::none)));
+      // The DIT path takes a different first pass in place, so to rounding.
+      CHECK(rel_rms_error(io.data(), ref) < 2e-6);
+    }
+  }
+}
+
 TEST_CASE("Odd and twice-odd plans match an independent reference on every target", "[fft][stockham]")
 {
   // The Stockham path, for lengths not divisible by four. Chosen to reach each

@@ -332,6 +332,16 @@ is a compile error at the old call site, not a silent change of meaning.
     window energy as a running sum. It reports the same detections as calling
     `step()` on every sample, with scores equal to rounding, and leaves the
     same state. A53, 63-sample preamble: 2.7 to 15.5 MS/s; x86 5.8x.
+- Long power-of-two FFTs on ARM (float, from 65536 points) run in four
+  steps: column transforms a block of 16 columns at a time, the twiddles,
+  then row transforms, so the data passes through memory twice instead of
+  once per radix stage. Cortex-A53: 65536 points from 101-139 ns a point
+  (which of the two depended on the process) to 63-66, 1.6-2x from 64K to
+  512K points and 1.45x at 1M. The output differs from the DIT path's by
+  rounding (1.7e-7 of its RMS). The faster path needs
+  `staged_scratch_size()` of scratch; a shared `const` plan given only
+  `scratch_size()` (still 0) runs the DIT tables as before. x86 keeps the
+  DIT path, which measured 2.1x faster there at 65536 and 3.1x at 262144.
 - A faster CMA equalizer for float, up to 32 taps on ARM and at any length
   elsewhere. Each output is computed from weights one update old plus a
   correction from the input alone, so the weight update no longer sits

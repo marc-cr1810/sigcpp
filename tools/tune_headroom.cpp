@@ -14,6 +14,7 @@
 //                        [--n N,N,...] [--ms MS] [--csv FILE]
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -23,6 +24,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include "sig/sig.hpp"
@@ -38,6 +40,7 @@ enum class route_e : uint8_t
   dit,
   stockham,
   bluestein,
+  fourstep,
 };
 
 struct route_t
@@ -62,6 +65,8 @@ struct route_t
       return "stockham";
     case route_e::bluestein:
       return "bluestein";
+    case route_e::fourstep:
+      return "4step" + std::to_string(n1) + "x" + std::to_string(n2);
     }
     return "?";
   }
@@ -92,6 +97,8 @@ struct fft_plan_probe<fft_plan_t<T>>
       return {route_e::stockham};
     case mode_e::bluestein:
       return {route_e::bluestein};
+    case mode_e::fourstep:
+      return {route_e::fourstep, p.m_tp_n1, p.m_tp_n2};
     default:
       return {route_e::dit};
     }
@@ -136,6 +143,16 @@ struct fft_plan_probe<fft_plan_t<T>>
     {
       out.push_back({route_e::stockham});
     }
+    // Four steps: float, powers of two whose square-root split is a multiple
+    // of the block size, on any target (the planner takes it only on ARM).
+    if constexpr (std::is_same_v<T, float>)
+    {
+      const std::size_t n1 = n >= 2 ? std::size_t{1} << (static_cast<unsigned>(std::bit_width(n) - 1) / 2) : 0;
+      if ((n & (n - 1)) == 0 && n1 >= plan_t::FOURSTEP_LOW && n1 % plan_t::FOURSTEP_K == 0)
+      {
+        out.push_back({route_e::fourstep, n1, n / n1});
+      }
+    }
     if (n >= 2)
     {
       out.push_back({route_e::bluestein});
@@ -171,6 +188,12 @@ struct fft_plan_probe<fft_plan_t<T>>
       return p.init_stockham_235(n).has_value();
     case route_e::bluestein:
       return p.init_bluestein(n).has_value();
+    case route_e::fourstep:
+      if constexpr (std::is_same_v<T, float>)
+      {
+        return p.init_fourstep(r.n1, r.n2).has_value();
+      }
+      return false;
     default:
       return false;
     }

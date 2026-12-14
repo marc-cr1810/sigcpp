@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -63,6 +64,11 @@ struct fft_plan_probe;
 //    elements, so even a `const fft_plan_t<T>` runs concurrently across
 //    threads with no external workspace; other lengths need N, and only use
 //    it in place.
+// 1b. Four steps (float, powers of two from FOURSTEP_MIN_N, ARM only): N =
+//    N1 * N2, N1-point transforms down the columns a block of columns at a
+//    time, the twiddles, then N2-point transforms along the rows, each pass
+//    one read and one write of the data instead of one per radix stage. Needs
+//    staged_scratch_size(); with less, a power of two runs its DIT tables.
 // 2. Remaining factorable lengths (odd, or twice odd, over the same primes,
 //    a prime above 13 only when the rest of N is at least 4), and those the
 //    target runs faster this way (simd::fft_prefers_stockham): auto-sorting
@@ -140,6 +146,15 @@ public:
       if (direct_takes(n))
       {
         return init_direct(n);
+      }
+    }
+
+    if constexpr (std::is_same_v<T, float>)
+    {
+      if (FOURSTEP_MIN_N != 0 && n >= FOURSTEP_MIN_N && (n & (n - 1)) == 0)
+      {
+        const std::size_t n1 = std::size_t{1} << (static_cast<unsigned>(std::bit_width(n) - 1) / 2);
+        return init_fourstep(n1, n / n1);
       }
     }
 
@@ -338,6 +353,7 @@ private:
     bluestein,
     twopass,
     direct,
+    fourstep,
   };
 
   // Longest length the direct path takes (src/simd/fft_direct_simd.hpp), and
@@ -347,6 +363,18 @@ private:
 
   // Longest length the two-pass path takes (src/simd/fft_twopass_simd.hpp).
   static constexpr std::size_t TWOPASS_MAX_N = 1024;
+
+  // Shortest power of two the planner runs in four steps (float), or 0 for
+  // never. See init_fourstep for what was measured.
+#if defined(__aarch64__) || defined(_M_ARM64)
+  static constexpr std::size_t FOURSTEP_MIN_N = 65536;
+#else
+  static constexpr std::size_t FOURSTEP_MIN_N = 0;
+#endif
+  // Columns (and rows) a four-step pass takes at a time, and the split of a
+  // twiddle exponent into a high and a low part of FOURSTEP_LOW values.
+  static constexpr std::size_t FOURSTEP_K = 16;
+  static constexpr std::size_t FOURSTEP_LOW = 16;
 
   // Shortest DIT length that stages a misaligned `out` (see init_dit), and the
   // extra elements that let the staging copy start on a 64-byte boundary
@@ -525,6 +553,98 @@ private:
     }
     m_valid = true;
     return {};
+  }
+
+  // Four steps, for long powers of two in float. A DIT transform makes one
+  // pass over the data per radix stage, six at N = 65536, and on a
+  // Cortex-A53 a 512 KB transform no longer fits in L2: each pass streams
+  // from DRAM, at 101 to 118 ns a point against 23 at 4096. Here N = N1 * N2:
+  //
+  //   pass 1  K columns at a time: gather in[c + N2 r] for r < N1 into a
+  //           block, an N1-point transform of each column, times
+  //           w_N^(c k1), and write the block back as rows of tmp
+  //           (tmp[k1 N2 + c]).
+  //   pass 2  K rows of tmp at a time: an N2-point transform of each, written
+  //           to out[k1 + N1 k2].
+  //
+  // The sub-transforms run in a block that stays in L1 and L2, so the data
+  // goes through DRAM twice. The twiddle w_N^(c k1), with k1 = a LOW + b, is
+  // w_N^(c a LOW) w_N^(c b), each from a table of N2 * N1 / LOW or N2 * LOW
+  // values: 64 KB at 65536 rather than the 512 KB of a full table, for one
+  // complex multiply more a point. What it costs in accuracy is one
+  // rounding: against the DIT path the output differs by 1.7e-7 of its RMS.
+  //
+  // It runs only where it measured faster: on x86 the DIT transform's data
+  // stays in L2 at these lengths and four steps were 2.1x slower at 65536
+  // and 3.1x at 262144 (AVX2).
+  auto init_fourstep(std::size_t n1, std::size_t n2) noexcept -> result_t<void>
+  {
+    const std::size_t n = n1 * n2;
+    if (n1 % FOURSTEP_LOW != 0 || n1 % FOURSTEP_K != 0 || n2 % FOURSTEP_K != 0)
+    {
+      return std::unexpected(error_e::invalid_size);
+    }
+    // The DIT tables serve a caller that gives too little scratch, so that a
+    // power of two still needs none.
+    if (const auto r = init_dit(n); !r)
+    {
+      return r;
+    }
+    m_valid = false;
+    m_mode = mode_e::fourstep;
+    m_tp_n1 = n1;
+    m_tp_n2 = n2;
+    m_sub_fft = std::make_unique<fft_plan_t<T>>();
+    if (!m_sub_fft || !m_sub_fft->configure(n1))
+    {
+      return std::unexpected(error_e::out_of_memory);
+    }
+    m_sub_fft2.reset();
+    if (n2 != n1)
+    {
+      m_sub_fft2 = std::make_unique<fft_plan_t<T>>();
+      if (!m_sub_fft2 || !m_sub_fft2->configure(n2))
+      {
+        return std::unexpected(error_e::out_of_memory);
+      }
+    }
+    const std::size_t high = n1 / FOURSTEP_LOW;
+    if (!m_twiddles.resize(n2 * (high + FOURSTEP_LOW)))
+    {
+      return std::unexpected(error_e::out_of_memory);
+    }
+    std::complex<T>* hi_tw = m_twiddles.data();
+    std::complex<T>* lo_tw = hi_tw + n2 * high;
+    const auto tw = [n](std::size_t e) noexcept {
+      const auto sc = cx::sincos_double(-6.28318530717958647692 * static_cast<double>(e % n) / static_cast<double>(n));
+      return std::complex<T>{static_cast<T>(sc.cos), static_cast<T>(sc.sin)};
+    };
+    for (std::size_t c = 0; c < n2; ++c)
+    {
+      for (std::size_t a = 0; a < high; ++a)
+      {
+        hi_tw[c * high + a] = tw(c * a * FOURSTEP_LOW);
+      }
+      for (std::size_t b = 0; b < FOURSTEP_LOW; ++b)
+      {
+        lo_tw[c * FOURSTEP_LOW + b] = tw(c * b);
+      }
+    }
+    // tmp, the block, and the sub-transforms' own scratch (which lets them
+    // take their fastest path in place).
+    m_stage_len = fourstep_scratch();
+    if (!m_scratch.resize(m_scratch_needed + m_stage_len))
+    {
+      return std::unexpected(error_e::out_of_memory);
+    }
+    m_valid = true;
+    return {};
+  }
+
+  [[nodiscard]] auto fourstep_scratch() const noexcept -> std::size_t
+  {
+    const std::size_t sub = std::max(m_sub_fft->staged_scratch_size(), m_sub_fft2 ? m_sub_fft2->staged_scratch_size() : 0);
+    return m_n + FOURSTEP_K * m_tp_n2 + std::max(sub, m_tp_n2);
   }
 
   auto init_stockham_235(std::size_t n) noexcept -> result_t<void>
@@ -828,6 +948,16 @@ private:
         }
       }
       break;
+    case mode_e::fourstep:
+      if (scratch.size() >= m_scratch_needed + m_stage_len)
+      {
+        exec_fourstep(in.data(), out.data(), scratch.data() + m_scratch_needed, is_inverse);
+      }
+      else
+      {
+        exec_dit(in, out.subspan(0, m_n), scratch, is_inverse);
+      }
+      break;
     case mode_e::bluestein:
       if (const auto r = exec_bluestein(in, out.subspan(0, m_n), scratch.subspan(0, m_scratch_needed), is_inverse); !r)
       {
@@ -910,6 +1040,91 @@ private:
     {
       detail::fft_dit::execute<detail::fft_dit::portable_kernels>(
           in.data(), out.data(), m_dit, m_first_dest.data(), m_tw_dit.data(), is_inverse, scr);
+    }
+  }
+
+  // See init_fourstep. `in` may equal `out`: pass 1 has read all of `in`
+  // before pass 2 writes `out`.
+  auto exec_fourstep(const std::complex<T>* in, std::complex<T>* out, std::complex<T>* scratch, bool is_inverse) const noexcept
+      -> void
+  {
+    constexpr std::size_t K = FOURSTEP_K;
+    constexpr std::size_t LOW = FOURSTEP_LOW;
+    const std::size_t n1 = m_tp_n1;
+    const std::size_t n2 = m_tp_n2;
+    const std::size_t high = n1 / LOW;
+    std::complex<T>* tmp = scratch;
+    std::complex<T>* blk = tmp + m_n;
+    std::complex<T>* sub = blk + K * n2;
+    const std::size_t sub_len = fourstep_scratch() - m_n - K * n2;
+    const fft_plan_t<T>& p1 = *m_sub_fft;
+    const fft_plan_t<T>& p2 = m_sub_fft2 ? *m_sub_fft2 : *m_sub_fft;
+    const std::complex<T>* hi_tw = m_twiddles.data();
+    const std::complex<T>* lo_tw = hi_tw + n2 * high;
+    const T sgn = is_inverse ? T{-1} : T{1};
+
+    for (std::size_t c0 = 0; c0 < n2; c0 += K)
+    {
+      for (std::size_t r = 0; r < n1; ++r)
+      {
+        const std::complex<T>* row = in + c0 + n2 * r;
+        for (std::size_t j = 0; j < K; ++j)
+        {
+          blk[j * n1 + r] = row[j];
+        }
+      }
+      for (std::size_t j = 0; j < K; ++j)
+      {
+        std::complex<T>* col = blk + j * n1;
+        (void)p1.execute({col, n1}, {col, n1}, {sub, sub_len}, is_inverse, fft_norm_e::none);
+        // col[a LOW + b] *= w_N^(c a LOW) w_N^(c b), conjugated for the
+        // inverse, in real arithmetic (std::complex's operator* keeps a
+        // library call for NaN results).
+        const std::complex<T>* ht = hi_tw + (c0 + j) * high;
+        const std::complex<T>* lt = lo_tw + (c0 + j) * LOW;
+        T* v = reinterpret_cast<T*>(col);
+        for (std::size_t a = 0; a < high; ++a)
+        {
+          const T ar = ht[a].real();
+          const T ai = sgn * ht[a].imag();
+          for (std::size_t b = 0; b < LOW; ++b)
+          {
+            const T br = lt[b].real();
+            const T bi = sgn * lt[b].imag();
+            const T wr = ar * br - ai * bi;
+            const T wi = ar * bi + ai * br;
+            T* x = v + 2 * (a * LOW + b);
+            const T xr = x[0];
+            const T xi = x[1];
+            x[0] = xr * wr - xi * wi;
+            x[1] = xr * wi + xi * wr;
+          }
+        }
+      }
+      for (std::size_t k1 = 0; k1 < n1; ++k1)
+      {
+        std::complex<T>* row = tmp + k1 * n2 + c0;
+        for (std::size_t j = 0; j < K; ++j)
+        {
+          row[j] = blk[j * n1 + k1];
+        }
+      }
+    }
+
+    for (std::size_t k0 = 0; k0 < n1; k0 += K)
+    {
+      for (std::size_t j = 0; j < K; ++j)
+      {
+        (void)p2.execute({tmp + (k0 + j) * n2, n2}, {blk + j * n2, n2}, {sub, sub_len}, is_inverse, fft_norm_e::none);
+      }
+      for (std::size_t k2 = 0; k2 < n2; ++k2)
+      {
+        std::complex<T>* dst = out + k0 + n1 * k2;
+        for (std::size_t j = 0; j < K; ++j)
+        {
+          dst[j] = blk[j * n2 + k2];
+        }
+      }
     }
   }
 
@@ -1332,6 +1547,9 @@ private:
 
   std::size_t m_bluestein_m = 0;
   std::unique_ptr<fft_plan_t<T>> m_sub_fft;
+  // Four-step plan: the row transforms when N2 != N1 (m_sub_fft does the
+  // columns). Its twiddle tables are in m_twiddles.
+  std::unique_ptr<fft_plan_t<T>> m_sub_fft2;
   aligned_buffer_t<std::complex<T>> m_chirp;
   aligned_buffer_t<std::complex<T>> m_chirp_fft;
 
