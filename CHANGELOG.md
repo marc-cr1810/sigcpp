@@ -252,6 +252,10 @@ is a compile error at the old call site, not a silent change of meaning.
 - GMSK/GFSK modulation in float (`gfsk_modulator_t<float>`): a block at a
   time, the Gaussian pulse through the block FIR and the phase through the FM
   modulator's kernel on a 32-bit turn count, instead of a FIR step, a float
+  phase wrap and a sine/cosine per sample. 4.3x faster on the A53 (1.24x
+  liquid-dsp to 5.41x) and 2.4x on x86 (0.94x to 2.0x). The output moves by
+  rounding: it stays within 3e-5 of the double-precision modulator, as
+  before. Double precision is unchanged.
 - FFT odd-radix butterflies (radix 3 to 13, every target): written as folds
   over compile-time indices instead of loops. GCC had left the radix-11 and
   -13 loops rolled, computing each constant's index (k u mod P) and loading
@@ -264,15 +268,6 @@ is a compile error at the old call site, not a silent change of meaning.
   stages also take two vectors of columns a pass. Cortex-A53: 2016 points
   47.3 to 40.0 us (0.83x FFTW to level), 900 to 6300 points with a factor of 9
   1.15-1.25x; x86: 1.0-1.1x.
-  phase wrap and a sine/cosine per sample. 4.3x faster on the A53 (1.24x
-  liquid-dsp to 5.41x) and 2.4x on x86 (0.94x to 2.0x). The output moves by
-  rounding: it stays within 3e-5 of the double-precision modulator, as
-  before. Double precision is unchanged.
-- The reference-vector tests read `SIGCPP_VECTORS_DIR` when it is set, so a
-  cross-built test binary can run on a board that has no source tree.
-- [docs/stability.md](docs/stability.md): what is tested where, what is
-  stable, and what each part guarantees.
-- Continuous integration (`.github/workflows/ci.yml`): the test suite on every
 - Exact Log-MAP turbo decoding as the normalized MAP recursion: the trellis
   run on probabilities instead of their logarithms, where max* is an addition,
   so the only exponentials are two a step, which depend on the inputs alone,
@@ -287,9 +282,24 @@ is a compile error at the old call site, not a silent change of meaning.
     new kernel, K = 6144 0.02-0.04 to 0.70 Mb/s on the Cortex-A53 (17-30x, 58%
     of the max-log decoder's speed), with the scalar decoder's bit and frame
     errors over 200 frames and the same BER and BLER in `sigcpp-bench-ref`. On
-    the A53 it is faster than the batch kernel, the other way round from x86:
-    the float batch kernels run at a third of the single-frame speed there in
-    max-log too.
+    the A53 it is faster than the batch kernel, the other way round from x86.
+- Float turbo batch decoding (`decode_batch`, every target): the state loops
+  written out at compile time, the backward step's candidates, APP sums and
+  new state metrics made in one pass, and the alpha rows the backward sweep
+  reads in reverse prefetched. On NEON a batch runs as groups of 4 frames,
+  whose metrics fit the registers, and max is `fmax`: the 8-frame kernel had
+  spilled every state to the stack. Cortex-A53, 16 frames, 0.5 dB: max-log
+  K = 1408 0.45 to 1.3 Mb/s (level with `decode`), K = 6144 0.45 to 0.75;
+  exact K = 1408 0.50 to 0.92, K = 6144 0.37 to 0.59. x86 max-log: SSE4.1
+  1.4x, scalar 1.2x, AVX2 1.05-1.08x. Every decoded bit is the same over 400
+  frames at two SNRs, on the A53, AVX2 and scalar. At K = 6144 the A53 batch
+  is still behind `decode` (1.22 Mb/s): 16 frames' inputs and outputs, 2 MB,
+  outgrow its L2.
+- The reference-vector tests read `SIGCPP_VECTORS_DIR` when it is set, so a
+  cross-built test binary can run on a board that has no source tree.
+- [docs/stability.md](docs/stability.md): what is tested where, what is
+  stable, and what each part guarantees.
+- Continuous integration (`.github/workflows/ci.yml`): the test suite on every
   x86 target, under AddressSanitizer and UBSan, and on AArch64 under QEMU, and
   a downstream project built against an installed copy. The AArch64 toolchain
   file is now in the tree, `cmake/toolchains/aarch64-linux-gnu.cmake`.
