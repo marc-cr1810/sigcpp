@@ -60,6 +60,113 @@ count as a change; every other mode below measured as no change.
   most 2.4e-6 of the output's RMS (a 1024-term dot product summed in another
   order), the rest at or below 1.05e-6. See [Output](#output).
 
+## Second round: CMA and the large FFT (b5f6c01)
+
+Two more changes the same night, the top two items of
+[Where the remaining time goes](#where-the-remaining-time-goes):
+
+| commit | change |
+|---|---|
+| `818560f` | CMA equalizer for float: the output from weights one update old plus a correction from the input alone, so the weight update is off the chain from one sample to the next; four taps to a vector |
+| `b5f6c01` | FFT, float, powers of two from 65536 points, ARM only: four steps (column transforms 16 columns at a time, twiddles, row transforms), two passes through memory instead of six |
+
+Same harness, same method, 7 interleaved rounds of `04ef71d`, `1a51332`
+and `b5f6c01` on each machine (raw data in
+[evidence/2026-12-15b](evidence/2026-12-15b); `tools/evidence/rounds.sh`
+ran `run.sh` a round at a time and logged clock and temperatures). The
+A53 held 2016 MHz at 36-41 °C throughout.
+
+| mode | A53, 1a51332 → b5f6c01 | x86, 1a51332 → b5f6c01 |
+|---|---|---|
+| CMA equalizer, 11 taps | 163.1 → 84.0 ns, **1.94×** [1.93–1.95] | 26.1 → 14.9 ns, **1.76×** [1.70–1.77] |
+| FFT 65536 | 102.8 → 66.7 ns/point, **1.54×** [1.45–2.05] in the 7 rounds; see below | no change (x86 keeps the DIT path) |
+| every other mode | no change | no change |
+
+Every other mode's range includes 1.00 on both machines, as it should:
+nothing else changed. Since `04ef71d` the CMA equalizer is now 3.26× on
+the A53 and 2.78× on x86, the 65536-point FFT 1.97× on the A53.
+
+**FFT 65536, launch by launch.** The old version runs at one of two speeds
+per process, so its 7-round median depends on how many slow launches the
+rounds drew. Fifteen launches of each, interleaved
+(`raw-a53-fft64k.txt`), median of each launch's five batches:
+
+| version | ns/point, 15 launches sorted |
+|---|---|
+| `1a51332` | 102 102 103 103 103 103 104 118 119 120 120 120 120 121 122 |
+| `b5f6c01` | 63 64 64 64 65 66 66 66 66 66 66 67 68 69 70 |
+
+Against the old version's fast launches that is 1.55×, against its slow
+ones 1.8×. The new path shows no second mode.
+
+**Counters (A53, per item).**
+
+| mode | version | cycles | instructions | IPC | L1D refills | L2 refills | mispredicts |
+|---|---|---:|---:|---:|---:|---:|---:|
+| cma_11 | `1a51332` | 329.90 | 267.64 | 0.81 | 0.055 | 0.005 | 0.111 |
+| cma_11 | `b5f6c01` | 169.16 | 119.80 | 0.71 | 0.080 | 0.000 | 0.387 |
+| fft_65536 | `1a51332` | 238.83 | 41.92 | 0.18 | 2.311 | 0.886 | 0.009 |
+| fft_65536 | `b5f6c01` | 133.22 | 50.43 | 0.38 | 0.815 | 0.263 | 0.011 |
+
+CMA: instructions per sample from 268 to 120. What remains is mostly the 24
+four-lane multiply-adds that 11 complex taps need for the dot product and
+the update, which this core issues at about one per two cycles; the
+mispredicts went up (0.11 to 0.39 a sample); the clamp's compare-and-branch
+is the likely source, not confirmed. FFT: L2 refills from 0.89 to 0.26 a
+point, and IPC from 0.18 to 0.38. It still waits on memory: gathering the
+strided columns costs about 43 cycles a point, because 256 rows 2 KB apart
+defeat the prefetcher, and software prefetching did not help.
+
+**Accuracy.** Both changes alter the output by float rounding
+(`cmp-*-tonight.txt`: CMA by up to 5.8e-6 of the output RMS, FFT 65536 by up
+to 9.2e-7, every other mode bit-identical). Against the same computation in
+double, with the same float input:
+
+| | old | new |
+|---|---|---|
+| CMA, 5 / 11 / 21 taps, RMS error | 3.4e-7 / 4.3e-7 / 7.0e-7 | 4.8e-7 / 7.0e-7 / 9.8e-7 |
+| CMA, 11 taps, largest error | 2.3e-6 | 3.8e-6 |
+| FFT 65536 / 262144 / 1M, RMS error | 1.42e-7 / 1.52e-7 / 1.62e-7 | 1.50e-7 / 1.62e-7 / 1.66e-7 |
+
+(relative to the output RMS; A53, the x86 CMA figures agree to two
+digits.) The CMA's error is about 1.6× larger than before: its output is
+now a sum of two terms, each rounded. Both are still at the level of float
+rounding.
+
+**Tap counts other than 11** (A53, ns a sample, best of 40 blocks of
+16384, one process each; not interleaved):
+
+| taps | 3 | 7 | 11 | 16 | 21 | 33 | 64 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `1a51332` | 98.4 | 136.2 | 155.0 | 150.4 | 216.1 | 329.2 | 530.1 |
+| `b5f6c01` | 53.8 | 67.4 | 83.6 | 107.3 | 136.4 | 329.7 | 529.7 |
+
+Past 32 taps the A53 keeps the old code, because the new one measured 2-9%
+slower there. On x86 the new code is used at every length (64 taps: 55 to
+37 ns).
+
+**FFT length threshold** (A53, ns a point, four launches each of four-step
+and DIT forced, best of repeated transforms): 8192 30.3 against 30.1-32.7,
+16384 30.6-33.1 against 32.2-35.0, 32768 42.5-51.5 against 44.9-65.3,
+65536 64-65 against 102-109, 262144 86-89 against 170-173, 1M 116-123
+against 166-175. Below 65536 the two are level within the noise, so the
+planner starts at 65536. On x86, `sigcpp-tune-headroom` timed the
+four-step route at 2.1× slower than DIT at 65536 and 3.1× at 262144.
+
+Full tables of this round:
+
+<details><summary>A53, 7 rounds</summary>
+
+{a53}
+
+</details>
+
+<details><summary>x86, 7 rounds</summary>
+
+{x86}
+
+</details>
+
 ## Method
 
 - **One harness, three libraries.** `tools/evidence/evidence.cpp` is compiled
@@ -253,7 +360,7 @@ tables above by a few percent):
 
 Ranked by what the counters point to and what a fix would plausibly buy:
 
-1. **FFT beyond L2 (A53).** `fft_65536` runs at IPC 0.19 with 0.84 L2 refills
+1. **Done in the second round above** (1.5-1.8×). **FFT beyond L2 (A53).** `fft_65536` runs at IPC 0.19 with 0.84 L2 refills
    and 2.3 L1 refills a point: it waits on DRAM. In cache, 4096 points cost
    47 cycles a point. At 65536 the transform does a third more work per point
    and takes 225. A transform blocked to fit L2 (four-step/six-step with
@@ -261,7 +368,7 @@ Ranked by what the counters point to and what a fix would plausibly buy:
    worth 17% on its own; if page placement is its cause, as it appears to be,
    huge pages or buffers laid out against L2 set conflicts would remove it.
    Plausible: 1.3–2×.
-2. **CMA equalizer (both).** 330 cycles and 268 instructions a sample at 11
+2. **Done in the second round above** (A53 1.94×, x86 1.76×). **CMA equalizer (both).** 330 cycles and 268 instructions a sample at 11
    taps: the evaluation and the tap update are scalar. Each sample's update
    depends on the previous one, but within a sample all 11 taps are
    independent, so both loops vectorize across taps. Plausible: 1.5–2.5×.

@@ -1,0 +1,18 @@
+
+== gate   [before: core 2 at 2016 MHz; temps: 39C 39C 38C 41C 41C 38C 38C 37C 39C 37C]
+   exit 0 in 0s   [after: core 2 at 2016 MHz; temps: 39C 39C 37C 40C 41C 38C 38C 37C 39C 37C]
+
+== tests-neon64   [before: core 2 at 2016 MHz; temps: 39C 39C 37C 41C 41C 38C 38C 37C 39C 37C]
+   exit 0 in 45s   [after: core 2 at 2016 MHz; temps: 38C 38C 38C 40C 40C 38C 37C 37C 39C 37C]
+   All tests passed (4858358 assertions in 137 test cases)
+
+== tests-scalar   [before: core 2 at 2016 MHz; temps: 39C 38C 37C 40C 41C 37C 37C 37C 39C 37C]
+   exit 0 in 45s   [after: core 2 at 2016 MHz; temps: 39C 39C 38C 41C 41C 38C 38C 37C 39C 37C]
+   All tests passed (4858358 assertions in 137 test cases)
+clock: quiet mode via sigcpp-bench-mode (services stopped, performance governor)
+
+== bench   [before: core 2 at 2016 MHz; temps: 38C 38C 38C 40C 40C 37C 37C 37C 39C 37C]
+   exit 0 in 43s   [after: core 2 at 2016 MHz; temps: 39C 38C 38C 42C 41C 38C 38C 37C 39C 38C]
+   1.50     single-frame + CRC stop       3.07    0.000e+00     0.0000
+
+results in /home/arduino/sigcpp-a53/results-20261214-212634

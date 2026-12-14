@@ -9,6 +9,7 @@ between two timings is the library.
 | `evidence.cpp` | The modes: element-wise kernels, filters, resamplers, demappers, loops, FFTs. `list`, `time <mode> <batch ms> <batches>`, `dump <mode> <file>`, `run <mode> <calls>`. |
 | `build.sh <commit> <dir>` | Exports the commit with `git archive`, builds its library for x86-64 and the Cortex-A53 with the same CMake settings for every commit, then the harness against it with a user's CMake Release flags (`-O3 -DNDEBUG -std=gnu++23`; `-mcpu=cortex-a53` for the board). |
 | `run.sh <prefix> <rounds> <cpu> <versions>...` | One process per round, mode and version, the versions in a new random order for every mode so drift in clock or temperature falls on all of them alike. Prints raw ns/item per batch. |
+| `rounds.sh <prefix> <rounds> <cpu> <raw> <env> <versions>...` | `run.sh` a round at a time, logging the core's clock, governor and temperatures before each round. |
 | `analyze.py <raw> <old> <mid> <new>` | Median over rounds of each round's median batch, the spread, and speedups with a range from the worst and best rounds; a range that includes 1.00 is reported as no change. |
 | `compare.py <dir> <base> <new>` | Output of each mode from two versions: bit-identical or not, how many values differ, largest difference relative to the base output's RMS. |
 | `survey.sh <binary> <items>`, `survey_parse.py` | Cortex-A53 PMU counts per item (cycles, instructions, L1D and L2 refills, mispredicts), with a zero-call run subtracted so setup drops out. |

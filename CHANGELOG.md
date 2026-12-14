@@ -335,10 +335,11 @@ is a compile error at the old call site, not a silent change of meaning.
 - Long power-of-two FFTs on ARM (float, from 65536 points) run in four
   steps: column transforms a block of 16 columns at a time, the twiddles,
   then row transforms, so the data passes through memory twice instead of
-  once per radix stage. Cortex-A53: 65536 points from 101-139 ns a point
-  (which of the two depended on the process) to 63-66, 1.6-2x from 64K to
+  once per radix stage. Cortex-A53: 65536 points from 102-104 or 118-122 ns
+  a point (which of the two depended on the process) to 63-70, 1.6-2x from 64K to
   512K points and 1.45x at 1M. The output differs from the DIT path's by
-  rounding (1.7e-7 of its RMS). The faster path needs
+  rounding; against a double transform its error is 1.50e-7 of the RMS,
+  was 1.42e-7. The faster path needs
   `staged_scratch_size()` of scratch; a shared `const` plan given only
   `scratch_size()` (still 0) runs the DIT tables as before. x86 keeps the
   DIT path, which measured 2.1x faster there at 65536 and 3.1x at 262144.
@@ -348,9 +349,11 @@ is a compile error at the old call site, not a silent change of meaning.
   between one sample and the next. The taps run four to a vector, real and
   imaginary parts apart, with the weights in registers for a block of 64
   samples. `step()` and `process()` agree bit for bit for any chunking, also
-  with FMA contraction on. Outputs differ from 0.2.0's by float rounding;
-  a test follows the update written out tap by tap in double. 11 taps:
-  Cortex-A53 1.95x, x86 1.75x; 3 to 21 taps 1.6-1.9x on the A53. Longer
+  with FMA contraction on. Outputs differ from 0.2.0's by float rounding:
+  against the same loop in double the RMS error is 7.0e-7 of the output
+  at 11 taps, was 4.3e-7. A test follows the update written out tap by tap
+  in double. 11 taps:
+  Cortex-A53 1.94x, x86 1.76x; 3 to 21 taps 1.6-1.9x on the A53. Longer
   equalizers on ARM keep the previous code, which was faster there.
 - A faster per-sample AGC, QAM soft demapper and element-wise kernels:
   - `agc_t` with a gain update every sample (the default) measures the
