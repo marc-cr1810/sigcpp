@@ -148,10 +148,10 @@ The two AGC loops regulate different things. sigcpp's per-sample loop works in t
 
 | | sigcpp | liquid | ratio |
 |---|---:|---:|---:|
-| QPSK modulate / hard / soft (8-bit) | 34 / 5 / 26 | 514 / 1041 / 1146 | 15× / 199× / 44× |
-| 16-QAM modulate / hard / soft | 57 / 176 / 110 | 89 / 1744 / 4533 | 1.6× / 9.9× / 41× |
-| 64-QAM modulate / hard / soft | 88 / 195 / 230 | 90 / 2219 / 5530 | 1.03× / 11× / 24× |
-| GMSK (h = 0.5, BT 0.3, 4 sps) modulate / demodulate | 1556 / 438 | 1468 / 1237 | **0.94×** / 2.8× |
+| QPSK modulate / hard / soft (8-bit) | 27 / 5 / 23 | 476 / 988 / 1102 | 18× / 207× / 47× |
+| 16-QAM modulate / hard / soft | 31 / 162 / 92 | 86 / 1646 / 4265 | 2.8× / 10× / 46× |
+| 64-QAM modulate / hard / soft | 40 / 175 / 208 | 88 / 2081 / 5253 | 2.2× / 12× / 25× |
+| GMSK (h = 0.5, BT 0.3, 4 sps) modulate / demodulate | 408 / 287 | 810 / 847 | 2.0× / 3.0× |
 | Analog FM (k<sub>f</sub> 0.3) modulate / demodulate, per sample | 200 / 69 | 266 / 988 | 1.3× / 14× |
 
 The two FM implementations make different accuracy trade-offs:
@@ -159,7 +159,7 @@ The two FM implementations make different accuracy trade-offs:
 - **sigcpp's modulator** computes sin and cos from its integer phase, and its output is off by 1.0e-7.
 - **The demodulators** agree to 1.0e-6 on the same signal. liquid calls `cargf` per sample; sigcpp runs a vectorized polynomial atan2.
 
-sigcpp works on unpacked bits and liquid on symbol indices; each is timed on its native format. Both round-trip their own data with zero errors. The QPSK and QAM rows come from a later run than the rest of this page, with the clock running faster: their modulate and hard-decision times, on both sides, are about 0.6× the earlier run's. Compare within those rows.
+sigcpp works on unpacked bits and liquid on symbol indices; each is timed on its native format. Both round-trip their own data with zero errors. The QPSK, QAM and GMSK rows come from a later run than the rest of this page, with the clock running faster: times on both sides are about 0.6× the earlier run's. Compare within those rows. In that run the modulators are the ones described in [section 4](#4-cortex-a53-arduino-uno-q): QAM modulation 1.9-2.0× faster than before, QPSK 1.2×, and GMSK, now block FIR plus the FM modulator kernel, 2.0× liquid where it was 0.94×.
 
 ### Integrity and coding
 
@@ -270,12 +270,12 @@ On this core FFTW's `FFTW_MEASURE` plans ran slower than its `FFTW_ESTIMATE` one
 |---|---|---:|---:|---:|
 | 64 | pow2 | 0.455 | 0.549 | 1.21× |
 | 256 | pow2 | 2.27 | 2.45 | 1.08× |
-| 512 | pow2 | 6.87 | 5.88 | **0.86×** |
+| 512 | pow2 | 5.70 | 5.88 | 1.03× |
 | 1024 | pow2 | 16.5 | 16.1 | 0.98× |
 | 4096 | pow2 | 91.3 | 118 | 1.29× |
 | 16384 | pow2 | 579 | 669 | 1.15× |
 | 65536 | pow2 | 6676 | 8431 | 1.26× |
-| 240 | 5-smooth | 2.72 | 2.40 | **0.88×** |
+| 240 | 5-smooth | 2.45 | 2.40 | 0.98× |
 | 1200 | 5-smooth | 25.2 | 26.0 | 1.03× |
 | 6144 | 5-smooth | 171 | 232 | 1.35× |
 | 1183 | 7-13-smooth | 39.9 | 34.8 | **0.87×** |
@@ -284,7 +284,7 @@ On this core FFTW's `FFTW_MEASURE` plans ran slower than its `FFTW_ESTIMATE` one
 | 1009 | prime | 90.9 | 142 | 1.56× |
 | 4093 | prime | 606 | 636 | 1.05× |
 
-The power-of-two tables store each twiddle once on AArch64, half the x86 layout. With the full table, 16384 and 65536 points were behind FFTW (0.88× and 0.93×): perf counted 1718 L2 refills per 16384-point transform, against 599 now and FFTW's 242. FFTW's time at 65536 varies by about 15% from run to run (7283–8431 µs), so that ratio ranges from 1.10× to 1.26×. The lengths still behind it are short ones, where the in-order core exposes the codelets' instruction scheduling.
+The power-of-two tables store each twiddle once on AArch64, half the x86 layout. With the full table, 16384 and 65536 points were behind FFTW (0.88× and 0.93×): perf counted 1718 L2 refills per 16384-point transform, against 599 now and FFTW's 242. FFTW's time at 65536 varies by about 15% from run to run (7283–8431 µs), so that ratio ranges from 1.10× to 1.26×. 512 points runs as two passes of 16 and 32 points, and 240 as 12 and 20: the 8 × 64 and 15 × 16 splits they had (tuned on AVX2) took 6.87 and 2.72 µs here, and the 64-point codelet spills on this core. The lengths still behind FFTW are 1183 and 2016, whose radix-3 and radix-13 stages each make a pass of their own.
 
 ### Blocks (µs per 65536 samples or symbols, liquid-dsp as reference)
 
@@ -306,8 +306,10 @@ The power-of-two tables store each twiddle once on AArch64, half the x86 layout.
 | real FFT, 1024 / 65536 | 9.0 / 3369 | 17.6 / 3735 | 1.96× / 1.11× | |
 | QPSK / 16-QAM / 64-QAM soft demod (8-bit) | 370 / 1156 / 3618 | 2857 / 25081 / 32377 | 7.7× / 21.7× / 8.9× | |
 | FM modulator | 604 | 785 | 1.30× | **0.69×** |
+| QPSK / 16-QAM / 64-QAM modulate | 279 / 217 / 334 | 1178 / 848 / 849 | 4.22× / 3.92× / 2.54× | 2.40× / 3.88× / 1.18× |
+| GMSK modulate, 4 sps, BT 0.3 | 1576 | 8525 | 5.41× | 1.24× |
 | FM demodulator | 1211 | 6566 | 5.42× | |
-| GMSK demodulate, 4 sps | 3050 | 8434 | 2.76× | |
+| GMSK demodulate, 4 sps | 3053 | 8789 | 2.88× | |
 | CRC-32, 64 × 1500 bytes | 21.2 (4.5 GB/s) | 2053 | 97× | 4.8× |
 
 ### Coding (Mb/s, 6 iterations, 0.5 dB, against turbofec through sse2neon)
@@ -320,6 +322,8 @@ The power-of-two tables store each twiddle once on AArch64, half the x86 layout.
 | sigcpp float, exact log-map | 0.04 | 0.04 | 0.017 |
 | turbofec int8, 1 frame | 1.54 | 1.55 | 0.98 |
 
-Every sigcpp decoder gives the same bit and block error rates as before its NEON kernel. Viterbi (K = 7, rate 1/2, 2048 bits) runs at 205 µs against turbofec's 200 µs, **0.97×**, with the same six bit errors at 4 dB.
+Every sigcpp decoder gives the same bit and block error rates as before its NEON kernel. Viterbi (K = 7, rate 1/2, 2048 bits) runs at 99 µs against turbofec's 200 µs, 2.02×, with the same six bit errors at 4 dB; it was 205 µs (0.97×) before its 64-state NEON kernel.
 
-**Still behind on this core:** Viterbi; exact log-map turbo decoding, which runs in scalar code here (turbofec has no exact mode to compare with, but it is 30× slower than sigcpp's own max-log decoder); and the short FFT lengths in the first table.
+**The modulators.** QPSK and QAM modulation looked each symbol up through a chain of byte loads, shifts and ors, then a table load waiting on it and a store waiting on that: 15 cycles a QPSK symbol and 22 a 64-QAM one, which an in-order core cannot overlap. A symbol's bits now come from one load and one multiply, four symbols a pass. GMSK modulation ran a FIR step, a phase wrap and a sine/cosine per sample, 200 cycles each; it now runs the Gaussian pulse through the block FIR and the phase through the FM modulator's NEON kernel. The real-valued block FIR under it was the generic one-output-at-a-time loop: now sixteen outputs a pass, 4.7× faster at 17 taps, 3.4× at 33, 2.7× at 65.
+
+**Still behind on this core:** exact log-map turbo decoding, which runs in scalar code here (turbofec has no exact mode to compare with, but it is 30× slower than sigcpp's own max-log decoder); and FFT lengths 1183 and 2016 in the first table.

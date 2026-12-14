@@ -210,6 +210,37 @@ is a compile error at the old call site, not a silent change of meaning.
     and 1.10-1.26x across runs, where they were at 0.88x and 0.93x. x86
     keeps the full rows, where the compact ones were 7% slower at 1024
     points.
+  - Viterbi with 64 states and a code whose generators tap both ends of the
+    register (K = 7: 802.11, LTE, DVB): the whole recursion with the metrics
+    in eight registers, the interleave a zip instead of a store and reload,
+    each step's 64 decisions packed by `trn1` and pairwise adds instead of
+    eight `addv`, and at rates 1/2 and 1/3 the branch-metric tables built
+    eight steps at a time ahead of the recursion. Bit-exact with the other
+    targets. 2048 bits: 205 to 99 us, from 0.97x turbofec to 2.02x. The
+    other trellises pack their decisions the same way.
+  - Real-valued block FIR (`fir_t<float, float>`): sixteen outputs a pass at
+    unit stride and four with a decimator's stride, `fmla` by lane, where
+    each output was a dot product of its own with a horizontal sum. 4.7x
+    faster at 17 taps, 3.4x at 33, 2.7x at 65.
+- FFT splits: 512 points runs as two passes of 16 and 32 points instead of 8
+  and 64, and 240 as 12 and 20 instead of 15 and 16. On the Cortex-A53, where
+  the 64-point codelet spills, 512 goes from 6.87 to 5.70 us (0.86x FFTW's
+  `FFTW_ESTIMATE` plans to 1.03x) and 240 from 2.72 to 2.45 us (0.88x to
+  0.98x). On x86, 240 is 3-4% faster in float and 10% in double; 512 is 7%
+  faster on SSE4.1, level on AVX2 in float and 2% slower in double.
+- QPSK, QAM and DPSK modulation (`modulate_bits`): each symbol's bits are
+  read in one load and packed by one multiply, four symbols a pass with every
+  lookup before any store. The old loop's chain of shifts, a table load
+  waiting on it and a store waiting on that cost 15 cycles a QPSK symbol and
+  22 a 64-QAM one on the A53. A53: QPSK 1.75x faster, 64-QAM 2.2x, 16-QAM
+  level; x86 (AVX2): QPSK 1.2x, 16-QAM 1.8x, 64-QAM 2.1x. Same output.
+- GMSK/GFSK modulation in float (`gfsk_modulator_t<float>`): a block at a
+  time, the Gaussian pulse through the block FIR and the phase through the FM
+  modulator's kernel on a 32-bit turn count, instead of a FIR step, a float
+  phase wrap and a sine/cosine per sample. 4.3x faster on the A53 (1.24x
+  liquid-dsp to 5.41x) and 2.4x on x86 (0.94x to 2.0x). The output moves by
+  rounding: it stays within 3e-5 of the double-precision modulator, as
+  before. Double precision is unchanged.
 - The reference-vector tests read `SIGCPP_VECTORS_DIR` when it is set, so a
   cross-built test binary can run on a board that has no source tree.
 - [docs/stability.md](docs/stability.md): what is tested where, what is

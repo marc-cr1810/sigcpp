@@ -8,6 +8,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <span>
 
@@ -45,6 +46,108 @@ namespace detail
     word = (word << 1U) | (b & 1U);
   }
   return word;
+}
+
+// N bytes at p as a little-endian integer, in loads of 8, 4, 2 and 1 bytes,
+// each into a register of its size. A memcpy of 3, 5, 6 or 7 bytes into a
+// uint64_t goes through the stack, and on x86 the 8-byte load of what two
+// narrower stores just wrote cannot be forwarded: 64-QAM modulation ran 5x
+// slower that way.
+template <std::size_t N>
+[[nodiscard]] SIG_ALWAYS_INLINE auto load_le_bytes(const uint8_t* p) noexcept -> uint64_t
+{
+  static_assert(N >= 1 && N <= 8);
+  if constexpr (N == 8)
+  {
+    uint64_t v = 0;
+    std::memcpy(&v, p, 8);
+    return v;
+  }
+  else if constexpr (N >= 4)
+  {
+    uint32_t v = 0;
+    std::memcpy(&v, p, 4);
+    if constexpr (N == 4)
+    {
+      return v;
+    }
+    else
+    {
+      return v | (load_le_bytes<N - 4>(p + 4) << 32);
+    }
+  }
+  else if constexpr (N >= 2)
+  {
+    uint16_t v = 0;
+    std::memcpy(&v, p, 2);
+    if constexpr (N == 2)
+    {
+      return v;
+    }
+    else
+    {
+      return v | (static_cast<uint64_t>(p[2]) << 16);
+    }
+  }
+  else
+  {
+    return p[0];
+  }
+}
+
+// pack_msb_bits for a width known at compile time, from `p[0]` to
+// `p[Bps - 1]`. Up to 8 bits the bytes are read as one little-endian word
+// and a multiply by sum(2^(9k)) moves byte i's low bit to bit 8(Bps-1) +
+// (Bps-1-i), every partial product on a bit of its own, so nothing carries:
+// no chain of shifts and ors per bit. That chain, the table load waiting on
+// it and the store waiting on that, ran 15 cycles a QPSK symbol and 22 a
+// 64-QAM one on an in-order Cortex-A53.
+template <std::size_t Bps>
+[[nodiscard]] SIG_ALWAYS_INLINE constexpr auto pack_msb_bits_n(const uint8_t* p) noexcept -> uint32_t
+{
+  if constexpr (Bps <= 8)
+  {
+    uint64_t x = 0;
+    uint64_t lsb = 0;
+    uint64_t magic = 0;
+    for (std::size_t i = 0; i < Bps; ++i)
+    {
+      lsb |= uint64_t{1} << (8 * i);
+      magic |= uint64_t{1} << (9 * i);
+    }
+    if !consteval
+    {
+      if constexpr (std::endian::native == std::endian::little)
+      {
+        // GCC does not merge the loop's byte loads into one.
+        x = load_le_bytes<Bps>(p);
+      }
+      else
+      {
+        for (std::size_t i = 0; i < Bps; ++i)
+        {
+          x |= static_cast<uint64_t>(p[i]) << (8 * i);
+        }
+      }
+    }
+    else
+    {
+      for (std::size_t i = 0; i < Bps; ++i)
+      {
+        x |= static_cast<uint64_t>(p[i]) << (8 * i);
+      }
+    }
+    return static_cast<uint32_t>(((x & lsb) * magic) >> (8 * (Bps - 1))) & ((1U << Bps) - 1U);
+  }
+  else
+  {
+    uint32_t word = 0;
+    for (std::size_t i = 0; i < Bps; ++i)
+    {
+      word = (word << 1U) | (p[i] & 1U);
+    }
+    return word;
+  }
 }
 
 constexpr auto unpack_msb_bits(uint32_t word, std::size_t width, std::span<uint8_t> out) noexcept -> void
@@ -164,10 +267,25 @@ public:
     {
       return std::unexpected(error_e::buffer_too_small);
     }
-    for (std::size_t s = 0; s < num_syms; ++s)
+    // Four symbols a pass, every lookup made before any store: a store to
+    // symbols_out might alias m_table, so a store between lookups would hold
+    // the next one back, and an in-order core would wait on each in turn.
+    const uint8_t* const b = bits_in.data();
+    std::size_t s = 0;
+    for (; s + 4 <= num_syms; s += 4)
     {
-      const uint32_t word = detail::pack_msb_bits(bits_in.subspan(s * BITS_PER_SYMBOL, BITS_PER_SYMBOL));
-      symbols_out[s] = m_table[word];
+      const std::complex<T> y0 = m_table[detail::pack_msb_bits_n<BITS_PER_SYMBOL>(b + s * BITS_PER_SYMBOL)];
+      const std::complex<T> y1 = m_table[detail::pack_msb_bits_n<BITS_PER_SYMBOL>(b + (s + 1) * BITS_PER_SYMBOL)];
+      const std::complex<T> y2 = m_table[detail::pack_msb_bits_n<BITS_PER_SYMBOL>(b + (s + 2) * BITS_PER_SYMBOL)];
+      const std::complex<T> y3 = m_table[detail::pack_msb_bits_n<BITS_PER_SYMBOL>(b + (s + 3) * BITS_PER_SYMBOL)];
+      symbols_out[s] = y0;
+      symbols_out[s + 1] = y1;
+      symbols_out[s + 2] = y2;
+      symbols_out[s + 3] = y3;
+    }
+    for (; s < num_syms; ++s)
+    {
+      symbols_out[s] = m_table[detail::pack_msb_bits_n<BITS_PER_SYMBOL>(b + s * BITS_PER_SYMBOL)];
     }
     return num_syms;
   }
@@ -381,10 +499,23 @@ public:
     {
       return std::unexpected(error_e::buffer_too_small);
     }
-    for (std::size_t s = 0; s < num_syms; ++s)
+    // As psk_modem_t::modulate_bits: four symbols a pass, lookups first.
+    const uint8_t* const b = bits_in.data();
+    std::size_t s = 0;
+    for (; s + 4 <= num_syms; s += 4)
     {
-      const uint32_t word = detail::pack_msb_bits(bits_in.subspan(s * BITS_PER_SYMBOL, BITS_PER_SYMBOL));
-      symbols_out[s] = modulate_symbol(word);
+      const std::complex<T> y0 = modulate_symbol(detail::pack_msb_bits_n<BITS_PER_SYMBOL>(b + s * BITS_PER_SYMBOL));
+      const std::complex<T> y1 = modulate_symbol(detail::pack_msb_bits_n<BITS_PER_SYMBOL>(b + (s + 1) * BITS_PER_SYMBOL));
+      const std::complex<T> y2 = modulate_symbol(detail::pack_msb_bits_n<BITS_PER_SYMBOL>(b + (s + 2) * BITS_PER_SYMBOL));
+      const std::complex<T> y3 = modulate_symbol(detail::pack_msb_bits_n<BITS_PER_SYMBOL>(b + (s + 3) * BITS_PER_SYMBOL));
+      symbols_out[s] = y0;
+      symbols_out[s + 1] = y1;
+      symbols_out[s + 2] = y2;
+      symbols_out[s + 3] = y3;
+    }
+    for (; s < num_syms; ++s)
+    {
+      symbols_out[s] = modulate_symbol(detail::pack_msb_bits_n<BITS_PER_SYMBOL>(b + s * BITS_PER_SYMBOL));
     }
     return num_syms;
   }
@@ -555,8 +686,7 @@ public:
     }
     for (std::size_t s = 0; s < num_syms; ++s)
     {
-      const uint32_t word = detail::pack_msb_bits(bits_in.subspan(s * BITS_PER_SYMBOL, BITS_PER_SYMBOL));
-      const auto d = m_deltas[word];
+      const auto d = m_deltas[detail::pack_msb_bits_n<BITS_PER_SYMBOL>(bits_in.data() + s * BITS_PER_SYMBOL)];
       m_tx_prev = {m_tx_prev.real() * d.real() - m_tx_prev.imag() * d.imag(),
                    m_tx_prev.real() * d.imag() + m_tx_prev.imag() * d.real()};
       // Renormalize unit circle magnitude periodically against float rounding.

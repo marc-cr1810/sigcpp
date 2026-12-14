@@ -15,6 +15,7 @@
 #include "sig/core/types.hpp"
 #include "sig/filter/fir.hpp"
 #include "sig/filter/fir_design.hpp"
+#include "sig/simd/kernels.hpp"
 
 namespace sig
 {
@@ -79,6 +80,8 @@ public:
 
     // Peak angular step per sample for unit NRZ (+1): pi * h / sps radians/sample.
     m_phase_gain = static_cast<T>(PI<double> * modulation_index / static_cast<double>(samples_per_symbol));
+    // The same step in 2^-32 turns, for the float path's phase accumulator.
+    m_turns_scale = static_cast<float>(modulation_index / (2.0 * static_cast<double>(samples_per_symbol)) * 4294967296.0);
     reset();
     m_valid = true;
     return {};
@@ -87,6 +90,7 @@ public:
   auto reset() noexcept -> void
   {
     m_phase = T{0};
+    m_turns = 0;
     m_pulse_fir.reset();
   }
 
@@ -115,6 +119,42 @@ public:
       return std::unexpected(error_e::buffer_too_small);
     }
 
+    if constexpr (std::is_same_v<T, float>)
+    {
+      // A block at a time: the NRZ samples, the Gaussian pulse by the block
+      // FIR kernel, then the phase accumulated and turned into IQ by the FM
+      // modulator's kernel (simd::fm_modulate) on a 32-bit turn count. Sample
+      // by sample, through a scalar FIR step, a float phase wrap and a
+      // sincos, it took 200 cycles a sample on a Cortex-A53.
+      constexpr std::size_t BLOCK = 512;
+      alignas(64) float nrz[BLOCK];
+      alignas(64) float shaped[BLOCK];
+      for (std::size_t done = 0; done < total_samples; done += BLOCK)
+      {
+        const std::size_t n = std::min(BLOCK, total_samples - done);
+        std::size_t bit = done / m_sps;
+        std::size_t sub = done % m_sps;
+        for (std::size_t k = 0; k < n; ++k)
+        {
+          // Bit 0 -> +1 (+deviation), Bit 1 -> -1 (-deviation).
+          nrz[k] = (bits_in[bit] & 1U) == 0U ? 1.0F : -1.0F;
+          if (++sub == m_sps)
+          {
+            sub = 0;
+            ++bit;
+          }
+        }
+        const float* msg = nrz;
+        if (m_use_gaussian)
+        {
+          (void)m_pulse_fir.process(std::span<const float>(nrz, n), std::span<float>(shaped, n));
+          msg = shaped;
+        }
+        simd::fm_modulate(std::span<const float>(msg, n), m_turns_scale, m_turns, iq_out.subspan(done, n));
+      }
+      return total_samples;
+    }
+
     std::size_t idx = 0;
     for (const uint8_t bit : bits_in)
     {
@@ -136,6 +176,8 @@ private:
   T m_mod_index = T{0.5};
   T m_phase_gain = T{0};
   T m_phase = T{0};
+  float m_turns_scale = 0.0F;
+  uint32_t m_turns = 0;
   bool m_use_gaussian = true;
   bool m_valid = false;
 

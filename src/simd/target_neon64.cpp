@@ -759,14 +759,274 @@ SIG_ALWAYS_INLINE auto neon64_acs_i16_impl(
     nm.val[0] = vmaxq_s16(c0l, c0h);
     nm.val[1] = vmaxq_s16(c1l, c1h);
     vst2q_s16(next + 2 * j, nm);
-    // One bit per next state, in state order: 16 states, two bytes. The zip
-    // puts the u=0 and u=1 decisions of each butterfly side by side.
-    const uint8x8x2_t z = vzip_u8(vmovn_u16(vcgtq_s16(c0h, c0l)), vmovn_u16(vcgtq_s16(c1h, c1l)));
-    const uint8x16_t m = vandq_u8(vcombine_u8(z.val[0], z.val[1]), weights);
-    dec[j / 4] = vaddv_u8(vget_low_u8(m));
-    dec[j / 4 + 1] = vaddv_u8(vget_high_u8(m));
+    // One bit per next state, in state order: 16 states, two bytes. trn1 of
+    // the 16-bit masks as bytes puts the u=0 and u=1 decisions of each
+    // butterfly side by side; three pairwise adds sum each byte's eight
+    // weighted lanes, where two addv were slower on the A53.
+    const uint8x16_t m = vandq_u8(
+        vtrn1q_u8(vreinterpretq_u8_u16(vcgtq_s16(c0h, c0l)), vreinterpretq_u8_u16(vcgtq_s16(c1h, c1l))), weights);
+    uint8x8_t p = vpadd_u8(vget_low_u8(m), vget_high_u8(m));
+    p = vpadd_u8(p, p);
+    p = vpadd_u8(p, p);
+    vst1_lane_u16(reinterpret_cast<uint16_t*>(dec + j / 4), vreinterpret_u16_u8(p), 0);
   }
   return j;
+}
+
+// The branch-metric table of scalar::viterbi_branch_lut, without its loop: the
+// LLRs are halved toward zero s times, s the number of k >= 0 for which the
+// sum of |l| >> k still exceeds 127 (that sum only falls as k grows). With no
+// branch the compiler can schedule it among the previous step's ACS, which on
+// the in-order A53 is where it is free. Entry c of the result is the sum over
+// streams of -l for a 1 bit of c and +l for a 0, as int8_t.
+template <unsigned RInv>
+SIG_ALWAYS_INLINE auto neon64_viterbi_lut(const llr8_t* llrs) noexcept -> int8x16_t
+{
+  std::array<int32_t, RInv> a{};
+  std::array<int32_t, RInv> neg{};
+  for (unsigned r = 0; r < RInv; ++r)
+  {
+    const int32_t v = llrs[r].raw;
+    neg[r] = v >> 31;
+    a[r] = (v ^ neg[r]) - neg[r];
+  }
+  // At most RInv * 128 = 512: by k = 3 every sum is 127 or less.
+  int32_t s = 0;
+  for (int32_t k = 0; k < 3; ++k)
+  {
+    int32_t sum = 0;
+    for (unsigned r = 0; r < RInv; ++r)
+    {
+      sum += a[r] >> k;
+    }
+    s += (sum > 127) ? 1 : 0;
+  }
+  // The masks select the streams whose bit is set in each entry's codeword.
+  static constexpr auto masks = []
+  {
+    std::array<std::array<uint8_t, 16>, 4> m{};
+    for (unsigned r = 0; r < 4; ++r)
+    {
+      for (unsigned c = 0; c < 16; ++c)
+      {
+        m[r][c] = ((c >> r) & 1U) != 0U ? 0xFF : 0x00;
+      }
+    }
+    return m;
+  }();
+  int8x16_t lut = vdupq_n_s8(0);
+  for (unsigned r = 0; r < RInv; ++r)
+  {
+    const int32_t l = ((a[r] >> s) ^ neg[r]) - neg[r];
+    const int8x16_t m = vreinterpretq_s8_u8(vld1q_u8(masks[r].data()));
+    // (l ^ m) - m: +l where the bit is 0, -l where it is 1.
+    lut = vaddq_s8(lut, vsubq_s8(veorq_s8(vdupq_n_s8(static_cast<int8_t>(l)), m), m));
+  }
+  return lut;
+}
+
+// The branch-metric tables of eight steps at once, one step a lane, for rates
+// 1/2 and 1/3: neon64_viterbi_lut's arithmetic in int16_t lanes. Step i's
+// 2^RInv entries go to out[i * 2^RInv ...]. (At rate 1/4 the 16 entries a
+// step would take a transpose; that rate builds its tables a step at a time.)
+template <unsigned RInv>
+SIG_ALWAYS_INLINE auto neon64_viterbi_lut8(const llr8_t* llrs, int8_t* out) noexcept -> void
+{
+  static_assert(RInv == 2 || RInv == 3);
+  int16x8_t l[RInv];
+  const auto* p = reinterpret_cast<const int8_t*>(llrs);
+  if constexpr (RInv == 2)
+  {
+    const int8x8x2_t v = vld2_s8(p);
+    l[0] = vmovl_s8(v.val[0]);
+    l[1] = vmovl_s8(v.val[1]);
+  }
+  else
+  {
+    const int8x8x3_t v = vld3_s8(p);
+    l[0] = vmovl_s8(v.val[0]);
+    l[1] = vmovl_s8(v.val[1]);
+    l[2] = vmovl_s8(v.val[2]);
+  }
+  int16x8_t a[RInv];
+  int16x8_t sum0 = vdupq_n_s16(0);
+  int16x8_t sum1 = vdupq_n_s16(0);
+  int16x8_t sum2 = vdupq_n_s16(0);
+  for (unsigned r = 0; r < RInv; ++r)
+  {
+    a[r] = vabsq_s16(l[r]);
+    sum0 = vaddq_s16(sum0, a[r]);
+    sum1 = vsraq_n_s16(sum1, a[r], 1);
+    sum2 = vsraq_n_s16(sum2, a[r], 2);
+  }
+  // Minus the halvings: each true compare is -1.
+  const int16x8_t lim = vdupq_n_s16(127);
+  const int16x8_t neg_s = vaddq_s16(vaddq_s16(vreinterpretq_s16_u16(vcgtq_s16(sum0, lim)),
+                                               vreinterpretq_s16_u16(vcgtq_s16(sum1, lim))),
+                                     vreinterpretq_s16_u16(vcgtq_s16(sum2, lim)));
+  int8x8_t e[1U << RInv];
+  if constexpr (RInv == 2)
+  {
+    const int16x8_t x0 = vbslq_s16(vcltzq_s16(l[0]), vnegq_s16(vshlq_s16(a[0], neg_s)), vshlq_s16(a[0], neg_s));
+    const int16x8_t x1 = vbslq_s16(vcltzq_s16(l[1]), vnegq_s16(vshlq_s16(a[1], neg_s)), vshlq_s16(a[1], neg_s));
+    // Entry c: +l_r where bit r of c is 0, -l_r where it is 1.
+    const int8x8_t p01 = vmovn_s16(vaddq_s16(x0, x1));
+    const int8x8_t m01 = vmovn_s16(vsubq_s16(x0, x1));
+    e[0] = p01;
+    e[1] = vneg_s8(m01);
+    e[2] = m01;
+    e[3] = vneg_s8(p01);
+    int8x8x4_t st{{e[0], e[1], e[2], e[3]}};
+    vst4_s8(out, st);
+  }
+  else
+  {
+    int16x8_t x[3];
+    for (unsigned r = 0; r < 3; ++r)
+    {
+      const int16x8_t m = vshlq_s16(a[r], neg_s);
+      x[r] = vbslq_s16(vcltzq_s16(l[r]), vnegq_s16(m), m);
+    }
+    // c = 0..3 with bit 2 clear: +l2; c = 4..7 its negation.
+    const int16x8_t p01 = vaddq_s16(x[0], x[1]);
+    const int16x8_t m01 = vsubq_s16(x[0], x[1]);
+    e[0] = vmovn_s16(vaddq_s16(p01, x[2]));
+    e[1] = vmovn_s16(vsubq_s16(x[2], m01));
+    e[2] = vmovn_s16(vaddq_s16(m01, x[2]));
+    e[3] = vmovn_s16(vsubq_s16(x[2], p01));
+    for (unsigned c = 0; c < 4; ++c)
+    {
+      e[c + 4] = vneg_s8(e[3 - c]);
+    }
+    // As int16_t lanes, (e0, e1) (e2, e3) (e4, e5) (e6, e7): st4 writes a
+    // step's eight entries in order.
+    int16x8x4_t st;
+    for (unsigned k = 0; k < 4; ++k)
+    {
+      st.val[k] = vreinterpretq_s16_s8(vcombine_s8(vzip1_s8(e[2 * k], e[2 * k + 1]), vzip2_s8(e[2 * k], e[2 * k + 1])));
+    }
+    vst4q_s16(reinterpret_cast<int16_t*>(out), st);
+  }
+}
+
+// The whole forward recursion for a symmetric code with 64 states (K = 7, the
+// 802.11, LTE and DVB codes), its metrics in eight registers from the first
+// step to the last. The general loop stores each step's metrics with st2 and
+// loads them back for the next; here the interleave is a zip in registers.
+// Each step's 64 decisions are one 64-bit word: trn1 lays a group's u = 0 and
+// u = 1 decisions side by side in state order, and four ands with the bit
+// weights and four pairwise adds sum each byte's eight lanes, where the
+// general loop spent eight addv, slow on the A53. The branch-metric tables
+// are made ahead, eight steps to a pass (rates 1/2 and 1/3), and each step
+// loads its own with one ld1r. Bit-exact with the general loop.
+template <unsigned RInv>
+auto neon64_viterbi_k7_sym(
+    const uint8_t* codes,
+    const llr8_t* llrs,
+    std::size_t steps,
+    int16_t* metrics,
+    int16_t* scratch,
+    uint8_t* decisions,
+    std::size_t row_bytes) noexcept -> int16_t*
+{
+  constexpr std::size_t E = std::size_t{1} << RInv; // table entries a step
+  constexpr bool AHEAD = RInv <= 3;
+  constexpr std::size_t CHUNK = 64;
+  alignas(16) int8_t luts[AHEAD ? CHUNK * E : 16];
+  int16x8_t m[8];
+  for (std::size_t i = 0; i < 8; ++i)
+  {
+    m[i] = vld1q_s16(metrics + 8 * i);
+  }
+  const uint8x16_t c_lo = vandq_u8(vld1q_u8(codes), vdupq_n_u8(0x0F));
+  const uint8x16_t c_hi = vandq_u8(vld1q_u8(codes + 16), vdupq_n_u8(0x0F));
+  const uint8x16_t weights = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+  const int16x8_t floor = vdupq_n_s16(-24000);
+  for (std::size_t t0 = 0; t0 < steps; t0 += CHUNK)
+  {
+    const std::size_t n = std::min(CHUNK, steps - t0);
+    if constexpr (AHEAD)
+    {
+      std::size_t i = 0;
+      for (; i + 8 <= n; i += 8)
+      {
+        neon64_viterbi_lut8<RInv>(llrs + (t0 + i) * RInv, luts + i * E);
+      }
+      for (; i < n; ++i)
+      {
+        const int8x16_t one = neon64_viterbi_lut<RInv>(llrs + (t0 + i) * RInv);
+        if constexpr (E == 4)
+        {
+          vst1q_lane_s32(reinterpret_cast<int32_t*>(luts + i * E), vreinterpretq_s32_s8(one), 0);
+        }
+        else
+        {
+          vst1_s8(luts + i * E, vget_low_s8(one));
+        }
+      }
+    }
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      const std::size_t t = t0 + i;
+      int8x16_t lut;
+      if constexpr (!AHEAD)
+      {
+        lut = neon64_viterbi_lut<RInv>(llrs + t * RInv);
+      }
+      else if constexpr (E == 4)
+      {
+        lut = vreinterpretq_s8_s32(vld1q_dup_s32(reinterpret_cast<const int32_t*>(luts + i * E)));
+      }
+      else
+      {
+        lut = vreinterpretq_s8_s64(vld1q_dup_s64(reinterpret_cast<const int64_t*>(luts + i * E)));
+      }
+      const int8x16_t b_lo = vqtbl1q_s8(lut, c_lo);
+      const int8x16_t b_hi = vqtbl1q_s8(lut, c_hi);
+      const int16x8_t b[4] = {vmovl_s8(vget_low_s8(b_lo)), vmovl_high_s8(b_lo), vmovl_s8(vget_low_s8(b_hi)),
+                              vmovl_high_s8(b_hi)};
+      int16x8_t nx[8];
+      uint8x16_t d[4];
+      for (std::size_t q = 0; q < 4; ++q)
+      {
+        const int16x8_t c0l = vqaddq_s16(m[q], b[q]);
+        const int16x8_t c0h = vqsubq_s16(m[q + 4], b[q]);
+        const int16x8_t c1l = vqsubq_s16(m[q], b[q]);
+        const int16x8_t c1h = vqaddq_s16(m[q + 4], b[q]);
+        const int16x8_t n0 = vmaxq_s16(c0l, c0h);
+        const int16x8_t n1 = vmaxq_s16(c1l, c1h);
+        nx[2 * q] = vzip1q_s16(n0, n1);
+        nx[2 * q + 1] = vzip2q_s16(n0, n1);
+        d[q] = vandq_u8(
+            vtrn1q_u8(vreinterpretq_u8_u16(vcgtq_s16(c0h, c0l)), vreinterpretq_u8_u16(vcgtq_s16(c1h, c1l))), weights);
+      }
+      const uint8x16_t s = vpaddq_u8(vpaddq_u8(d[0], d[1]), vpaddq_u8(d[2], d[3]));
+      vst1_u8(decisions + t * row_bytes, vget_low_u8(vpaddq_u8(s, s)));
+      for (std::size_t k = 0; k < 8; ++k)
+      {
+        m[k] = nx[k];
+      }
+      if (((t + 1) & 31U) == 0U)
+      {
+        // scalar::viterbi_renormalize: the metrics stay within int16_t
+        // between renormalizations, so the difference needs no widening.
+        const int16x8_t a = vmaxq_s16(vmaxq_s16(vmaxq_s16(m[0], m[1]), vmaxq_s16(m[2], m[3])),
+                                      vmaxq_s16(vmaxq_s16(m[4], m[5]), vmaxq_s16(m[6], m[7])));
+        const int16x8_t anchor = vdupq_n_s16(vmaxvq_s16(a));
+        for (std::size_t k = 0; k < 8; ++k)
+        {
+          m[k] = vmaxq_s16(vsubq_s16(m[k], anchor), floor);
+        }
+      }
+    }
+  }
+  // Where the general loop, swapping its two buffers each step, ends.
+  int16_t* const out = (steps & 1U) != 0U ? scratch : metrics;
+  for (std::size_t i = 0; i < 8; ++i)
+  {
+    vst1q_s16(out + 8 * i, m[i]);
+  }
+  return out;
 }
 
 auto neon64_viterbi_forward_i16(
@@ -778,6 +1038,19 @@ auto neon64_viterbi_forward_i16(
     uint8_t* decisions,
     std::size_t row_bytes) noexcept -> int16_t*
 {
+  if (trellis.symmetric && trellis.half_states == 32)
+  {
+    switch (trellis.rate_inv)
+    {
+      case 2:
+        return neon64_viterbi_k7_sym<2>(trellis.out_lo_u0, llrs, steps, metrics, scratch, decisions, row_bytes);
+      case 3:
+        return neon64_viterbi_k7_sym<3>(trellis.out_lo_u0, llrs, steps, metrics, scratch, decisions, row_bytes);
+      default:
+        return neon64_viterbi_k7_sym<4>(trellis.out_lo_u0, llrs, steps, metrics, scratch, decisions, row_bytes);
+    }
+  }
+
   const auto general = [](const int16_t* prev, const int8_t* lut, const uint8_t* lo0, const uint8_t* hi0, const uint8_t* lo1,
                           const uint8_t* hi1, int16_t* next, uint8_t* dec, std::size_t half) noexcept
   { return neon64_acs_i16_impl<false>(prev, lut, lo0, hi0, lo1, hi1, next, dec, half); };
@@ -1397,6 +1670,85 @@ auto neon64_fir_block_gather_cf32(
   }
 }
 
+// Real block FIR, for the A53 as the complex kernels above. The generic loop
+// made each output a dot product of its own: two 8-wide chunks at 17 taps, a
+// scalar tail and an 8-way horizontal sum, 80 cycles an output on the A53.
+
+SIG_ALWAYS_INLINE auto neon64_store4_f32(float* out, std::size_t stride, float32x4_t v) noexcept -> void
+{
+  if (stride == 1)
+  {
+    vst1q_f32(out, v);
+    return;
+  }
+  vst1q_lane_f32(out, v, 0);
+  vst1q_lane_f32(out + stride, v, 1);
+  vst1q_lane_f32(out + 2 * stride, v, 2);
+  vst1q_lane_f32(out + 3 * stride, v, 3);
+}
+
+// Sixteen consecutive outputs at unit stride, one per lane: tap i is one fused
+// multiply-add by lane into each of four accumulators, against the window
+// loaded at x + 4q + i. Four taps are loaded at a time.
+SIG_ALWAYS_INLINE auto neon64_fir16_f32_stride1(const float* x, const float* taps, std::size_t n_taps,
+                                                float32x4_t (&acc)[4]) noexcept -> void
+{
+  float32x4_t a0 = vdupq_n_f32(0.0f);
+  float32x4_t a1 = a0;
+  float32x4_t a2 = a0;
+  float32x4_t a3 = a0;
+  std::size_t i = 0;
+  const auto tap = [&](const float* w, float32x4_t h, auto lane) noexcept
+  {
+    constexpr int L = decltype(lane)::value;
+    a0 = vfmaq_laneq_f32(a0, vld1q_f32(w), h, L);
+    a1 = vfmaq_laneq_f32(a1, vld1q_f32(w + 4), h, L);
+    a2 = vfmaq_laneq_f32(a2, vld1q_f32(w + 8), h, L);
+    a3 = vfmaq_laneq_f32(a3, vld1q_f32(w + 12), h, L);
+  };
+  for (; i + 4 <= n_taps; i += 4)
+  {
+    const float32x4_t h = vld1q_f32(taps + i);
+    tap(x + i, h, std::integral_constant<int, 0>{});
+    tap(x + i + 1, h, std::integral_constant<int, 1>{});
+    tap(x + i + 2, h, std::integral_constant<int, 2>{});
+    tap(x + i + 3, h, std::integral_constant<int, 3>{});
+  }
+  for (; i < n_taps; ++i)
+  {
+    tap(x + i, vdupq_n_f32(taps[i]), std::integral_constant<int, 0>{});
+  }
+  acc[0] = a0;
+  acc[1] = a1;
+  acc[2] = a2;
+  acc[3] = a3;
+}
+
+// Four outputs with windows of their own (a decimator's), sharing the taps:
+// each output accumulates four taps a lane, then two pairwise adds put the
+// four sums in one register.
+SIG_ALWAYS_INLINE auto neon64_fir4_f32_windows(const float* const (&w)[4], const float* taps, std::size_t n_taps) noexcept
+    -> float32x4_t
+{
+  float32x4_t a[4] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+  std::size_t i = 0;
+  for (; i + 4 <= n_taps; i += 4)
+  {
+    const float32x4_t h = vld1q_f32(taps + i);
+    for (int m = 0; m < 4; ++m)
+    {
+      a[m] = vfmaq_f32(a[m], vld1q_f32(w[m] + i), h);
+    }
+  }
+  float32x4_t r = vpaddq_f32(vpaddq_f32(a[0], a[1]), vpaddq_f32(a[2], a[3]));
+  for (; i < n_taps; ++i)
+  {
+    const float32x4_t x = {w[0][i], w[1][i], w[2][i], w[3][i]};
+    r = vfmaq_n_f32(r, x, taps[i]);
+  }
+  return r;
+}
+
 auto neon64_fir_block_f32(
     const float* in,
     const float* taps,
@@ -1406,7 +1758,29 @@ auto neon64_fir_block_f32(
     std::size_t out_stride,
     float* out) noexcept -> void
 {
-  fir_block_f32_generic(in, taps, n_taps, count, in_stride, out_stride, out);
+  std::size_t j = 0;
+  if (in_stride == 1)
+  {
+    for (; j + 16 <= count; j += 16)
+    {
+      float32x4_t acc[4];
+      neon64_fir16_f32_stride1(in + j, taps, n_taps, acc);
+      for (std::size_t q = 0; q < 4; ++q)
+      {
+        neon64_store4_f32(out + (j + 4 * q) * out_stride, out_stride, acc[q]);
+      }
+    }
+  }
+  for (; j + 4 <= count; j += 4)
+  {
+    const float* const w[4] = {in + j * in_stride, in + (j + 1) * in_stride, in + (j + 2) * in_stride,
+                               in + (j + 3) * in_stride};
+    neon64_store4_f32(out + j * out_stride, out_stride, neon64_fir4_f32_windows(w, taps, n_taps));
+  }
+  if (j < count)
+  {
+    fir_block_f32_generic(in + j * in_stride, taps, n_taps, count - j, in_stride, out_stride, out + j * out_stride);
+  }
 }
 
 auto neon64_resamp_arb_block_cf32(
