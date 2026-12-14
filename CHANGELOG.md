@@ -283,6 +283,20 @@ is a compile error at the old call site, not a silent change of meaning.
     of the max-log decoder's speed), with the scalar decoder's bit and frame
     errors over 200 frames and the same BER and BLER in `sigcpp-bench-ref`. On
     the A53 it is faster than the batch kernel, the other way round from x86.
+  - `decode(..., log_map_e::exact)` on x86. AVX2: a new kernel, the eight
+    states in one register and the forward and backward recursions
+    interleaved, half the frame each at a time, the extrinsic sums reduced
+    eight bits at a time; it had put an exponential, a division and a
+    logarithm on the recursion for every max*. K = 6144, 0.25-0.5 dB: 0.64-0.96
+    to 7.1-7.2 Mb/s (7-11x, 1.2x the max-log decoder's time); K = 1408 8-10x.
+    AVX-512 runs the same kernel and SSE4.1 the batch kernel on one lane, both
+    in place of the scalar log-domain SISO: SSE4.1 K = 6144 9-11x. Every
+    decoded bit is the log-domain decoder's over 300 frames at K = 1408 and
+    6144, 0.25 and 0.5 dB; the soft outputs are within 1.1e-5 of the scalar
+    SISO's. AVX-512 is built but was not run (no AVX-512 machine to hand).
+  - A NaN input to the batch kernel and the x86 single-frame one (an infinite
+    LLR added to its opposite) weighs as no evidence. It had poisoned the batch
+    kernel's whole frame (every extrinsic 0).
 - Float turbo batch decoding (`decode_batch`, every target): the state loops
   written out at compile time, the backward step's candidates, APP sums and
   new state metrics made in one pass, and the alpha rows the backward sweep

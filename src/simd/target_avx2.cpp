@@ -9,6 +9,7 @@
 #include "simd/x86_fec_kernels.hpp"
 #include "simd/turbo_batch_kernels.hpp"
 #include "simd/turbo_batch_i16_kernels.hpp"
+#include "simd/x86_turbo_kernels.hpp"
 
 #include <immintrin.h>
 
@@ -718,37 +719,7 @@ auto avx2_ldpc_qc_layer_f32(
   scalar::ldpc_qc_layer_tail(post_rot, c2v_base, deg, z, k, norm_factor, offset_beta);
 }
 
-SIG_ALWAYS_INLINE auto log1p_exp_neg_avx2(__m256 diff) noexcept -> __m256
-{
-  const __m256 active = _mm256_cmp_ps(diff, _mm256_set1_ps(15.0f), _CMP_LT_OQ);
-  const __m256 neg_d = _mm256_min_ps(_mm256_sub_ps(_mm256_setzero_ps(), diff), _mm256_setzero_ps());
-
-  // e = exp(-diff) via base-2 Cody-Waite reduction and degree-5 polynomial on [-ln2/2, ln2/2].
-  const __m256 t = _mm256_round_ps(_mm256_mul_ps(neg_d, _mm256_set1_ps(1.4426950408889634f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-  const __m256 r = _mm256_fnmadd_ps(t, _mm256_set1_ps(0.6931471805599453f), neg_d);
-  __m256 pe = _mm256_fmadd_ps(r, _mm256_set1_ps(0.0083333333f), _mm256_set1_ps(0.0416666667f));
-  pe = _mm256_fmadd_ps(r, pe, _mm256_set1_ps(0.16666667f));
-  pe = _mm256_fmadd_ps(r, pe, _mm256_set1_ps(0.5f));
-  pe = _mm256_fmadd_ps(r, pe, _mm256_set1_ps(1.0f));
-  pe = _mm256_fmadd_ps(r, pe, _mm256_set1_ps(1.0f));
-
-  const __m256i ki = _mm256_max_epi32(_mm256_cvtps_epi32(t), _mm256_set1_epi32(-120));
-  const __m256 pow2k = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ki, _mm256_set1_epi32(127)), 23));
-  const __m256 e = _mm256_mul_ps(pe, pow2k);
-
-  // ln(1 + e) = 2*u * (1 + u^2/3 + u^4/5 + u^6/7 + u^8/9) where u = e / (2 + e) in [0, 1/3].
-  const __m256 u = _mm256_div_ps(e, _mm256_add_ps(_mm256_set1_ps(2.0f), e));
-  const __m256 u2 = _mm256_mul_ps(u, u);
-  __m256 lu = _mm256_fmadd_ps(u2, _mm256_set1_ps(1.0f / 9.0f), _mm256_set1_ps(1.0f / 7.0f));
-  lu = _mm256_fmadd_ps(u2, lu, _mm256_set1_ps(0.2f));
-  lu = _mm256_fmadd_ps(u2, lu, _mm256_set1_ps(1.0f / 3.0f));
-  lu = _mm256_fmadd_ps(u2, lu, _mm256_set1_ps(1.0f));
-  const __m256 corr = _mm256_mul_ps(_mm256_add_ps(u, u), lu);
-  return _mm256_and_ps(corr, active);
-}
-
-template <bool ExactLogMap>
-auto turbo_lte_siso_avx2_impl(
+auto turbo_lte_siso_avx2_maxlog(
     const float* sys,
     const float* apriori,
     const float* par,
@@ -760,7 +731,6 @@ auto turbo_lte_siso_avx2_impl(
     float* app_out) noexcept -> void
 {
   const __m256 v_neg_inf = _mm256_set1_ps(-1.0e9f);
-  const __m256 v_abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
   const __m256i pre0_perm = _mm256_setr_epi32(0, 3, 4, 7, 1, 2, 5, 6);
   const __m256i pre1_perm = _mm256_setr_epi32(1, 2, 5, 6, 0, 3, 4, 7);
   const __m256i nxt0_perm = _mm256_setr_epi32(0, 4, 5, 1, 2, 6, 7, 3);
@@ -773,19 +743,7 @@ auto turbo_lte_siso_avx2_impl(
       0, 0, static_cast<int32_t>(0x80000000U), static_cast<int32_t>(0x80000000U),
       static_cast<int32_t>(0x80000000U), static_cast<int32_t>(0x80000000U), 0, 0));
 
-  auto v_max_star = [&](__m256 a, __m256 b) noexcept -> __m256
-  {
-    const __m256 hi = _mm256_max_ps(a, b);
-    if constexpr (!ExactLogMap)
-    {
-      return hi;
-    }
-    else
-    {
-      const __m256 diff = _mm256_and_ps(_mm256_sub_ps(a, b), v_abs_mask);
-      return _mm256_add_ps(hi, log1p_exp_neg_avx2(diff));
-    }
-  };
+  auto v_max_star = [](__m256 a, __m256 b) noexcept -> __m256 { return _mm256_max_ps(a, b); };
 
   auto hreduce_max_star = [&](__m256 v) noexcept -> float
   {
@@ -862,11 +820,11 @@ auto avx2_turbo_lte_siso_f32(
 {
   if (exact_log_map)
   {
-    turbo_lte_siso_avx2_impl<true>(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
+    turbo_lte_siso_avx2_logmap(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
   }
   else
   {
-    turbo_lte_siso_avx2_impl<false>(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
+    turbo_lte_siso_avx2_maxlog(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
   }
 }
 
