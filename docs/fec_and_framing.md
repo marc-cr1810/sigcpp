@@ -118,13 +118,14 @@ auto stats = t_dec.decode(rx_llrs.span(), decoded_bits.span(), /*max_iterations=
 
 ### Choosing a turbo decoder
 
-One decoder object offers five ways to decode. They differ in speed, latency and coding gain, and the fastest is not always the right one:
+One decoder object offers six ways to decode. They differ in speed, latency and coding gain, and the fastest is not always the right one:
 
 | method | what it is | use it for |
 |---|---|---|
 | `decode` (float) | Max-Log-MAP, one frame at a time | the reference: full coding gain, one frame in and out |
 | `decode(..., log_map_e::exact)` | exact Log-MAP | sensitivity-limited links where 0.1–0.2 dB is worth 10–15× the time |
 | `decode_batch` | float Max-Log-MAP, 8 frames in the 8 lanes | throughput with exactly `decode`'s coding gain, when you have 8 frames to hand |
+| `decode_batch(..., log_map_e::exact)` | exact Log-MAP, 8 frames in the 8 lanes | exact Log-MAP's coding gain in a third of max-log `decode`'s time, when you have 8 frames to hand |
 | `decode_batch_i16` | int16, 16 frames in the 16 lanes | throughput: the fastest on AVX2, about 1.3× `decode_batch`, at nearly `decode`'s coding gain, where 16 frames come together |
 | `decode_windowed` | int16, one frame cut into 16 windows | latency: near batch speed on a single frame, at some coding gain |
 
@@ -134,6 +135,7 @@ All need `configure_lte(k, sig::batch_e::enabled)` except `decode`. Measured on 
 |---|---:|---:|---:|---:|
 | `decode` | 0.28 | 0.041 | 0.0010 | 227–286 |
 | `decode`, exact | 0.13 | 0.0098 | 0 | 3790–3990 |
+| `decode_batch`, exact | 0.11 | 0.0078 | 0 | 91–93 |
 | `decode_batch` | 0.28 | 0.036 | 0.0039 | 59–72 |
 | `decode_batch_i16` | 0.28 | 0.044 | 0.0010 | 53–66 |
 | `decode_windowed` | 0.39 | 0.076 | 0.0029 | 72–77 |
@@ -143,12 +145,13 @@ All need `configure_lte(k, sig::batch_e::enabled)` except `decode`. Measured on 
 |---|---:|---:|---:|---:|
 | `decode` | 0.96 | 0.25 | 0.0020 | 1256–1309 |
 | `decode`, exact | 0.65 | 0.017 | 0 | 12600–19900 |
+| `decode_batch`, exact | 0.64 | 0.023 | 0 | 409–411 |
 | `decode_batch` | 0.95 | 0.25 | 0.0059 | 356–371 |
 | `decode_batch_i16` | 0.97 | 0.25 | 0.0020 | 279–283 |
 | `decode_windowed` | 0.98 | 0.32 | 0.0029 | 352–368 |
 | turbofec | 1.00 | 0.98 | 0.36 | 806–820 |
 
-The `decode_batch` error rates come from a separate run with different noise; it runs `decode`'s algorithm, and on the same frames the two agree to within that run's sampling spread (1024 frames). The other rows share one run.
+The `decode_batch`, exact rows come from a later run with different noise, in which `decode_batch` (max-log) took 35 µs a frame at K = 1408 and 176–180 at K = 6144: compare its time within that run. It runs the recursion on probabilities rather than their logarithms (normalized MAP), so exact Log-MAP's max* becomes an addition; on the same frames it decodes every bit as the log-domain kernel did, which took 6000 µs a frame at K = 1408. The `decode_batch` error rates come from a separate run with different noise; it runs `decode`'s algorithm, and on the same frames the two agree to within that run's sampling spread (1024 frames). The other rows share one run.
 
 **The windowed decoder's loss grows with fewer iterations.** Each window starts from its neighbours' edge metrics of the previous iteration, so every iteration also refines the window boundaries. At K = 1408 and 1 dB, with 4 iterations instead of 6, `decode` gives a BLER of 0.034 and `decode_windowed` 0.13: a quarter of a dB, where at 6 iterations it is a few hundredths. Give the windowed decoder at least 6 iterations, or use the batch decoder if frames can wait for each other.
 

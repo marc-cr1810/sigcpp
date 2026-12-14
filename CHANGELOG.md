@@ -273,6 +273,23 @@ is a compile error at the old call site, not a silent change of meaning.
 - [docs/stability.md](docs/stability.md): what is tested where, what is
   stable, and what each part guarantees.
 - Continuous integration (`.github/workflows/ci.yml`): the test suite on every
+- Exact Log-MAP turbo decoding as the normalized MAP recursion: the trellis
+  run on probabilities instead of their logarithms, where max* is an addition,
+  so the only exponentials are two a step, which depend on the inputs alone,
+  and the only logarithm is one a bit, the extrinsic's. The extrinsic is
+  formed without the systematic weight, so huge and infinite LLRs keep it.
+  - `decode_batch(..., log_map_e::exact)`, every target (the shared batch
+    kernel): K = 6144, 16 frames, 0.5 dB, AVX2 0.23 to 15.1 Mb/s (65x), SSE4.1
+    24x, scalar 21x, A53 0.038 to 0.37 Mb/s (10x). It called `log1p` and `exp`
+    for every lane of every max*. Every decoded bit is the same over 400
+    frames at K = 1408 and two SNRs, and the same on every target.
+  - `decode(..., log_map_e::exact)` on NEON, where it ran in scalar code: a
+    new kernel, K = 6144 0.02-0.04 to 0.70 Mb/s on the Cortex-A53 (17-30x, 58%
+    of the max-log decoder's speed), with the scalar decoder's bit and frame
+    errors over 200 frames and the same BER and BLER in `sigcpp-bench-ref`. On
+    the A53 it is faster than the batch kernel, the other way round from x86:
+    the float batch kernels run at a third of the single-frame speed there in
+    max-log too.
   x86 target, under AddressSanitizer and UBSan, and on AArch64 under QEMU, and
   a downstream project built against an installed copy. The AArch64 toolchain
   file is now in the tree, `cmake/toolchains/aarch64-linux-gnu.cmake`.

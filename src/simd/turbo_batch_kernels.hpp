@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 
 namespace sig::simd::detail
@@ -103,6 +104,14 @@ struct turbo_lanes_array_t
   SIG_ALWAYS_INLINE friend auto operator*(turbo_lanes_array_t a, float b) noexcept -> turbo_lanes_array_t
   {
     return map([&](std::size_t i) { return a.v[i] * b; });
+  }
+  SIG_ALWAYS_INLINE friend auto operator*(turbo_lanes_array_t a, turbo_lanes_array_t b) noexcept -> turbo_lanes_array_t
+  {
+    return map([&](std::size_t i) { return a.v[i] * b.v[i]; });
+  }
+  SIG_ALWAYS_INLINE friend auto operator/(float a, turbo_lanes_array_t b) noexcept -> turbo_lanes_array_t
+  {
+    return map([&](std::size_t i) { return a / b.v[i]; });
   }
   SIG_ALWAYS_INLINE auto operator-=(turbo_lanes_array_t b) noexcept -> turbo_lanes_array_t&
   {
@@ -258,6 +267,227 @@ SIG_ALWAYS_INLINE auto turbo_lanes_store_states(float* p, const turbo_lane_state
   }
 }
 
+// e^x for x in [-87, 0]: 2^n times a degree-5 polynomial on
+// [-ln 2 / 2, ln 2 / 2], n rounded by the 1.5 * 2^23 shift and ln 2 split in
+// two (Cody-Waite) so n ln 2 is exact. Lane loops of these vectorize.
+SIG_ALWAYS_INLINE auto turbo_exp_nonpos(float x) noexcept -> float
+{
+  constexpr float SHIFT = 12582912.0f;
+  const float n = (x * 1.4426950408889634f + SHIFT) - SHIFT;
+  const float r = (x - n * 0.693145751953125f) - n * 1.428606765330187e-06f;
+  float p = 0.0083333333f * r + 0.0416666667f;
+  p = p * r + 0.16666667f;
+  p = p * r + 0.5f;
+  p = p * r + 1.0f;
+  p = p * r + 1.0f;
+  const auto e = static_cast<uint32_t>(static_cast<int32_t>(n) + 127) << 23;
+  float scale;
+  std::memcpy(&scale, &e, sizeof(scale));
+  return p * scale;
+}
+
+// ln x for x in [FLT_MIN, FLT_MAX]: the exponent, and ln(1 + f) for the
+// mantissa taken into [sqrt(1/2), sqrt(2)) as f - f^2/2 + f^3 q(f), q of
+// degree 6 (8.7e-8 at most off).
+SIG_ALWAYS_INLINE auto turbo_log_pos(float x) noexcept -> float
+{
+  int32_t bits;
+  std::memcpy(&bits, &x, sizeof(bits));
+  // Rebias by sqrt(1/2)'s bits so a mantissa from sqrt(2) up carries into the
+  // exponent.
+  const int32_t off = bits - 0x3F3504F3;
+  const int32_t e = off >> 23;
+  const int32_t mbits = (off & 0x007FFFFF) + 0x3F3504F3;
+  float m;
+  std::memcpy(&m, &mbits, sizeof(m));
+  const float f = m - 1.0f;
+  float q = 0.0927228331565857f * f - 0.14118431508541107f;
+  q = q * f + 0.14676378667354584f;
+  q = q * f - 0.16592855751514435f;
+  q = q * f + 0.19985128939151764f;
+  q = q * f - 0.2500092089176178f;
+  q = q * f + 0.3333340883255005f;
+  const float f2 = f * f;
+  return (f - 0.5f * f2 + f2 * f * q) + static_cast<float>(e) * 0.6931471805599453f;
+}
+
+template <typename V, std::size_t Batch, typename F>
+SIG_ALWAYS_INLINE auto turbo_lanes_apply(V a, F f) noexcept -> V
+{
+  std::array<float, Batch> t;
+  std::memcpy(t.data(), &a, sizeof(V));
+  for (std::size_t i = 0; i < Batch; ++i)
+  {
+    t[i] = f(t[i]);
+  }
+  std::memcpy(&a, t.data(), sizeof(V));
+  return a;
+}
+
+// Exact Log-MAP as the normalized MAP recursion: the trellis in the linear
+// domain, where max* is an addition -- mathematically the log-domain kernel
+// below, up to one positive scale a step, which cancels. The log-domain one
+// spends an exponential and a logarithm on every max*, 46 a step; this spends
+// two exponentials a step and one logarithm a bit, the extrinsic's.
+//
+// A branch weighs e^(+-hs +- hp), here scaled by e^(-|hs| - |hp|), common to
+// every branch of the step: each factor is then 1 or e^(-2|h|), which cannot
+// overflow. With sp = e^(hs - |hs|), sn = e^(-hs - |hs|), pp and pn alike, the
+// branch g = hs + parity * hp weighs sp pp (parity +) or sp pn (-), and -g
+// weighs sn pn or sn pp.
+//
+// |hp| goes to 40 at most (an LLR of 80): from every state the branch whose
+// input agrees with hs weighs at least e^(-2|hp|), so metrics normalized to
+// sum 1 sum to at least e^(-80) / 8 a step later, inside float. |hs| goes to
+// 43.5, the exponential's range; that branch then weighs e^-87, not 0.
+//
+// The extrinsic leaves the systematic factor out, L_e = ln(S0 / S1) with S_u
+// the sum of alpha * parity factor * beta over the input-u branches, and
+// app = L_e + l_in: app first, less l_in, would lose L_e to an underflowed
+// systematic factor whenever |l_in| is large. The single-frame NEON kernel
+// (neon64_turbo_siso_logmap_f32) is the same algorithm.
+template <std::size_t Batch>
+inline auto turbo_lte_siso_batch_linear(
+    const float* __restrict sys,
+    const float* __restrict apriori,
+    const float* __restrict par,
+    const float* __restrict tail6,
+    std::size_t k,
+    float ext_scale,
+    float* __restrict alpha_scratch,
+    float* __restrict ext_out,
+    float* __restrict app_out) noexcept -> void
+{
+  using lanes = turbo_lanes_t<Batch>;
+  using states = turbo_lane_states_t<Batch>;
+  constexpr std::size_t SB = TURBO_STATES * Batch;
+
+  struct factors
+  {
+    lanes plus_pp;  // sp pp: g with parity +
+    lanes plus_pn;  // sp pn: g with parity -
+    lanes minus_pn; // sn pn: -g with parity +
+    lanes minus_pp; // sn pp: -g with parity -
+    lanes pp;
+    lanes pn;
+  };
+  const auto make_factors = [](lanes hs, lanes hp) noexcept -> factors
+  {
+    std::array<float, Batch> s;
+    std::array<float, Batch> p;
+    std::memcpy(s.data(), &hs, sizeof(lanes));
+    std::memcpy(p.data(), &hp, sizeof(lanes));
+    std::array<float, Batch> sp;
+    std::array<float, Batch> sn;
+    std::array<float, Batch> pp;
+    std::array<float, Batch> pn;
+    for (std::size_t i = 0; i < Batch; ++i)
+    {
+      const float es = turbo_exp_nonpos(std::max(-2.0f * std::fabs(s[i]), -87.0f));
+      const float ep = turbo_exp_nonpos(std::max(-2.0f * std::fabs(p[i]), -80.0f));
+      sp[i] = s[i] >= 0.0f ? 1.0f : es;
+      sn[i] = s[i] >= 0.0f ? es : 1.0f;
+      pp[i] = p[i] >= 0.0f ? 1.0f : ep;
+      pn[i] = p[i] >= 0.0f ? ep : 1.0f;
+    }
+    factors f;
+    const auto sp_l = turbo_lanes_load<lanes>(sp.data());
+    const auto sn_l = turbo_lanes_load<lanes>(sn.data());
+    f.pp = turbo_lanes_load<lanes>(pp.data());
+    f.pn = turbo_lanes_load<lanes>(pn.data());
+    f.plus_pp = sp_l * f.pp;
+    f.plus_pn = sp_l * f.pn;
+    f.minus_pn = sn_l * f.pn;
+    f.minus_pp = sn_l * f.pp;
+    return f;
+  };
+  const auto normalize = [](states& m) noexcept
+  {
+    auto sum = m[0];
+    for (std::size_t s = 1; s < TURBO_STATES; ++s)
+    {
+      sum = sum + m[s];
+    }
+    const auto inv = 1.0f / sum;
+    for (auto& row : m)
+    {
+      row = row * inv;
+    }
+  };
+  // next[s] = cur[from0[s]] * w(g) + cur[from1[s]] * w(-g), normalized.
+  const auto step = [&](const factors& f,
+                        const std::array<uint8_t, TURBO_STATES>& from0,
+                        const std::array<uint8_t, TURBO_STATES>& from1,
+                        const std::array<float, TURBO_STATES>& parity,
+                        const states& cur) noexcept -> states
+  {
+    states next;
+    for (std::size_t s = 0; s < TURBO_STATES; ++s)
+    {
+      const bool plus = parity[s] > 0.0f;
+      next[s] = cur[from0[s]] * (plus ? f.plus_pp : f.plus_pn) + cur[from1[s]] * (plus ? f.minus_pn : f.minus_pp);
+    }
+    normalize(next);
+    return next;
+  };
+  const auto initial = []() noexcept -> states
+  {
+    states m;
+    m.fill(turbo_lanes_splat<lanes>(0.0f));
+    m[0] = turbo_lanes_splat<lanes>(1.0f);
+    return m;
+  };
+
+  states alpha = initial();
+  turbo_lanes_store_states<Batch>(alpha_scratch, alpha);
+  for (std::size_t i = 0; i < k; ++i)
+  {
+    const auto hs = 0.5f * (turbo_lanes_load<lanes>(sys + i * Batch) + turbo_lanes_load<lanes>(apriori + i * Batch));
+    const auto hp = 0.5f * turbo_lanes_load<lanes>(par + i * Batch);
+    alpha = step(make_factors(hs, hp), TURBO_PRE0, TURBO_PRE1, TURBO_FWD_PAR, alpha);
+    turbo_lanes_store_states<Batch>(alpha_scratch + (i + 1) * SB, alpha);
+  }
+
+  states beta = initial();
+  for (std::size_t t = 3; t-- > 0;)
+  {
+    const auto hs = 0.5f * turbo_lanes_load<lanes>(tail6 + (2 * t) * Batch);
+    const auto hp = 0.5f * turbo_lanes_load<lanes>(tail6 + (2 * t + 1) * Batch);
+    beta = step(make_factors(hs, hp), TURBO_NXT0, TURBO_NXT1, TURBO_BWD_PAR, beta);
+  }
+
+  const auto ext_lo = turbo_lanes_splat<lanes>(-24.0f);
+  const auto ext_hi = turbo_lanes_splat<lanes>(24.0f);
+  const auto tiny = turbo_lanes_splat<lanes>(std::numeric_limits<float>::min());
+  const auto huge = turbo_lanes_splat<lanes>(std::numeric_limits<float>::max());
+  for (std::size_t ii = k; ii-- > 0;)
+  {
+    const float* cur_a = alpha_scratch + ii * SB;
+    const auto l_in = turbo_lanes_load<lanes>(sys + ii * Batch) + turbo_lanes_load<lanes>(apriori + ii * Batch);
+    const auto hp = 0.5f * turbo_lanes_load<lanes>(par + ii * Batch);
+    const factors f = make_factors(0.5f * l_in, hp);
+
+    // S_u over the input-u branches, with the parity factor alone.
+    auto s0 = turbo_lanes_splat<lanes>(0.0f);
+    auto s1 = turbo_lanes_splat<lanes>(0.0f);
+    for (std::size_t s = 0; s < TURBO_STATES; ++s)
+    {
+      const bool plus = TURBO_BWD_PAR[s] > 0.0f;
+      const auto a_s = turbo_lanes_load<lanes>(cur_a + s * Batch);
+      s0 = s0 + a_s * beta[TURBO_NXT0[s]] * (plus ? f.pp : f.pn);
+      s1 = s1 + a_s * beta[TURBO_NXT1[s]] * (plus ? f.pn : f.pp);
+    }
+    // Each sum floored at FLT_MIN (both underflowed: L_e = 0), the ratio kept
+    // inside the normal floats.
+    const auto ratio = turbo_lanes_max(s0, tiny) * (1.0f / turbo_lanes_max(s1, tiny));
+    const auto le = turbo_lanes_apply<lanes, Batch>(turbo_lanes_min(turbo_lanes_max(ratio, tiny), huge), turbo_log_pos);
+    turbo_lanes_store(app_out + ii * Batch, le + l_in);
+    turbo_lanes_store(ext_out + ii * Batch, turbo_lanes_min(turbo_lanes_max(le * ext_scale, ext_lo), ext_hi));
+
+    beta = step(f, TURBO_NXT0, TURBO_NXT1, TURBO_BWD_PAR, beta);
+  }
+}
+
 template <bool Exact, std::size_t Batch>
 inline auto turbo_lte_siso_batch_impl(
     const float* __restrict sys,
@@ -357,7 +587,7 @@ inline auto turbo_lte_siso_batch_generic(
   {
     if (exact_log_map)
     {
-      turbo_lte_siso_batch_impl<true, 8>(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
+      turbo_lte_siso_batch_linear<8>(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
     }
     else
     {
@@ -368,7 +598,7 @@ inline auto turbo_lte_siso_batch_generic(
   {
     if (exact_log_map)
     {
-      turbo_lte_siso_batch_impl<true, 16>(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
+      turbo_lte_siso_batch_linear<16>(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
     }
     else
     {

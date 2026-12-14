@@ -12,6 +12,8 @@
 #include <arm_neon.h>
 
 #include <cstring>
+#include <limits>
+#include <type_traits>
 #if defined(__linux__)
 #include <sys/auxv.h>
 #endif
@@ -1339,6 +1341,238 @@ auto neon64_turbo_siso_maxlog_f32(
   }
 }
 
+// e^x for x in [-87, 0]: 2^n times a degree-5 polynomial on
+// [-ln 2 / 2, ln 2 / 2], as log1p_exp_neg_avx2 takes it.
+SIG_ALWAYS_INLINE auto neon64_exp_nonpos(float32x4_t x) noexcept -> float32x4_t
+{
+  const float32x4_t n = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(1.4426950408889634f)));
+  const float32x4_t r = vfmsq_f32(x, n, vdupq_n_f32(0.6931471805599453f));
+  float32x4_t p = vfmaq_f32(vdupq_n_f32(0.0416666667f), r, vdupq_n_f32(0.0083333333f));
+  p = vfmaq_f32(vdupq_n_f32(0.16666667f), r, p);
+  p = vfmaq_f32(vdupq_n_f32(0.5f), r, p);
+  p = vfmaq_f32(vdupq_n_f32(1.0f), r, p);
+  p = vfmaq_f32(vdupq_n_f32(1.0f), r, p);
+  const int32x4_t e = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)), 23);
+  return vmulq_f32(p, vreinterpretq_f32_s32(e));
+}
+
+// ln x for x in [FLT_MIN, FLT_MAX]: the exponent, and ln(1 + f) for the
+// mantissa taken into [sqrt(1/2), sqrt(2)) as f - f^2/2 + f^3 q(f), q of
+// degree 6 (8.7e-8 at most off in float).
+SIG_ALWAYS_INLINE auto neon64_log_pos(float32x4_t x) noexcept -> float32x4_t
+{
+  const int32x4_t bits = vreinterpretq_s32_f32(x);
+  // Rebias by sqrt(1/2)'s mantissa so a mantissa from sqrt(2) up borrows into
+  // the exponent: m in [sqrt(1/2), sqrt(2)).
+  const int32x4_t off = vsubq_s32(bits, vdupq_n_s32(0x3F3504F3));
+  const int32x4_t e = vshrq_n_s32(off, 23);
+  const float32x4_t m =
+      vreinterpretq_f32_s32(vaddq_s32(vandq_s32(off, vdupq_n_s32(0x007FFFFF)), vdupq_n_s32(0x3F3504F3)));
+  const float32x4_t f = vsubq_f32(m, vdupq_n_f32(1.0f));
+  float32x4_t q = vfmaq_f32(vdupq_n_f32(-0.14118431508541107f), f, vdupq_n_f32(0.0927228331565857f));
+  q = vfmaq_f32(vdupq_n_f32(0.14676378667354584f), f, q);
+  q = vfmaq_f32(vdupq_n_f32(-0.16592855751514435f), f, q);
+  q = vfmaq_f32(vdupq_n_f32(0.19985128939151764f), f, q);
+  q = vfmaq_f32(vdupq_n_f32(-0.2500092089176178f), f, q);
+  q = vfmaq_f32(vdupq_n_f32(0.3333340883255005f), f, q);
+  const float32x4_t f2 = vmulq_f32(f, f);
+  const float32x4_t lnm = vfmaq_f32(vfmsq_f32(f, f2, vdupq_n_f32(0.5f)), vmulq_f32(f2, f), q);
+  return vfmaq_f32(lnm, vcvtq_f32_s32(e), vdupq_n_f32(0.6931471805599453f));
+}
+
+// The branch-metric factors of two trellis steps. In the linear domain a
+// branch weighs e^(+-hs +- hp); scaled by e^(-|hs| - |hp|), common to every
+// branch of a step, each factor is 1 or e^(-2|h|), which cannot overflow and
+// leaves the branch agreeing with both signs at exactly 1. From
+// h = (hs0, hp0, hs1, hp1):
+//   s = (e^(hs0 - |hs0|), e^(-hs0 - |hs0|), the same for hs1)    "sp, sn"
+//   p = (e^(hp0 - |hp0|), e^(-hp0 - |hp0|), the same for hp1)    "pp, pn"
+//
+// |hp| is taken to 40 at most (an LLR of 80): from every state the branch
+// whose input bit agrees with hs weighs at least e^(-2|hp|), so the eight
+// metrics, normalized to sum 1 each step, sum to at least e^(-80) / 8 after
+// the next -- inside float. |hs| goes to 43.5, the exponential's range.
+SIG_ALWAYS_INLINE auto neon64_turbo_lin_factors(float32x4_t h, float32x4_t& s, float32x4_t& p) noexcept -> void
+{
+  const float32x4_t lim = {-87.0f, -80.0f, -87.0f, -80.0f};
+  const float32x4_t e = neon64_exp_nonpos(vmaxq_f32(vmulq_n_f32(vabsq_f32(h), -2.0f), lim));
+  const uint32x4_t nonneg = vcgezq_f32(h);
+  const float32x4_t one = vdupq_n_f32(1.0f);
+  const float32x4_t pos = vbslq_f32(nonneg, one, e);
+  const float32x4_t neg = vbslq_f32(nonneg, e, one);
+  s = vtrn1q_f32(pos, neg);
+  p = vtrn2q_f32(pos, neg);
+}
+
+// Exact Log-MAP as the normalized MAP recursion: the same trellis in the
+// linear domain, where max* is an addition. Mathematically the log-domain
+// recursion (exp of every log metric, up to one scale a step), but its only
+// transcendentals are the two exponentials a step above -- which depend on
+// the inputs alone, so they run beside the recursion -- and one logarithm a
+// bit for the extrinsic, after it. max* in the log domain put an exponential
+// and a logarithm on the recursion's critical path for every state.
+//
+// The register layouts are neon64_turbo_siso_maxlog_f32's: X/Y even/odd
+// forward, U/V natural backward, alpha_scratch the even/odd rows.
+//
+// The extrinsic leaves out the systematic factor: L_e = ln(S0 / S1) with
+// S_u = sum of alpha * parity weight * beta over the input-u branches, and
+// app = L_e + l_in. Taking app first and subtracting l_in would lose L_e to an
+// underflowed systematic weight whenever |l_in| is large.
+//
+// Each step is normalized to sum 1 by a reciprocal estimate: any positive
+// scale cancels from S0 / S1, so 8 bits of it are enough.
+auto neon64_turbo_siso_logmap_f32(
+    const float* sys,
+    const float* apriori,
+    const float* par,
+    const float* tail6,
+    std::size_t k,
+    float ext_scale,
+    float* alpha_scratch,
+    float* ext_out,
+    float* app_out) noexcept -> void
+{
+  const uint32x4_t u_first = {~0U, 0U, ~0U, 0U};
+  const auto normalize = [](float32x4_t a, float32x4_t b) noexcept -> float
+  { return vrecpes_f32(vaddvq_f32(vaddq_f32(a, b))); };
+  // (hs, hp) of steps i and i + 1, interleaved.
+  const auto halves = [&](std::size_t i0, std::size_t i1) noexcept -> float32x4_t
+  {
+    const float32x2_t s2 = {sys[i0] + apriori[i0], sys[i1] + apriori[i1]};
+    const float32x2_t p2 = {par[i0], par[i1]};
+    const float32x2x2_t z = vzip_f32(vmul_n_f32(s2, 0.5f), vmul_n_f32(p2, 0.5f));
+    return vcombine_f32(z.val[0], z.val[1]);
+  };
+  // (sp, sn, sp, sn) and (pp, pp, pn, pn) of step J of a pair.
+  const auto fwd_gamma = [](float32x4_t s, float32x4_t p, auto j) noexcept -> float32x4_t
+  {
+    const float32x4_t ss = vreinterpretq_f32_f64(vdupq_laneq_f64(vreinterpretq_f64_f32(s), decltype(j)::value));
+    const float32x4_t pp = (decltype(j)::value == 0) ? vzip1q_f32(p, p) : vzip2q_f32(p, p);
+    return vmulq_f32(ss, pp);
+  };
+
+  float32x4_t x = {1.0f, 0.0f, 0.0f, 0.0f};
+  float32x4_t y = vdupq_n_f32(0.0f);
+  vst1q_f32(alpha_scratch, x);
+  vst1q_f32(alpha_scratch + 4, y);
+  // G+ weighs the X-register predecessor of states 0-3 (even/odd lanes as
+  // the max-log kernel's signed g), G- = reversed G+ the Y-register one.
+  const auto fwd_step = [&](float32x4_t gp, std::size_t row) noexcept
+  {
+    const float32x4_t r = vrev64q_f32(gp);
+    const float32x4_t gm = vextq_f32(r, r, 2);
+    const float32x4_t lo = vfmaq_f32(vmulq_f32(x, gp), y, gm); // states 0-3
+    const float32x4_t hi = vfmaq_f32(vmulq_f32(x, gm), y, gp); // states 4-7
+    const float c = normalize(lo, hi);
+    x = vmulq_n_f32(vuzp1q_f32(lo, hi), c);
+    y = vmulq_n_f32(vuzp2q_f32(lo, hi), c);
+    vst1q_f32(alpha_scratch + row * 8, x);
+    vst1q_f32(alpha_scratch + row * 8 + 4, y);
+  };
+  std::size_t i = 0;
+  for (; i + 2 <= k; i += 2)
+  {
+    float32x4_t s, p;
+    neon64_turbo_lin_factors(halves(i, i + 1), s, p);
+    fwd_step(fwd_gamma(s, p, std::integral_constant<int, 0>{}), i + 1);
+    fwd_step(fwd_gamma(s, p, std::integral_constant<int, 1>{}), i + 2);
+  }
+  if (i < k)
+  {
+    float32x4_t s, p;
+    neon64_turbo_lin_factors(halves(i, i), s, p);
+    fwd_step(fwd_gamma(s, p, std::integral_constant<int, 0>{}), i + 1);
+  }
+
+  // Backward. Gb weighs the input-0 branches, sp * (pp, pn, pn, pp), and Gb'
+  // the input-1 ones, sn * (pn, pp, pp, pn): the max-log kernel's +g and -g.
+  float32x4_t u = {1.0f, 0.0f, 0.0f, 0.0f};
+  float32x4_t v = vdupq_n_f32(0.0f);
+  const auto advance = [&](float32x4_t ne, float32x4_t no) noexcept
+  {
+    const float c = normalize(ne, no);
+    u = vmulq_n_f32(vzip1q_f32(ne, no), c);
+    v = vmulq_n_f32(vzip2q_f32(ne, no), c);
+  };
+  // One step from (sp, sn) and (pp, pn): the new beta, and with the alpha row
+  // at `arow` the two sums of the extrinsic, stored as a pair at `sums`.
+  const auto bwd_step = [&](float32x2_t s2, float32x2_t pp2, const float* arow, float* sums) noexcept
+  {
+    const float32x4_t h0 = vcombine_f32(pp2, vrev64_f32(pp2)); // (pp, pn, pn, pp)
+    const float32x4_t h1 = vrev64q_f32(h0);                    // (pn, pp, pp, pn)
+    const float32x4_t gb = vmulq_lane_f32(h0, s2, 0);
+    const float32x4_t gbn = vmulq_lane_f32(h1, s2, 1);
+    const float32x4_t pv = vbslq_f32(u_first, u, v);
+    const float32x4_t qv = vbslq_f32(u_first, v, u);
+    if (arow != nullptr)
+    {
+      const float32x4_t ae = vld1q_f32(arow);
+      const float32x4_t ao = vld1q_f32(arow + 4);
+      const float32x4_t t0 = vmulq_f32(vfmaq_f32(vmulq_f32(ae, pv), ao, qv), h0);
+      const float32x4_t t1 = vmulq_f32(vfmaq_f32(vmulq_f32(ae, qv), ao, pv), h1);
+      const float32x4_t hsum = vpaddq_f32(t0, t1);
+      vst1_f32(sums, vget_low_f32(vpaddq_f32(hsum, hsum)));
+    }
+    advance(vfmaq_f32(vmulq_f32(pv, gb), qv, gbn), vfmaq_f32(vmulq_f32(qv, gb), pv, gbn));
+  };
+
+  for (int t = 2; t >= 0; --t)
+  {
+    const float32x2_t h = {0.5f * tail6[2 * t], 0.5f * tail6[2 * t + 1]};
+    float32x4_t s, p;
+    neon64_turbo_lin_factors(vcombine_f32(h, h), s, p);
+    bwd_step(vget_low_f32(s), vget_low_f32(p), nullptr, nullptr);
+  }
+
+  // The sums of step i go to 6k + 8 + 2i, past every alpha row still to be
+  // read: row i - 1 ends at 8i.
+  float* sums = alpha_scratch + 6 * k + 8;
+  std::size_t ii = k;
+  if (ii % 2 != 0)
+  {
+    const std::size_t i0 = ii - 1;
+    float32x4_t s, p;
+    neon64_turbo_lin_factors(halves(i0, i0), s, p);
+    bwd_step(vget_low_f32(s), vget_low_f32(p), alpha_scratch + i0 * 8, sums + 2 * i0);
+    --ii;
+  }
+  for (; ii >= 2; ii -= 2)
+  {
+    const std::size_t i0 = ii - 2;
+    float32x4_t s, p;
+    neon64_turbo_lin_factors(halves(i0, i0 + 1), s, p);
+    bwd_step(vget_high_f32(s), vget_high_f32(p), alpha_scratch + (i0 + 1) * 8, sums + 2 * (i0 + 1));
+    bwd_step(vget_low_f32(s), vget_low_f32(p), alpha_scratch + i0 * 8, sums + 2 * i0);
+  }
+
+  // L_e = ln(S0 / S1), each sum floored at FLT_MIN (both underflowed: 0) and
+  // the ratio kept inside the normal floats.
+  const float32x4_t tiny = vdupq_n_f32(std::numeric_limits<float>::min());
+  const float32x4_t huge = vdupq_n_f32(std::numeric_limits<float>::max());
+  const float32x4_t cap = vdupq_n_f32(24.0f);
+  const auto extrinsic = [&](float32x4_t s0, float32x4_t s1) noexcept -> float32x4_t
+  {
+    const float32x4_t r = vdivq_f32(vmaxq_f32(s0, tiny), vmaxq_f32(s1, tiny));
+    return neon64_log_pos(vminq_f32(vmaxq_f32(r, tiny), huge));
+  };
+  std::size_t j = 0;
+  for (; j + 4 <= k; j += 4)
+  {
+    const float32x4x2_t sv = vld2q_f32(sums + 2 * j);
+    const float32x4_t le = extrinsic(sv.val[0], sv.val[1]);
+    const float32x4_t l_in = vaddq_f32(vld1q_f32(sys + j), vld1q_f32(apriori + j));
+    vst1q_f32(app_out + j, vaddq_f32(le, l_in));
+    vst1q_f32(ext_out + j, vminq_f32(vmaxq_f32(vmulq_n_f32(le, ext_scale), vnegq_f32(cap)), cap));
+  }
+  for (; j < k; ++j)
+  {
+    const float le = vgetq_lane_f32(extrinsic(vdupq_n_f32(sums[2 * j]), vdupq_n_f32(sums[2 * j + 1])), 0);
+    app_out[j] = le + (sys[j] + apriori[j]);
+    ext_out[j] = std::clamp(le * ext_scale, -24.0f, 24.0f);
+  }
+}
+
 auto neon64_turbo_lte_siso_f32(
     const float* sys,
     const float* apriori,
@@ -1351,10 +1585,9 @@ auto neon64_turbo_lte_siso_f32(
     float* ext_out,
     float* app_out) noexcept -> void
 {
-  // Exact Log-MAP needs a vector log1p(exp(-x)); it stays scalar here.
   if (exact_log_map)
   {
-    scalar::turbo_lte_siso_scalar(sys, apriori, par, tail6, k, ext_scale, true, alpha_scratch, ext_out, app_out);
+    neon64_turbo_siso_logmap_f32(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
     return;
   }
   neon64_turbo_siso_maxlog_f32(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);

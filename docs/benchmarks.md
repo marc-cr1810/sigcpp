@@ -319,11 +319,11 @@ The power-of-two tables store each twiddle once on AArch64, half the x86 layout.
 | sigcpp int16, 16 windows | 3.66 (was 2.16) | 3.41 (was 2.06) | 0.32 |
 | sigcpp int16, 16 frames | 2.70 (was 1.32) | 2.00 (was 1.04) | 0.25 |
 | sigcpp float, 1 frame | 1.29 (was 0.96) | 1.22 (was 0.91) | 0.25 |
-| sigcpp float, exact log-map | 0.04 | 0.04 | 0.017 |
+| sigcpp float, exact log-map | 0.76 (was 0.04) | 0.70 (was 0.04) | 0.017 |
 | turbofec int8, 1 frame | 1.54 | 1.55 | 0.98 |
 
 Every sigcpp decoder gives the same bit and block error rates as before its NEON kernel. Viterbi (K = 7, rate 1/2, 2048 bits) runs at 99 µs against turbofec's 200 µs, 2.02×, with the same six bit errors at 4 dB; it was 205 µs (0.97×) before its 64-state NEON kernel.
 
 **The modulators.** QPSK and QAM modulation looked each symbol up through a chain of byte loads, shifts and ors, then a table load waiting on it and a store waiting on that: 15 cycles a QPSK symbol and 22 a 64-QAM one, which an in-order core cannot overlap. A symbol's bits now come from one load and one multiply, four symbols a pass. GMSK modulation ran a FIR step, a phase wrap and a sine/cosine per sample, 200 cycles each; it now runs the Gaussian pulse through the block FIR and the phase through the FM modulator's NEON kernel. The real-valued block FIR under it was the generic one-output-at-a-time loop: now sixteen outputs a pass, 4.7× faster at 17 taps, 3.4× at 33, 2.7× at 65.
 
-**Still behind on this core:** exact log-map turbo decoding, which runs in scalar code here (turbofec has no exact mode to compare with, but it is 30× slower than sigcpp's own max-log decoder).
+**Exact log-map turbo decoding** ran in scalar code here, 30× slower than the max-log decoder. It now runs the recursion on probabilities rather than their logarithms (the normalized MAP form, where max* is an addition), with the same BER and BLER at every point: 0.70 Mb/s at K = 6144, 58% of max-log's speed. turbofec has no exact mode to compare with. The batch exact decoder (`decode_batch` with `log_map_e::exact`, not in this table) went from 0.038 to 0.37 Mb/s with the same change.
