@@ -575,8 +575,26 @@ auto twopass_split(std::size_t n) noexcept -> std::array<std::size_t, 2>
 // Float lengths whose split ran 3-19% slower on AVX2 than the
 // decimation-in-time path they would otherwise take (multiples of 4 with a 13-
 // or 14-point pass, but not 112 = 8 x 14, 5% faster). In double every split
-// measured faster.
+// measured faster. Only AVX2 and AVX-512 skip them: on SSE4.1 the split won at
+// all seven, by 1.09-1.47x, and on a Cortex-A53 by 1.06-1.42x
+// (sigcpp-tune-headroom).
 constexpr std::array<std::size_t, 7> TWOPASS_FLOAT_SKIP = {104, 140, 168, 196, 208, 224, 252};
+
+// Double lengths whose split ran 8-38% slower on a Cortex-A53 than the
+// Stockham or decimation-in-time path they would otherwise take
+// (sigcpp-tune-headroom, NEON at 1 GHz). With two doubles a vector, a pass does
+// half the work per instruction it does in float, and the 32- and 64-point
+// codelets of 512, 640 and 768 spill. The 11-, 13- and 14-point codelets and
+// odd squares of small primes lost too. Other splits held up: 384 = 12 x 32
+// ran 1.21x faster than decimation in time.
+constexpr std::array<std::size_t, 18> TWOPASS_NEON_DOUBLE_SKIP = {
+    25, 36, 44, 49, 63, 77, 81, 121, 143, 169, 196, 224, 225, 252, 324, 512, 640, 768};
+
+template <std::size_t N>
+[[nodiscard]] constexpr auto listed(const std::array<std::size_t, N>& list, std::size_t n) noexcept -> bool
+{
+  return std::find(list.begin(), list.end(), n) != list.end();
+}
 
 // The two-pass codelets pay by running one transform per vector lane. The
 // scalar target has one lane, and there they lost to the path a plan takes
@@ -596,27 +614,126 @@ auto twopass_pays() noexcept -> bool
 
 auto fft_twopass_split(std::size_t n, float) noexcept -> std::array<std::size_t, 2>
 {
-  if (!twopass_pays())
+  const arch_e arch = active_arch();
+  if (!twopass_pays() || ((arch == arch_e::avx2 || arch == arch_e::avx512) && listed(TWOPASS_FLOAT_SKIP, n)))
   {
     return {0, 0};
-  }
-  for (const std::size_t skip : TWOPASS_FLOAT_SKIP)
-  {
-    if (n == skip)
-    {
-      return {0, 0};
-    }
   }
   return twopass_split(n);
 }
 
 auto fft_twopass_split(std::size_t n, double) noexcept -> std::array<std::size_t, 2>
 {
-  if (!twopass_pays())
+  if (!twopass_pays() || (active_arch() == arch_e::neon64 && listed(TWOPASS_NEON_DOUBLE_SKIP, n)))
   {
     return {0, 0};
   }
   return twopass_split(n);
+}
+
+namespace
+{
+
+// The prime factorization's exponents of 2 and 3.
+struct factors_t
+{
+  unsigned twos = 0;
+  unsigned threes = 0;
+};
+
+[[nodiscard]] constexpr auto factor_23(std::size_t n) noexcept -> factors_t
+{
+  factors_t f{};
+  for (; n != 0 && n % 2 == 0; n /= 2)
+  {
+    ++f.twos;
+  }
+  for (; n != 0 && n % 3 == 0; n /= 3)
+  {
+    ++f.threes;
+  }
+  return f;
+}
+
+} // namespace
+
+// How long a direct DFT pays, by target. Measured against the paths the plan
+// would take otherwise (sigcpp-tune-headroom), at lengths with a prime factor
+// above 13:
+// - NEON (Cortex-A53): ahead at every such length to 100 in float, odd or
+//   even (1.03-1.57x at the even ones, which go to Bluestein otherwise), and
+//   in double but for a few within 7%.
+// - SSE4.1 and AVX2, float: the odd lengths from 71 up lost to Bluestein by
+//   11-23% (71, 73, 79, 93) or tied with it; the even ones tied or lost.
+// - Scalar: from 37 up in float Bluestein, Stockham or decimation in time
+//   won, by up to 3.8x where n is composite (85, 95); in double only the
+//   composites lost.
+auto fft_direct_pays(std::size_t n, float) noexcept -> bool
+{
+  switch (active_arch())
+  {
+  case arch_e::neon64:
+    return true;
+  case arch_e::scalar:
+    return n <= 36;
+  default:
+    return n % 2 != 0 && n <= 70;
+  }
+}
+
+auto fft_direct_pays(std::size_t n, double) noexcept -> bool
+{
+  if (active_arch() != arch_e::scalar || n <= 66)
+  {
+    return true;
+  }
+  // Past 66 on the scalar target, only where the rest of n after its largest
+  // prime is below 4, so the plan has no Stockham or decimation-in-time route
+  // and would go to Bluestein: x86 kept 1.03-1.3x there; the composites (68,
+  // 76, 85, 92, 95) lost 2-3.8x.
+  std::size_t rest = n;
+  std::size_t largest = 1;
+  for (std::size_t p = 2; p * p <= rest; ++p)
+  {
+    for (; rest % p == 0; rest /= p)
+    {
+      largest = p;
+    }
+  }
+  largest = std::max(largest, rest);
+  return n / largest < 4;
+}
+
+// On a Cortex-A53 Stockham stages beat decimation in time at four times an
+// odd number: measured with sigcpp-tune-headroom, NEON at 1 GHz, 1.04-1.14x at
+// 45 such lengths in float to 1012 and 1.04-1.15x in double to 476 (36, 44,
+// 124-476). Not where the odd part has 27 or more as a factor (540, 756, 972:
+// 0.91-0.96x), nor a single 3 beside a 5 or a 7 (300, 420, 588, 660:
+// 0.93-0.96x), nor in double past 500 (900: 0.94x). With more factors of 2
+// decimation in time won, by up to 1.3x (648, 792, 864). On SSE4.1 and AVX2
+// decimation in time won at all but a handful of lengths. A Stockham plan
+// needs 2n points of scratch where decimation in time needs n.
+namespace
+{
+[[nodiscard]] auto neon_prefers_stockham(std::size_t n, std::size_t max_n) noexcept -> bool
+{
+  const factors_t f = factor_23(n);
+  if (n > max_n || f.twos != 2 || n == 4 || f.threes > 2)
+  {
+    return false;
+  }
+  return !(f.threes == 1 && (n % 5 == 0 || n % 7 == 0));
+}
+} // namespace
+
+auto fft_prefers_stockham(std::size_t n, float) noexcept -> bool
+{
+  return active_arch() == arch_e::neon64 && neon_prefers_stockham(n, 1024);
+}
+
+auto fft_prefers_stockham(std::size_t n, double) noexcept -> bool
+{
+  return active_arch() == arch_e::neon64 && neon_prefers_stockham(n, 500);
 }
 
 auto fft_twopass(

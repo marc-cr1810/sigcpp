@@ -26,6 +26,15 @@ namespace sig
 
 #if SIG_HOSTED
 
+namespace detail
+{
+// Declared here, defined only by tools/tune_headroom.cpp: it builds a plan on
+// a route of its choosing, to measure how far the planner's choice is from the
+// fastest one. Not part of the API.
+template <class Plan>
+struct fft_plan_probe;
+} // namespace detail
+
 // Arbitrary-length complex FFT plan without global state or planner locks.
 //
 // Short lengths first try a kernel of their own (sig/fft/fft_small.hpp): one
@@ -43,7 +52,8 @@ namespace sig
 //    N1-point codelet down each column with the twiddles, then an N2-point
 //    codelet along each row, every value in a register from load to store
 //    (src/simd/fft_twopass_simd.hpp). Powers of two still need no scratch.
-// 0b. Direct DFT (N up to 100 with a prime factor above 13 and no split):
+// 0b. Direct DFT (N up to 100 with a prime factor above 13, no split and no
+//    short kernel, at lengths the target's simd::fft_direct_pays allows):
 //    a matrix-vector product over the paired inputs x_j +- x_(N-j)
 //    (src/simd/fft_direct_simd.hpp).
 // 1. Decimation in time (N divisible by 4, other factors 2, 3, 5, 7, 11, 13,
@@ -54,7 +64,8 @@ namespace sig
 //    threads with no external workspace; other lengths need N, and only use
 //    it in place.
 // 2. Remaining factorable lengths (odd, or twice odd, over the same primes,
-//    a prime above 13 only when the rest of N is at least 4): auto-sorting
+//    a prime above 13 only when the rest of N is at least 4), and those the
+//    target runs faster this way (simd::fft_prefers_stockham): auto-sorting
 //    Stockham mixed-radix stages with unit-stride inner loops.
 // 3. Any other length: exact modular-(2N) Bluestein chirp-z, a cyclic
 //    convolution of length M >= 2N - 1 chosen by cost (fft_util.hpp).
@@ -134,7 +145,15 @@ public:
 
     if (detail::fft_dit::make_layout(n).first_radix != 0)
     {
-      return init_dit(n);
+      bool stockham = false;
+      if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>)
+      {
+        stockham = stockham_covers(n) && simd::fft_prefers_stockham(n, T{});
+      }
+      if (!stockham)
+      {
+        return init_dit(n);
+      }
     }
 
     if (stockham_covers(n))
@@ -308,6 +327,8 @@ public:
   }
 
 private:
+  template <class>
+  friend struct detail::fft_plan_probe;
 
   enum class mode_e : uint8_t
   {
@@ -406,10 +427,14 @@ private:
   // against the Bluestein and prime-radix paths they replace, the direct DFT
   // was 1.2-4x faster in double at every such length, and 1.5-3x ahead of
   // FFTW. In float it was 1.03-2.2x faster at the odd ones; at the even ones
-  // the prime-radix stage's other half costs less than doubling h does.
+  // the prime-radix stage's other half costs less than doubling h does. How
+  // far that holds depends on the target: see simd::fft_direct_pays.
   [[nodiscard]] static auto direct_takes(std::size_t n) noexcept -> bool
   {
-    if (n < 3 || n > DIRECT_MAX_N || detail::fft_small::covers(n) || (std::is_same_v<T, float> && n % 2 == 0))
+    // A length fft_small covers but the active target has no kernel for
+    // (19 and 23 on SSE4.1, 2 x 17 and 2 x 19 in double) would otherwise go to
+    // Bluestein, which ran 1.4-2.7x slower there.
+    if (n < 3 || n > DIRECT_MAX_N || simd::fft_small_kernel(n, T{}) != nullptr || !simd::fft_direct_pays(n, T{}))
     {
       return false;
     }

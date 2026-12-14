@@ -209,6 +209,11 @@ if(SIGCPP_BUILD_BENCHMARKS)
   add_executable(sigcpp-bench tools/bench_m1.cpp)
   target_link_libraries(sigcpp-bench PRIVATE sigcpp)
   list(APPEND SIGCPP_WARNING_TARGETS sigcpp-bench)
+
+  # How far the FFT planner's route is from the fastest at each length.
+  add_executable(sigcpp-tune-headroom tools/tune_headroom.cpp)
+  target_link_libraries(sigcpp-tune-headroom PRIVATE sigcpp)
+  list(APPEND SIGCPP_WARNING_TARGETS sigcpp-tune-headroom)
 endif()
 
 # Comparison against established implementations. Every reference is optional

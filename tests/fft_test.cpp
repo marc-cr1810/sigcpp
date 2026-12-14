@@ -1248,3 +1248,56 @@ TEST_CASE("The scalar target plans no two-pass splits, and runs a split planned 
     (void)simd::reset_arch();
   }
 }
+
+TEST_CASE("Lengths the targets route differently match an independent reference on every target", "[fft][plan][route]")
+{
+  // The lengths whose route depends on the target (simd::fft_twopass_split,
+  // fft_direct_pays, fft_prefers_stockham): direct DFTs where a short kernel
+  // is missing (19, 34, 38) and at even lengths (46, 58, 82), the float
+  // two-pass skips (104, 252), the NEON double ones (121, 512, 768), Stockham
+  // over decimation in time at 4 x odd (116, 260, 300, 396) and the lengths
+  // beside them that keep decimation in time (432, 720, 972, 1008), and a
+  // direct DFT past where it pays on x86 (71, 93).
+  constexpr std::array<std::size_t, 21> LENGTHS = {19, 34, 38, 46, 58, 71, 82, 93, 104, 116, 121,
+                                                   252, 260, 300, 396, 432, 512, 720, 768, 972, 1008};
+  std::mt19937 rng(57);
+  std::normal_distribution<double> g(0.0, 1.0);
+  for (const std::size_t n : LENGTHS)
+  {
+    std::vector<std::complex<double>> src(n);
+    for (auto& v : src)
+    {
+      v = {g(rng), g(rng)};
+    }
+    for (const bool inverse : {false, true})
+    {
+      const auto ref = ref_dft_any(src, inverse);
+      for (const auto arch : simd::supported_archs())
+      {
+        INFO("n=" << n << " inverse=" << inverse << " arch=" << simd::to_string(arch));
+        REQUIRE(simd::select_arch(arch));
+        aligned_buffer_t<std::complex<double>> in_d(n);
+        aligned_buffer_t<std::complex<double>> out_d(n);
+        aligned_buffer_t<std::complex<float>> in_f(n);
+        aligned_buffer_t<std::complex<float>> out_f(n);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+          in_d[i] = src[i];
+          in_f[i] = {static_cast<float>(src[i].real()), static_cast<float>(src[i].imag())};
+        }
+        fft_plan_t<double> plan_d(n);
+        fft_plan_t<float> plan_f(n);
+        const auto norm = fft_norm_e::none;
+        REQUIRE((inverse ? plan_d.inverse(in_d.span(), out_d.span(), norm) : plan_d.forward(in_d.span(), out_d.span(), norm)));
+        REQUIRE(rel_rms_error(out_d.data(), ref) < 1e-12);
+        REQUIRE((inverse ? plan_d.inverse(in_d.span(), in_d.span(), norm) : plan_d.forward(in_d.span(), in_d.span(), norm)));
+        REQUIRE(rel_rms_error(in_d.data(), ref) < 1e-12);
+        REQUIRE((inverse ? plan_f.inverse(in_f.span(), out_f.span(), norm) : plan_f.forward(in_f.span(), out_f.span(), norm)));
+        REQUIRE(rel_rms_error(out_f.data(), ref) < 2e-6);
+        REQUIRE((inverse ? plan_f.inverse(in_f.span(), in_f.span(), norm) : plan_f.forward(in_f.span(), in_f.span(), norm)));
+        REQUIRE(rel_rms_error(in_f.data(), ref) < 2e-6);
+      }
+      (void)simd::reset_arch();
+    }
+  }
+}

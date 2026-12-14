@@ -212,6 +212,17 @@ auto fft_direct(
 [[nodiscard]] auto fft_twopass_split(std::size_t n, float) noexcept -> std::array<std::size_t, 2>;
 [[nodiscard]] auto fft_twopass_split(std::size_t n, double) noexcept -> std::array<std::size_t, 2>;
 
+// Whether the active target's direct DFT is worth taking at n points as far as
+// the length and its parity go; the plan also asks for a prime factor above 13
+// and no short kernel. The second argument picks the precision.
+[[nodiscard]] auto fft_direct_pays(std::size_t n, float) noexcept -> bool;
+[[nodiscard]] auto fft_direct_pays(std::size_t n, double) noexcept -> bool;
+
+// Whether the active target runs n points faster in Stockham stages than by
+// decimation in time, where both can. The second argument picks the precision.
+[[nodiscard]] auto fft_prefers_stockham(std::size_t n, float) noexcept -> bool;
+[[nodiscard]] auto fft_prefers_stockham(std::size_t n, double) noexcept -> bool;
+
 // The same three, and fft_stockham_l1 below, in double precision.
 auto fft_dit(
     const std::complex<double>* in,

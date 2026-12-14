@@ -169,6 +169,21 @@ is a compile error at the old call site, not a silent change of meaning.
   of them. Cycles per symbol at `-march=native`: QPSK 50 to 1.8, 16-QAM 78 to
   7.9, 64-QAM 134 to 16; at plain `-O3`, 2.8-12x faster. 64-QAM is now 24x
   faster than liquid-dsp, where it was 2.3x. The output is bit for bit the
+- FFT planning follows the target. Rules measured on AVX2 alone now apply per
+  target, checked at every length to 1024 with `sigcpp-tune-headroom`, which
+  times every route the plan could take against the one it takes. On a
+  Cortex-A53 the plan's route is within 5% of the fastest at 97% of lengths in
+  both precisions (was 89% and 92%), and none is more than 25% off (was 21).
+  - Double-precision two-pass splits that lose on NEON are skipped: 512 runs
+    1.38x faster (30.7 to 22.2 us at 1 GHz), 768 1.33x, 640 1.18x.
+  - Four times an odd number runs as Stockham stages on NEON: 1.04-1.15x
+    (396 in float: 12.1 to 11.1 us).
+  - The float lengths whose split AVX2 skips keep it on SSE4.1 and NEON:
+    1.09-1.47x.
+  - A direct DFT where the target has no short kernel (19, 34 and 38 on
+    SSE4.1 and in double on NEON: 1.4-2.7x), at even lengths on NEON
+    (1.36-1.57x), and no longer where Bluestein is faster (x86 float from 71;
+    the scalar target from 37 in float and at composites in double).
   same, but a NaN LLR now quantizes to 0, an erasure, where the conversion
   was undefined.
 - CRC-32C (`crc32c_t`) on x86: three interleaved `crc32` streams, merged with
