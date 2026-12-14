@@ -1,0 +1,302 @@
+# Performance evidence, 2026-12-15
+
+What the optimisation work did to speed and to output, measured version
+against version with one benchmark source, on the two deployment targets: an
+x86-64 laptop core and the Cortex-A53 of an Arduino UNO Q. Every number below
+comes from the raw data in [evidence/2026-12-15](evidence/2026-12-15), and the
+harness that produced it is in [tools/evidence](../tools/evidence).
+
+## Summary
+
+Three versions:
+
+| version | what it is |
+|---|---|
+| `04ef71d` | 2026-12-12, before the Cortex-A53 work began |
+| `88c06c6` | 2026-12-15 01:13, the start of the night's work |
+| `1a51332` | 2026-12-15, the end of it |
+
+Speedups of `1a51332` over each, as the median of 7 interleaved rounds, with
+the range the worst and best rounds give. Only modes whose range excludes 1.00
+count as a change; every other mode below measured as no change.
+
+| mode | A53, tonight | A53, since 04ef71d | x86, tonight | x86, since 04ef71d |
+|---|---|---|---|---|
+| per-sample AGC | 2.25× | 2.25× | 4.14× | 4.13× |
+| 64-QAM soft demod (8-bit) | 1.75× | 1.75× | 2.17× | 2.16× |
+| 16-QAM soft demod (8-bit) | 1.05× | 1.05× | 1.09× | 1.09× |
+| complex resampler 3/2 | no change | 1.65× | 1.28× | 2.13× |
+| complex resampler 3/4 | no change | 1.66× | 1.27× | 2.14× |
+| arbitrary resampler ×1.5 | no change | 1.33× | 1.26× | 1.26× |
+| complex multiply, 1k / 16k | 1.39× / 1.30× | 1.38× / 1.27× | no change | no change |
+| conjugate multiply, 1k | 1.41× | 1.40× | no change | no change |
+| \|x\|², scale, window, 1k | 1.31×, 1.58×, 1.19× | same | no change | no change |
+| complex dot products, 1k | 1.16×–1.24× | same | **0.97× (conj)**, else no change | 0.97× (conj) |
+| CMA equalizer, 11 taps | no change | 1.68× | no change | 1.58× |
+| IIR, 6th order | no change | 2.06× | no change | 1.08× |
+| QAM hard demod | no change | 2.32×–2.48× | no change | 3.02×–3.26× |
+| FM modulator | no change | 1.88× | no change | no change |
+| ZC-63 frame correlator | no change | 5.77× | no change | 5.78× |
+| FFT 4096 / 65536 | no change | 1.07× / 1.44× | no change | no change |
+| Costas, Gardner | no change | no change | no change | no change |
+
+- **What did not move:** Costas and Gardner loops, and on x86 the FFTs, the
+  FM modulator and the element-wise kernels (no x86 code for them changed).
+- **The one slowdown** is x86 `dot_conj_product` at 1024 points, 0.97×
+  [0.94–1.00]. Its x86 code did not change. Most likely the AVX2 resampler
+  kernel, added to the same object file, moved it in the binary. That is a
+  guess about the cause, not a measurement; the slowdown itself is reported
+  as measured.
+- **On larger blocks the gains shrink.** At 65536 symbols (0.8–0.9 MB of
+  input and output, four times the harness's block), 64-QAM soft demodulation
+  on the A53 is 1.51× (3550 to 2347 µs), not 1.75×. 16-QAM shows no difference
+  there: 1188–1196 µs against 1187–1207, interleaved runs of both versions.
+  That fits the data falling out of cache, though the board does not report
+  its L2 size.
+- **Outputs.** QAM LLRs and hard decisions, FFTs, Costas, Gardner, the FM
+  modulator, the element-wise kernels and the correlator give the same bits in
+  all three versions. The AGC, the resamplers, CMA, the IIR (A53 only) and the
+  NEON dot products changed their arithmetic and differ by float rounding: at
+  most 2.4e-6 of the output's RMS (a 1024-term dot product summed in another
+  order), the rest at or below 1.05e-6. See [Output](#output).
+
+## Method
+
+- **One harness, three libraries.** `tools/evidence/evidence.cpp` is compiled
+  unchanged against each version. `build.sh` exports each commit with
+  `git archive` and builds its library with that commit's own CMake, the same
+  settings for all three. The harness is built with the flags of a user's
+  CMake Release build: `-O3 -DNDEBUG -std=gnu++23`, plus `-mcpu=cortex-a53` for
+  the board. It is not built with the library's private `-ffp-contract=off`,
+  so header code is compiled as a user's would be.
+- **Steady state.** Each mode runs on the same seeded input in every version.
+  Stateful blocks (loops, filters) keep their state between calls, as in a
+  stream. One process per round, mode and version: 0.1 s of warm-up, then five
+  50 ms batches, each reported as ns per item. An item is a sample, a symbol or
+  an FFT point.
+- **Interleaving.** Every round runs every mode on every version, the versions
+  in a new random order for each mode, so a drift in clock or temperature hits
+  all three alike. A round's value is the median of its five batches. The
+  figure reported is the median over 7 rounds. "Spread" is the furthest round
+  from that median. A speedup's range compares the worst round of one version
+  with the best of the other.
+- **x86:** Intel Core Ultra 7 155H, P-core 2, `powersave` governor with
+  turbo; the clock cannot be pinned without root, which is why the rounds are
+  interleaved. GCC 15.
+- **Cortex-A53:** Arduino UNO Q, core 2, `performance` governor at 2016 MHz
+  with services stopped (`sigcpp-bench-mode`). It stayed at 2016 MHz and
+  33–39 °C through every round (`env-a53.txt`). GCC 14 cross, static.
+- **Outputs.** `evidence dump` writes each mode's output after three calls on
+  fresh objects. `compare.py` reports whether the outputs are identical, how
+  many values differ, and the largest difference relative to the old output's
+  RMS.
+- **Counters (A53 only).** `survey.sh` runs each mode for about 3M items under
+  `perf stat` and subtracts a zero-call run, which leaves only the measured
+  calls. On the x86 machine `perf_event_paranoid` is 4, so there are no
+  counters there and the x86 analysis rests on timings.
+- **Not shown.** Pipelines that stream from DRAM, other compilers, other x86
+  cores. The chains section of `sigcpp-bench-ref` covers the first; its x86
+  output from the same night is in the raw data.
+
+## Cortex-A53
+
+ns per item, lower is better (`raw-a53.txt`).
+
+| mode | 04ef71d ns/item | 88c06c6 ns/item | 1a51332 ns/item | spread 1a51332 | 88c06c6->1a51332 | 04ef71d->1a51332 | rounds |
+|---|---|---|---|---|---|---|---|
+| agc | 92.248 | 92.230 | 41.040 | ±0.1% | 2.25x [2.24-2.25] | 2.25x [2.24-2.26] | 7 |
+| cconjmul_1k | 3.289 | 3.309 | 2.352 | ±6.6% | 1.41x [1.30-1.44] | 1.40x [1.30-1.59] | 7 |
+| cma_11 | 273.711 | 163.057 | 163.106 | ±0.3% | 1.00x [1.00-1.00] (no change) | 1.68x [1.67-1.69] | 7 |
+| cmagsq_1k | 2.110 | 2.110 | 1.617 | ±0.4% | 1.31x [1.30-1.31] | 1.31x [1.30-1.31] | 7 |
+| cmul_16k | 3.441 | 3.520 | 2.705 | ±5.5% | 1.30x [1.20-1.36] | 1.27x [1.20-1.41] | 7 |
+| cmul_1k | 3.297 | 3.320 | 2.381 | ±13.7% | 1.39x [1.20-1.54] | 1.38x [1.17-1.43] | 7 |
+| costas_qpsk | 77.080 | 77.083 | 77.079 | ±1.7% | 1.00x [0.98-1.03] (no change) | 1.00x [0.98-1.01] (no change) | 7 |
+| cscale_1k | 2.370 | 2.369 | 1.502 | ±0.0% | 1.58x [1.58-1.62] | 1.58x [1.58-1.63] | 7 |
+| dot_cc_1k | 2.498 | 2.498 | 2.010 | ±0.6% | 1.24x [1.23-1.33] | 1.24x [1.24-1.25] | 7 |
+| dot_cf_1k | 1.752 | 1.751 | 1.508 | ±0.9% | 1.16x [1.15-1.16] | 1.16x [1.15-1.16] | 7 |
+| dot_conj_1k | 2.509 | 2.497 | 2.019 | ±6.2% | 1.24x [1.16-1.24] | 1.24x [1.17-1.31] | 7 |
+| fft_4096 | 24.231 | 23.039 | 22.694 | ±2.8% | 1.02x [0.98-1.19] (no change) | 1.07x [1.01-1.09] | 7 |
+| fft_65536 | 137.419 | 100.515 | 116.908 | ±13.8% | 0.86x [0.85-1.18] (no change) | 1.18x [1.09-1.46] | 7 |
+| fm_modulate | 17.249 | 9.177 | 9.178 | ±0.1% | 1.00x [1.00-1.00] (no change) | 1.88x [1.88-1.88] | 7 |
+| gardner | 37.584 | 37.583 | 37.586 | ±0.1% | 1.00x [1.00-1.00] (no change) | 1.00x [1.00-1.00] (no change) | 7 |
+| iir_sos6 | 50.395 | 24.467 | 24.464 | ±0.2% | 1.00x [1.00-1.01] (no change) | 2.06x [2.05-2.06] | 7 |
+| qam16_hard | 26.422 | 11.389 | 11.393 | ±0.1% | 1.00x [1.00-1.00] (no change) | 2.32x [2.32-2.32] | 7 |
+| qam16_llr8 | 18.491 | 18.480 | 17.614 | ±0.2% | 1.05x [1.05-1.05] | 1.05x [1.05-1.05] | 7 |
+| qam64_hard | 28.427 | 11.489 | 11.485 | ±0.2% | 1.00x [1.00-1.00] (no change) | 2.48x [2.47-2.48] | 7 |
+| qam64_llr8 | 61.552 | 61.555 | 35.161 | ±0.1% | 1.75x [1.75-1.75] | 1.75x [1.75-1.75] | 7 |
+| resamp_3_2 | 100.172 | 60.761 | 60.724 | ±1.0% | 1.00x [0.99-1.01] (no change) | 1.65x [1.63-1.66] | 7 |
+| resamp_3_4 | 50.427 | 30.413 | 30.430 | ±0.2% | 1.00x [1.00-1.00] (no change) | 1.66x [1.65-1.66] | 7 |
+| resamp_arb_x1p5 | 127.357 | 95.659 | 95.986 | ±0.6% | 1.00x [0.99-1.00] (no change) | 1.33x [1.32-1.34] | 7 |
+| window_1k | 2.003 | 2.002 | 1.689 | ±3.3% | 1.19x [1.15-1.20] | 1.19x [1.15-1.20] | 7 |
+| zc63_correlate | 363.846 | 64.034 | 63.071 | ±2.4% | 1.02x [0.99-1.02] (no change) | 5.77x [5.63-5.78] | 7 |
+
+`fft_65536` spreads ±14% in this table because the same binary runs at one of
+two speeds depending on the process: about 101 ns a point in two launches out
+of three and 118 ns in the third, steady within a process. Both `88c06c6` and
+`1a51332` show this. The 64k transform's 1 MB of buffers misses L2 (0.84 L2
+refills a point in the counters below), and a physically indexed L2 makes its
+conflict misses depend on where the process's pages land. That is the likely
+cause; it was not isolated. Thirty interleaved launches per version (`raw-a53-fft64k.txt`):
+
+| mode | 04ef71d ns/item | 88c06c6 ns/item | 1a51332 ns/item | spread 1a51332 | 88c06c6->1a51332 | 04ef71d->1a51332 | rounds |
+|---|---|---|---|---|---|---|---|
+| fft_65536 | 146.175 | 102.392 | 101.669 | ±18.5% | 1.01x [0.83-1.20] (no change) | 1.44x [1.07-1.71] | 30 |
+
+## x86-64
+
+ns per item (`raw-x86.txt`). The harness is built without `-march`, as a
+default user build: the dispatched kernels run AVX2, header code SSE2.
+
+| mode | 04ef71d ns/item | 88c06c6 ns/item | 1a51332 ns/item | spread 1a51332 | 88c06c6->1a51332 | 04ef71d->1a51332 | rounds |
+|---|---|---|---|---|---|---|---|
+| agc | 29.350 | 29.400 | 7.105 | ±1.3% | 4.14x [4.04-4.18] | 4.13x [4.06-4.20] | 7 |
+| cconjmul_1k | 0.139 | 0.138 | 0.140 | ±1.5% | 0.99x [0.97-1.03] (no change) | 1.00x [0.97-1.02] (no change) | 7 |
+| cma_11 | 41.492 | 26.178 | 26.229 | ±2.1% | 1.00x [0.97-1.01] (no change) | 1.58x [1.54-1.60] | 7 |
+| cmagsq_1k | 0.098 | 0.097 | 0.098 | ±0.9% | 1.00x [0.98-1.02] (no change) | 1.00x [0.99-1.02] (no change) | 7 |
+| cmul_16k | 0.184 | 0.182 | 0.185 | ±1.4% | 0.98x [0.97-1.01] (no change) | 1.00x [0.98-1.02] (no change) | 7 |
+| cmul_1k | 0.145 | 0.147 | 0.147 | ±2.0% | 1.00x [0.97-1.02] (no change) | 0.99x [0.96-1.01] (no change) | 7 |
+| costas_qpsk | 23.937 | 23.905 | 23.980 | ±0.5% | 1.00x [0.99-1.02] (no change) | 1.00x [0.99-1.01] (no change) | 7 |
+| cscale_1k | 0.069 | 0.070 | 0.070 | ±0.7% | 1.00x [0.98-1.01] (no change) | 1.00x [0.98-1.01] (no change) | 7 |
+| dot_cc_1k | 0.146 | 0.146 | 0.146 | ±1.5% | 1.00x [0.97-1.03] (no change) | 1.00x [0.98-1.03] (no change) | 7 |
+| dot_cf_1k | 0.116 | 0.116 | 0.116 | ±1.0% | 1.00x [0.99-1.01] (no change) | 1.00x [0.99-1.02] (no change) | 7 |
+| dot_conj_1k | 0.146 | 0.146 | 0.150 | ±2.3% | 0.97x [0.94-1.00] | 0.97x [0.94-0.99] | 7 |
+| fft_4096 | 0.775 | 0.768 | 0.773 | ±2.5% | 0.99x [0.96-1.04] (no change) | 1.00x [0.98-1.05] (no change) | 7 |
+| fft_65536 | 1.398 | 1.400 | 1.394 | ±3.3% | 1.00x [0.96-1.03] (no change) | 1.00x [0.95-1.02] (no change) | 7 |
+| fm_modulate | 1.275 | 1.273 | 1.270 | ±1.3% | 1.00x [0.98-1.02] (no change) | 1.00x [0.98-1.02] (no change) | 7 |
+| gardner | 17.070 | 17.134 | 17.101 | ±1.9% | 1.00x [0.98-1.03] (no change) | 1.00x [0.98-1.02] (no change) | 7 |
+| iir_sos6 | 5.513 | 5.109 | 5.125 | ±1.0% | 1.00x [0.99-1.00] (no change) | 1.08x [1.06-1.10] | 7 |
+| qam16_hard | 2.469 | 0.813 | 0.817 | ±1.4% | 0.99x [0.98-1.02] (no change) | 3.02x [3.00-3.09] | 7 |
+| qam16_llr8 | 4.392 | 4.387 | 4.030 | ±0.9% | 1.09x [1.07-1.11] | 1.09x [1.08-1.11] | 7 |
+| qam64_hard | 2.692 | 0.826 | 0.826 | ±1.5% | 1.00x [0.98-1.03] (no change) | 3.26x [3.19-3.31] | 7 |
+| qam64_llr8 | 10.534 | 10.615 | 4.888 | ±2.2% | 2.17x [2.10-2.21] | 2.16x [2.10-2.20] | 7 |
+| resamp_3_2 | 10.632 | 6.387 | 5.002 | ±2.1% | 1.28x [1.24-1.32] | 2.13x [2.07-2.16] | 7 |
+| resamp_3_4 | 5.329 | 3.168 | 2.496 | ±2.5% | 1.27x [1.23-1.30] | 2.14x [2.06-2.17] | 7 |
+| resamp_arb_x1p5 | 12.327 | 12.288 | 9.754 | ±0.7% | 1.26x [1.25-1.29] | 1.26x [1.25-1.30] | 7 |
+| window_1k | 0.086 | 0.086 | 0.087 | ±1.2% | 1.00x [0.97-1.02] (no change) | 0.99x [0.98-1.11] (no change) | 7 |
+| zc63_correlate | 23.395 | 4.060 | 4.046 | ±1.4% | 1.00x [0.98-1.03] (no change) | 5.78x [5.63-5.97] | 7 |
+
+## Output
+
+Each version's output after three calls on fresh objects, against
+`04ef71d`'s. Modes not listed are bit-identical (`cmp-*.txt` has every mode).
+
+| mode | target | values | differ | largest difference / RMS | why |
+|---|---|---:|---:|---:|---|
+| agc | A53 | 32768 | 9616 | 2.86e-07 | loop measures level as input power plus log2 gain; own exp2/log2 |
+| cma_11 | A53 | 32768 | 24042 | 5.91e-07 | complex products written out in real arithmetic |
+| dot_cc_1k | A53 | 2 | 2 | 2.39e-06 | two accumulator pairs: another summation order |
+| dot_cf_1k | A53 | 2 | 2 | 4.55e-07 | two accumulator pairs |
+| dot_conj_1k | A53 | 2 | 2 | 4.26e-07 | two accumulator pairs |
+| iir_sos6 | A53 | 32768 | 25327 | 1.05e-06 | skewed cascade; GCC fuses multiply-adds differently in this user-flag build (bit-identical under -ffp-contract=off, which its test checks) |
+| resamp_3_2 | A53 | 49152 | 29504 | 4.98e-07 | two-output kernels (NEON 88c06c6, AVX2 1a51332) |
+| resamp_3_4 | A53 | 24576 | 15381 | 5.85e-07 | same |
+| resamp_arb_x1p5 | A53 | 49024 | 24710 | 4.98e-07 | same |
+| agc | x86 | 32768 | 10009 | 2.86e-07 | loop measures level as input power plus log2 gain; own exp2/log2 |
+| cma_11 | x86 | 32768 | 24033 | 7.88e-07 | complex products written out in real arithmetic |
+| resamp_3_2 | x86 | 49152 | 28636 | 4.98e-07 | two-output kernels (NEON 88c06c6, AVX2 1a51332) |
+| resamp_3_4 | x86 | 24576 | 14850 | 4.39e-07 | same |
+| resamp_arb_x1p5 | x86 | 49024 | 26674 | 4.98e-07 | same |
+
+## Against independent libraries
+
+`sigcpp-bench-ref` compares against FFTW, liquid-dsp, pocketfft and turbofec
+and checks that both implementations agree before it reports a time. Its
+complete output for `1a51332` from the same night is in the raw data:
+`benchref-a53.log` (UNO Q, all sections), `benchref-x86-*.txt` (with turbofec).
+Each of its figures is one run's best of five, so single rows move by a few
+percent between runs: the A53's 16-QAM soft demod read 1162 µs one night and
+1215 the next on code an interleaved test measures as equal.
+
+Where sigcpp is behind or level on these machines:
+
+| block | sigcpp | reference | ratio |
+|---|---:|---:|---:|
+| x86 FFT 1024 | 0.651 µs | FFTW MEASURE 0.610 | 0.94× |
+| x86 FFT 240 | 0.137 µs | FFTW MEASURE 0.127 | 0.93× |
+| A53 FFT 1024, 240, 2016 | | FFTW ESTIMATE | 0.98× each (ahead of MEASURE) |
+
+Everything else in both runs is ahead of its reference.
+
+## Where the remaining time goes
+
+Cortex-A53 counters per item for `1a51332` (`survey-a53.txt`; 2016 MHz; the
+counter runs are separate from the timing runs, so throughput differs from the
+tables above by a few percent):
+
+| mode | cycles/item | instr/item | IPC | L1D refill/item | L2 refill/item | mispredicts/item | L1D access/item | M items/s at 2016 MHz |
+|---|---|---|---|---|---|---|---|---|
+| agc | 84.02 | 43.14 | 0.51 | 0.022 | 0.014 | 0.518 | 6.36 | 24.0 |
+| cconjmul_1k | 4.22 | 2.84 | 0.67 | 0.000 | 0.000 | 0.002 | 2.52 | 477.4 |
+| cma_11 | 329.83 | 267.53 | 0.81 | 0.045 | 0.026 | 0.112 | 85.14 | 6.1 |
+| cmagsq_1k | 3.26 | 1.42 | 0.44 | 0.001 | 0.001 | 0.002 | 1.26 | 617.6 |
+| cmul_16k | 6.20 | 3.15 | 0.51 | 0.035 | 0.001 | 0.002 | 2.66 | 325.4 |
+| cmul_1k | 5.56 | 3.38 | 0.61 | 0.004 | 0.001 | 0.004 | 2.72 | 362.3 |
+| costas_qpsk | 156.93 | 97.74 | 0.62 | 0.037 | 0.081 | 0.513 | 4.06 | 12.8 |
+| cscale_1k | 1.82 | 1.62 | 0.89 | 0.000 | 0.000 | 0.000 | 1.26 | 1108.1 |
+| dot_cc_1k | 3.53 | 2.18 | 0.62 | 0.002 | 0.001 | 0.000 | 1.96 | 570.8 |
+| dot_cf_1k | 2.98 | 1.43 | 0.48 | 0.001 | 0.002 | 0.001 | 1.51 | 677.6 |
+| dot_conj_1k | 4.55 | 2.73 | 0.60 | 0.002 | 0.002 | 0.003 | 2.16 | 443.2 |
+| fft_4096 | 47.20 | 29.05 | 0.62 | 0.805 | 0.001 | 0.006 | 9.29 | 42.7 |
+| fft_65536 | 225.04 | 42.12 | 0.19 | 2.343 | 0.837 | 0.010 | 13.92 | 9.0 |
+| fm_modulate | 18.34 | 15.57 | 0.85 | 0.006 | 0.000 | 0.000 | 2.48 | 109.9 |
+| gardner | 74.78 | 63.55 | 0.85 | 0.016 | 0.000 | 0.036 | 22.38 | 27.0 |
+| iir_sos6 | 49.86 | 30.32 | 0.61 | 0.030 | 0.003 | 0.002 | 2.13 | 40.4 |
+| qam16_hard | 21.79 | 13.36 | 0.61 | 0.021 | 0.002 | 0.034 | 7.57 | 92.5 |
+| qam16_llr8 | 34.74 | 30.91 | 0.89 | 0.016 | 0.000 | 0.036 | 4.24 | 58.0 |
+| qam64_hard | 22.69 | 13.62 | 0.60 | 0.026 | 0.002 | 0.036 | 7.80 | 88.8 |
+| qam64_llr8 | 70.94 | 70.78 | 1.00 | 0.031 | 0.001 | 0.038 | 10.69 | 28.4 |
+| resamp_3_2 | 123.42 | 113.10 | 0.92 | 0.074 | 0.010 | 0.019 | 60.56 | 16.3 |
+| resamp_3_4 | 60.81 | 56.00 | 0.92 | 0.051 | 0.000 | 0.007 | 30.08 | 33.2 |
+| resamp_arb_x1p5 | 192.38 | 153.56 | 0.80 | 0.093 | 0.014 | 0.015 | 87.25 | 10.5 |
+| window_1k | 1.95 | 1.28 | 0.66 | 0.000 | 0.000 | 0.000 | 1.78 | 1033.3 |
+| zc63_correlate | 127.90 | 93.84 | 0.73 | 0.124 | 0.000 | 0.044 | 33.39 | 15.8 |
+
+Ranked by what the counters point to and what a fix would plausibly buy:
+
+1. **FFT beyond L2 (A53).** `fft_65536` runs at IPC 0.19 with 0.84 L2 refills
+   and 2.3 L1 refills a point: it waits on DRAM. In cache, 4096 points cost
+   47 cycles a point. At 65536 the transform does a third more work per point
+   and takes 225. A transform blocked to fit L2 (four-step/six-step with
+   transposes) addresses this. The process-to-process difference above is
+   worth 17% on its own; if page placement is its cause, as it appears to be,
+   huge pages or buffers laid out against L2 set conflicts would remove it.
+   Plausible: 1.3–2×.
+2. **CMA equalizer (both).** 330 cycles and 268 instructions a sample at 11
+   taps: the evaluation and the tap update are scalar. Each sample's update
+   depends on the previous one, but within a sample all 11 taps are
+   independent, so both loops vectorize across taps. Plausible: 1.5–2.5×.
+3. **x86 rational resampler scheduler.** The AVX2 kernel alone takes 1.8 ns an
+   output (`al` probe), the whole resampler 3.35 ns: the per-output scheduling
+   (where each window starts, which arm) is about 45% and is a serial chain.
+   For a rational ratio the schedule repeats every `interp` outputs and can be
+   generated from a table. Plausible: 1.3–1.5× at 16 taps.
+4. **x86 FFT at 1024 and 240.** `sigcpp-tune-headroom` finds the planner
+   already picks the fastest route the library has at these lengths (gap
+   1.00×), so beating FFTW there needs a new kernel, not a planner change.
+   About 6%.
+5. **Mispredicted decisions in two loops (A53).** The per-sample AGC and the
+   QPSK Costas loop both mispredict about 0.5 branches a sample: GCC turned
+   the attack/decay choice and the sign decisions into branches, and on noise
+   they go either way. On an 8-cycle penalty that is about 4 cycles of AGC's
+   84 and of Costas' 157: 5% and 3%.
+6. **Serial loops (both).** Beyond that, Costas (157 cycles a sample), Gardner
+   (75), the AGC (84) and the arbitrary resampler's interpolated taps are
+   dependency chains: each sample needs the previous one's result. Faster
+   means a shorter chain, which reorders floating-point arithmetic and changes
+   results, so it was not done without a decision on that.
+7. **64-QAM soft demod (both).** Now compute-bound at IPC 1.00 and 71
+   instructions a symbol. Going lower means a closed form for Gray-coded PAM,
+   which no longer reproduces the current LLRs bit for bit.
+8. **LDPC (A53, from a profile of the decoder):** 61% in the layer kernel,
+   whose 802.11 lift of 27 leaves 3 of every 27 rows to a scalar tail, and 12%
+   in the copies that rotate the layer. Padding rows to a multiple of 4 and
+   rotating by index rather than copying would recover part of that. Plausible:
+   1.1–1.2×.
+9. **Resampler inner loop (A53).** Measured last night: a 128-bit load does not
+   dual-issue with NEON arithmetic on this core, so the 16-tap loop costs its
+   loads plus its FMAs. Alignment makes no difference. What is left is the
+   per-output setup and reduction; a version specialised for fixed tap counts
+   could take 30–40% off the kernel.
+
+The "plausible" figures are estimates from the counts above, not
+measurements.

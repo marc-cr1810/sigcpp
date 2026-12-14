@@ -1,0 +1,75 @@
+sigcpp reference comparison
+references compiled in: fftw3 liquid turbofec
+active ISA: avx2
+sections: fft resampler blocks chains turbo (name any to run only those)
+
+LTE turbo encoder vs turbofec, all 188 block sizes
+  188/188 sizes agree bit-for-bit, payload and all 12 tail bits
+
+LTE turbo decoder, K=1408, 6 iterations, 1024 frames per point
+decoder                   Eb/N0   us/frame       Mbps        BER       BLER
+--------------------------------------------------------------------------
+sigcpp f32 (1 frame)       0.25      150.6       9.35   5.17e-02   7.34e-01
+sigcpp f32 exact           0.25      179.9       7.83   2.20e-02   4.78e-01
+sigcpp i16 (16 frames)     0.25       40.7      34.56   5.12e-02   7.34e-01
+sigcpp i16 (16 windows)    0.25       41.5      33.92   5.82e-02   8.29e-01
+turbofec i8 (1 frame)      0.25       93.0      15.14   2.95e-01   9.71e-01
+
+sigcpp f32 (1 frame)       0.50      148.4       9.49   1.11e-02   2.77e-01
+sigcpp f32 exact           0.50      171.1       8.23   3.17e-03   1.26e-01
+sigcpp i16 (16 frames)     0.50       40.8      34.54   1.14e-02   2.80e-01
+sigcpp i16 (16 windows)    0.50       42.3      33.25   1.40e-02   3.91e-01
+turbofec i8 (1 frame)      0.50       92.7      15.19   1.56e-01   7.68e-01
+
+sigcpp f32 (1 frame)       0.75      135.5      10.39   6.37e-04   4.10e-02
+sigcpp f32 exact           0.75      153.4       9.18   1.12e-04   9.77e-03
+sigcpp i16 (16 frames)     0.75       40.7      34.61   7.32e-04   4.39e-02
+sigcpp i16 (16 windows)    0.75       40.8      34.50   1.12e-03   7.62e-02
+turbofec i8 (1 frame)      0.75       94.6      14.88   4.17e-02   3.38e-01
+
+sigcpp f32 (1 frame)       1.00      121.3      11.61   8.32e-06   9.77e-04
+sigcpp f32 exact           1.00      135.9      10.36   0.00e+00   0.00e+00
+sigcpp i16 (16 frames)     1.00       39.6      35.55   8.32e-06   9.77e-04
+sigcpp i16 (16 windows)    1.00       38.6      36.51   1.11e-05   2.93e-03
+turbofec i8 (1 frame)      1.00       95.8      14.70   2.92e-03   6.05e-02
+
+sigcpp f32 (1 frame)       1.25      108.0      13.03   0.00e+00   0.00e+00
+sigcpp f32 exact           1.25      125.8      11.19   0.00e+00   0.00e+00
+sigcpp i16 (16 frames)     1.25       35.3      39.85   0.00e+00   0.00e+00
+sigcpp i16 (16 windows)    1.25       35.4      39.81   0.00e+00   0.00e+00
+turbofec i8 (1 frame)      1.25       94.1      14.97   6.94e-06   9.77e-04
+
+
+LTE turbo decoder, K=6144, 6 iterations, 1024 frames per point
+decoder                   Eb/N0   us/frame       Mbps        BER       BLER
+--------------------------------------------------------------------------
+sigcpp f32 (1 frame)       0.25      663.4       9.26   4.03e-02   9.61e-01
+sigcpp f32 exact           0.25      791.8       7.76   8.26e-03   6.50e-01
+sigcpp i16 (16 frames)     0.25      188.2      32.65   4.08e-02   9.67e-01
+sigcpp i16 (16 windows)    0.25      183.2      33.53   4.33e-02   9.79e-01
+turbofec i8 (1 frame)      0.25      415.9      14.77   3.21e-01   1.00e+00
+
+sigcpp f32 (1 frame)       0.50      662.0       9.28   1.03e-03   2.47e-01
+sigcpp f32 exact           0.50      790.9       7.77   1.05e-05   1.66e-02
+sigcpp i16 (16 frames)     0.50      188.1      32.66   1.01e-03   2.46e-01
+sigcpp i16 (16 windows)    0.50      185.7      33.08   1.42e-03   3.16e-01
+turbofec i8 (1 frame)      0.50      418.6      14.68   1.57e-01   9.78e-01
+
+sigcpp f32 (1 frame)       0.75      635.8       9.66   4.77e-07   1.95e-03
+sigcpp f32 exact           0.75      715.3       8.59   0.00e+00   0.00e+00
+sigcpp i16 (16 frames)     0.75      188.6      32.57   3.18e-07   1.95e-03
+sigcpp i16 (16 windows)    0.75      185.8      33.07   7.95e-07   2.93e-03
+turbofec i8 (1 frame)      0.75      418.3      14.69   5.13e-03   3.58e-01
+
+sigcpp f32 (1 frame)       1.00      561.2      10.95   0.00e+00   0.00e+00
+sigcpp f32 exact           1.00      654.5       9.39   0.00e+00   0.00e+00
+sigcpp i16 (16 frames)     1.00      183.0      33.57   0.00e+00   0.00e+00
+sigcpp i16 (16 windows)    1.00      167.9      36.59   0.00e+00   0.00e+00
+turbofec i8 (1 frame)      1.00      420.9      14.60   7.79e-06   8.79e-03
+
+sigcpp f32 (1 frame)       1.25      500.3      12.28   0.00e+00   0.00e+00
+sigcpp f32 exact           1.25      569.7      10.79   0.00e+00   0.00e+00
+sigcpp i16 (16 frames)     1.25      160.6      38.26   0.00e+00   0.00e+00
+sigcpp i16 (16 windows)    1.25      155.8      39.43   0.00e+00   0.00e+00
+turbofec i8 (1 frame)      1.25      417.8      14.71   4.77e-07   9.77e-04
+

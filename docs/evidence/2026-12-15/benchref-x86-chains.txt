@@ -1,0 +1,67 @@
+sigcpp reference comparison
+references compiled in: fftw3 liquid turbofec
+active ISA: avx2
+sections: fft resampler blocks chains turbo (name any to run only those)
+
+Receiver: ci16 -> cf32 -> mix down -> FIR decimate x4 (65 taps) -> AGC -> resample x0.7183, 1M samples in
+(a) sigcpp AGC in block-gain mode (one gain update per 64 samples); liquid's AGC per sample
+chunk        sig pipe  sig buffer  sig blocks  liquid blk liquid fused    blk/pipe   blk/buf  liqB/buf  liqF/buf
+----------------------------------------------------------------------------------------------------------------------------
+64           13.05 ms     4.88 ms    12.61 ms    32.27 ms     40.39 ms       0.97x     2.59x     6.62x     8.28x
+256           6.90 ms     4.76 ms     6.74 ms    32.49 ms     40.31 ms       0.98x     1.42x     6.82x     8.47x
+1024          5.06 ms     4.69 ms     5.07 ms    32.50 ms     40.28 ms       1.00x     1.08x     6.93x     8.59x
+4096          4.69 ms     4.55 ms     4.55 ms    32.44 ms     40.30 ms       0.97x     1.00x     7.12x     8.85x
+16384         4.60 ms     4.59 ms     4.44 ms    32.28 ms     40.26 ms       0.96x     0.97x     7.03x     8.77x
+65536         4.56 ms     4.56 ms     4.49 ms    32.21 ms     40.30 ms       0.98x     0.98x     7.07x     8.84x
+all (1M)      4.64 ms     4.54 ms     4.79 ms    33.27 ms     40.28 ms       1.03x     1.06x     7.33x     8.87x
+sig pipe and buffered vs sig blocks, same objects: max rel difference 3.5e-07 (rounding only)
+
+Receiver, same chain
+(b) sigcpp AGC per sample, the same update rate as liquid's
+chunk        sig pipe  sig buffer  sig blocks  liquid blk liquid fused    blk/pipe   blk/buf  liqB/buf  liqF/buf
+----------------------------------------------------------------------------------------------------------------------------
+64           14.73 ms     6.69 ms    14.29 ms    31.94 ms     40.16 ms       0.97x     2.13x     4.77x     6.00x
+256           8.62 ms     6.56 ms     8.51 ms    31.92 ms     40.25 ms       0.99x     1.30x     4.86x     6.13x
+1024          6.79 ms     6.43 ms     6.77 ms    31.98 ms     40.24 ms       1.00x     1.05x     4.97x     6.26x
+4096          6.44 ms     6.38 ms     6.45 ms    31.99 ms     40.31 ms       1.00x     1.01x     5.01x     6.32x
+16384         6.34 ms     6.42 ms     6.28 ms    32.07 ms     40.36 ms       0.99x     0.98x     5.00x     6.29x
+65536         6.34 ms     6.41 ms     6.29 ms    31.98 ms     40.21 ms       0.99x     0.98x     4.99x     6.28x
+all (1M)      6.42 ms     6.36 ms     6.62 ms    33.25 ms     40.27 ms       1.03x     1.04x     5.23x     6.33x
+sig pipe and buffered vs sig blocks, same objects: max rel difference 3.4e-07 (rounding only)
+
+Transmitter: QPSK symbols -> RRC x4 (33 taps) -> mix up -> scale -> ci16, 1M output samples
+chunk is in output samples; each variant is handed chunk / 4 symbols at a time
+chunk        sig pipe  sig buffer  sig blocks  liquid blk liquid fused    blk/pipe   blk/buf  liqB/buf  liqF/buf
+----------------------------------------------------------------------------------------------------------------------------
+64            9.30 ms     4.01 ms     8.83 ms    20.71 ms     21.79 ms       0.95x     2.20x     5.16x     5.43x
+256           5.10 ms     3.89 ms     5.00 ms    20.48 ms     21.77 ms       0.98x     1.29x     5.27x     5.60x
+1024          3.99 ms     3.86 ms     3.94 ms    20.24 ms     21.70 ms       0.99x     1.02x     5.24x     5.62x
+4096          3.76 ms     3.86 ms     3.70 ms    20.39 ms     21.69 ms       0.98x     0.96x     5.28x     5.61x
+16384         3.80 ms     3.78 ms     3.67 ms    20.56 ms     22.00 ms       0.97x     0.97x     5.44x     5.82x
+65536         3.79 ms     3.75 ms     3.67 ms    20.52 ms     21.81 ms       0.97x     0.98x     5.47x     5.81x
+all (1M)      3.76 ms     3.78 ms     3.98 ms    20.47 ms     21.80 ms       1.06x     1.05x     5.42x     5.77x
+sig pipe and buffered vs sig blocks, same objects: max difference 3.1e-05 of full scale
+
+FM broadcast receiver: ci16 1 MS/s -> mix -> decimate x4 (65 taps) -> FM demod -> 75 us de-emphasis -> resample to 48 kHz
+1M input samples; the last two stages run on real float audio
+chunk        sig pipe  sig buffer  sig blocks  liquid blk liquid fused    blk/pipe   blk/buf  liqB/buf  liqF/buf
+----------------------------------------------------------------------------------------------------------------------------
+64            9.31 ms     4.72 ms     9.03 ms    25.61 ms     32.79 ms       0.97x     1.91x     5.43x     6.95x
+256           5.71 ms     4.53 ms     5.64 ms    25.54 ms     32.66 ms       0.99x     1.24x     5.63x     7.20x
+1024          4.63 ms     4.45 ms     4.58 ms    25.53 ms     32.73 ms       0.99x     1.03x     5.74x     7.36x
+4096          4.44 ms     4.33 ms     4.41 ms    25.64 ms     32.62 ms       0.99x     1.02x     5.93x     7.54x
+16384         4.52 ms     4.41 ms     4.33 ms    25.61 ms     32.64 ms       0.96x     0.98x     5.80x     7.39x
+65536         4.43 ms     4.37 ms     4.31 ms    25.58 ms     32.59 ms       0.97x     0.99x     5.85x     7.45x
+all (1M)      4.45 ms     4.41 ms     4.53 ms    26.50 ms     32.75 ms       1.02x     1.03x     6.01x     7.43x
+sig pipe and buffered vs sig blocks, same objects: max difference 3.0e-07 of audio full scale (rounding only)
+
+Receiver pipe, tile size sweep (whole 1M input in one call, AGC block gain)
+tile           time
+--------------------
+64          9.14 ms
+128         7.26 ms
+256         5.81 ms
+512         5.12 ms
+1024        4.75 ms
+2048        4.54 ms
+4096        4.52 ms

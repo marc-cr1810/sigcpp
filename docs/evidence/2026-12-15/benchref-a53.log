@@ -1,0 +1,238 @@
+sigcpp reference comparison
+references compiled in: fftw3 liquid turbofec
+active ISA: neon64
+sections: fft resampler blocks chains turbo (name any to run only those)
+
+FFT, forward, complex float, microseconds (lower is better)
++8B: input and output 8 bytes off a 64-byte boundary, as a sub-span of a
+larger capture or a std::vector gives (FFTW planned with FFTW_UNALIGNED)
+N        size class        sigcpp    sig +8B   fftw-est  fftw-meas   meas +8B   ratios vs sigcpp
+----------------------------------------------------------------------------------------------------------------------------------
+64       pow2               0.456      0.474      0.549      1.177      1.197   est 1.20x meas 2.58x +8B 2.53x 
+256      pow2               2.266      2.343      2.450      7.802      7.931   est 1.08x meas 3.44x +8B 3.39x 
+512      pow2               5.681      5.827      5.883     15.664     15.862   est 1.04x meas 2.76x +8B 2.72x 
+1024     pow2              16.511     18.039     16.103     32.647     32.995   est 0.98x meas 1.98x +8B 1.83x 
+4096     pow2              91.414     97.597    117.271    175.644    177.763   est 1.28x meas 1.92x +8B 1.82x 
+16384    pow2             578.921    606.737    633.208   1090.444   1137.462   est 1.09x meas 1.88x +8B 1.87x 
+65536    pow2            6653.090   6940.688   7988.152  12310.946  11596.074   est 1.20x meas 1.85x +8B 1.67x 
+240      5-smooth           2.450      2.545      2.399      4.010      4.098   est 0.98x meas 1.64x +8B 1.61x 
+1200     5-smooth          23.583     25.465     25.959     43.503     43.806   est 1.10x meas 1.84x +8B 1.72x 
+3840     5-smooth          89.468     93.782    111.533    157.443    159.912   est 1.25x meas 1.76x +8B 1.71x 
+7500     5-smooth         210.604    217.869    288.616    352.354    357.041   est 1.37x meas 1.67x +8B 1.64x 
+1400     7-13-smooth       23.833     26.406     32.301     53.834     53.456   est 1.36x meas 2.26x +8B 2.02x 
+3584     7-13-smooth       70.889     76.204     84.695    147.766    150.320   est 1.19x meas 2.08x +8B 1.97x 
+2016     7-13-smooth       40.068     43.296     39.199     53.887     55.436   est 0.98x meas 1.34x +8B 1.28x 
+6300     7-13-smooth      163.322    169.726    224.830    310.741    312.278   est 1.38x meas 1.90x +8B 1.84x 
+1408     7-13-smooth       26.378     28.507     33.763     44.560     44.406   est 1.28x meas 1.69x +8B 1.56x 
+2156     7-13-smooth       45.218     48.349     59.478     87.943     87.454   est 1.32x meas 1.94x +8B 1.81x 
+1183     7-13-smooth       24.730     24.623     35.314     55.772     56.554   est 1.43x meas 2.26x +8B 2.30x 
+2016     7-13-smooth       39.683     42.608     53.883     53.909     55.298   est 1.36x meas 1.36x +8B 1.30x 
+4032     7-13-smooth       88.615     93.864    106.846    128.459    133.113   est 1.21x meas 1.45x +8B 1.42x 
+1009     prime             88.610     89.481    142.188    230.035    229.748   est 1.60x meas 2.60x +8B 2.57x 
+2039     prime            205.307    206.878    286.988    323.687    325.548   est 1.40x meas 1.58x +8B 1.57x 
+4093     prime            591.102    595.235    639.640    941.456    927.032   est 1.08x meas 1.59x +8B 1.56x 
+1536     5-smooth          25.276     27.855     28.641     52.079     52.714   est 1.13x meas 2.06x +8B 1.89x 
+6144     5-smooth         165.522    175.165    231.311    269.640    274.306   est 1.40x meas 1.63x +8B 1.57x 
+
+Arbitrary-ratio resampler, complex float, microseconds for 65536 input samples
+ratio       sig-arb  sig-near sig-fixed liq-resamp liq-msres   arb/liq
+------------------------------------------------------------------------------
+0.5000      2179.41   1492.24   1396.59    5289.19   5765.03     2.43x
+0.3333      1463.41   1008.96    938.21    4257.19   9402.72     2.91x
+1.5000      6420.99   4382.89   4117.39   10763.61  12263.82     1.68x
+2.0000      8482.10   5790.90   2390.21   14033.06  15167.88     1.65x
+1.2345      5560.05   3715.96         -    9740.83  12618.96     1.75x
+
+Filters, complex float, microseconds for 65536 input samples (liquid-dsp as reference)
+block                  parameters                  sig us    ref us  ref/sig  sig MS/s  check
+--------------------------------------------------------------------------------------------------------------
+FIR 1:1                16 taps                     1117.7    6988.6    6.25x      58.6  max rel err 2.0e-07
+FIR 1:1                33 taps                     2242.8    7596.9    3.39x      29.2  max rel err 2.5e-07
+FIR 1:1                65 taps                     4258.0   10947.4    2.57x      15.4  max rel err 3.6e-07
+FIR 1:1                129 taps                    8309.8   17349.4    2.09x       7.9  max rel err 4.2e-07
+FIR, FFT convolution   257 taps                    3661.3   22881.5    6.25x      17.9  max rel err 3.7e-07
+FIR, FFT convolution   1025 taps                   6275.6   22983.0    3.66x      10.4  max rel err 3.4e-07
+FIR decimator          x4, 65 taps                 1361.9    3766.7    2.77x      48.1  max rel err 2.5e-07
+FIR interpolator       x4, 65 taps                 7154.6   27772.9    3.88x       9.2  max rel err 1.6e-07
+Rational resampler     3/2, 16 taps/arm            4103.6   11487.6    2.80x      16.0  own designs
+NCO mix down           table NCO                    854.0    3781.0    4.43x      76.7  err vs exact: sig 3.7e-07, liquid 3.3e-03
+NCO mix down           vs liquid VCO                854.0    4412.5    5.17x      76.7  liquid's exact sin/cos mode
+IIR Butterworth        order 6, 3 SOS              1235.0    5766.5    4.67x      53.1  max rel err 4.7e-07 (each own design)
+DC blocker             pole 0.995                   569.2    4530.1    7.96x     115.1  same pole, own gain
+
+Gain, channelization, equalization, spectral estimation (liquid-dsp as reference)
+block                  parameters                  sig us    ref us  ref/sig  sig MS/s  check
+--------------------------------------------------------------------------------------------------------------
+AGC                    per-sample gain             2737.1   12122.7    4.43x      23.9  settled rms: sig 1.34 (log-domain), liquid 1.00
+AGC                    block gain, 64 samples       686.8   12122.7   17.65x      95.4  settled rms: sig 1.00 (power)
+PFB channelizer        16 ch, 12 taps/ch           3718.3    7719.0    2.08x      17.6  own prototypes
+PFB channelizer        64 ch, 12 taps/ch           3572.3   10004.9    2.80x      18.3  own prototypes
+CMA equalizer          11 taps, 1 sps             10554.5   47506.8    4.50x       6.2  own update rules
+Welch PSD              1024, 50% overlap, Hann     3065.6   14260.2    4.65x      21.4  shape agrees to 0.09 dB
+
+Modems, microseconds for 65536 symbols (liquid-dsp as reference)
+block                  parameters                  sig us    ref us  ref/sig  sig MS/s  check
+--------------------------------------------------------------------------------------------------------------
+QPSK                   modulate                     279.9    1178.1    4.21x     234.1  round trip errors: sig 0, liquid 0
+QPSK                   hard demod                    23.0    1594.2   69.24x    2846.3  
+QPSK                   soft demod (8-bit)           374.4    2854.9    7.63x     175.1  
+16-QAM                 modulate                     215.6     850.6    3.94x     303.9  round trip errors: sig 0, liquid 0
+16-QAM                 hard demod                   531.0    4196.6    7.90x     123.4  
+16-QAM                 soft demod (8-bit)          1215.4   25341.9   20.85x      53.9  
+64-QAM                 modulate                     334.3     851.2    2.55x     196.1  round trip errors: sig 0, liquid 0
+64-QAM                 hard demod                   644.6    5007.0    7.77x     101.7  
+64-QAM                 soft demod (8-bit)          2344.7   32509.8   13.87x      28.0  
+FM modulator           kf 0.3                       602.4     786.8    1.31x     108.8  round-trip err: sig 1.0e-07, liquid 3.2e-03
+FM demodulator         kf 0.3                      1211.5    6565.9    5.42x      54.1  outputs agree to 9.5e-07
+GMSK (GFSK h=0.5)      4 sps, BT 0.3, modulate     1575.4    8282.2    5.26x      41.6  per-sample rate
+GMSK (GFSK h=0.5)      4 sps, demodulate           3044.8    8427.7    2.77x      21.5  
+
+Integrity and coding
+block                  parameters                  sig us    ref us  ref/sig  sig MS/s  check
+--------------------------------------------------------------------------------------------------------------
+CRC-32                 64 x 1500 bytes               21.5    2053.0   95.70x    4474.9  IEEE 802.3 check value ok (MB/s)
+(reference: turbofec)
+Viterbi K=7 r1/2       2048 bits, soft int8          99.1     200.0    2.02x      20.7  encoders bit-exact; bit errs @4dB sig 6, tf 6 (Mb/s)
+
+Real-input FFT (FFTW MEASURE as reference), microseconds per transform
+block                  parameters                  sig us    ref us  ref/sig  sig MS/s  check
+--------------------------------------------------------------------------------------------------------------
+real FFT (r2c)         256                            1.4       4.4    3.08x     180.1  max rel err 1.4e-07
+real FFT (r2c)         1024                           7.5      17.6    2.36x     137.1  max rel err 1.7e-07
+real FFT (r2c)         4096                          46.8      85.6    1.83x      87.6  max rel err 1.4e-07
+real FFT (r2c)         16384                        301.8     445.1    1.47x      54.3  max rel err 2.1e-07
+real FFT (r2c)         65536                       2406.2    3748.8    1.56x      27.2  max rel err 2.1e-07
+
+Receiver: ci16 -> cf32 -> mix down -> FIR decimate x4 (65 taps) -> AGC -> resample x0.7183, 1M samples in
+(a) sigcpp AGC in block-gain mode (one gain update per 64 samples); liquid's AGC per sample
+chunk        sig pipe  sig buffer  sig blocks  liquid blk liquid fused    blk/pipe   blk/buf  liqB/buf  liqF/buf
+----------------------------------------------------------------------------------------------------------------------------
+64          105.70 ms    56.41 ms   103.30 ms   198.43 ms    216.36 ms       0.98x     1.83x     3.52x     3.84x
+256          71.71 ms    55.58 ms    69.84 ms   197.12 ms    216.78 ms       0.97x     1.26x     3.55x     3.90x
+1024         57.78 ms    55.54 ms    57.62 ms   195.35 ms    218.25 ms       1.00x     1.04x     3.52x     3.93x
+4096         54.25 ms    54.33 ms    53.12 ms   192.44 ms    217.25 ms       0.98x     0.98x     3.54x     4.00x
+16384        54.08 ms    54.25 ms    52.57 ms   192.25 ms    217.23 ms       0.97x     0.97x     3.54x     4.00x
+65536        54.16 ms    54.16 ms    57.29 ms   198.34 ms    218.16 ms       1.06x     1.06x     3.66x     4.03x
+all (1M)     53.99 ms    54.22 ms    55.20 ms   200.08 ms    219.77 ms       1.02x     1.02x     3.69x     4.05x
+sig pipe and buffered vs sig blocks, same objects: max rel difference 3.0e-07 (rounding only)
+
+Receiver, same chain
+(b) sigcpp AGC per sample, the same update rate as liquid's
+chunk        sig pipe  sig buffer  sig blocks  liquid blk liquid fused    blk/pipe   blk/buf  liqB/buf  liqF/buf
+----------------------------------------------------------------------------------------------------------------------------
+64          113.65 ms    64.01 ms   111.93 ms   198.17 ms    218.55 ms       0.98x     1.75x     3.10x     3.41x
+256          79.37 ms    63.30 ms    77.86 ms   195.52 ms    216.26 ms       0.98x     1.23x     3.09x     3.42x
+1024         65.49 ms    63.24 ms    65.35 ms   195.16 ms    217.79 ms       1.00x     1.03x     3.09x     3.44x
+4096         62.06 ms    62.01 ms    61.11 ms   193.78 ms    217.51 ms       0.98x     0.99x     3.13x     3.51x
+16384        61.85 ms    62.00 ms    60.71 ms   193.69 ms    214.54 ms       0.98x     0.98x     3.12x     3.46x
+65536        61.74 ms    61.96 ms    66.77 ms   199.15 ms    215.68 ms       1.08x     1.08x     3.21x     3.48x
+all (1M)     62.13 ms    62.06 ms    63.82 ms   198.16 ms    216.19 ms       1.03x     1.03x     3.19x     3.48x
+sig pipe and buffered vs sig blocks, same objects: max rel difference 3.6e-07 (rounding only)
+
+Transmitter: QPSK symbols -> RRC x4 (33 taps) -> mix up -> scale -> ci16, 1M output samples
+chunk is in output samples; each variant is handed chunk / 4 symbols at a time
+chunk        sig pipe  sig buffer  sig blocks  liquid blk liquid fused    blk/pipe   blk/buf  liqB/buf  liqF/buf
+----------------------------------------------------------------------------------------------------------------------------
+64           57.93 ms    33.57 ms    56.82 ms   171.67 ms    180.80 ms       0.98x     1.69x     5.11x     5.39x
+256          36.47 ms    32.32 ms    37.23 ms   173.04 ms    178.06 ms       1.02x     1.15x     5.35x     5.51x
+1024         32.34 ms    32.18 ms    32.50 ms   172.20 ms    180.60 ms       1.00x     1.01x     5.35x     5.61x
+4096         31.91 ms    32.18 ms    32.78 ms   171.97 ms    178.03 ms       1.03x     1.02x     5.34x     5.53x
+16384        31.91 ms    31.96 ms    32.31 ms   171.19 ms    180.68 ms       1.01x     1.01x     5.36x     5.65x
+65536        31.90 ms    31.96 ms    44.18 ms   175.06 ms    178.03 ms       1.39x     1.38x     5.48x     5.57x
+all (1M)     31.90 ms    31.95 ms    46.77 ms   175.44 ms    180.59 ms       1.47x     1.46x     5.49x     5.65x
+sig pipe and buffered vs sig blocks, same objects: max difference 3.1e-05 of full scale
+
+FM broadcast receiver: ci16 1 MS/s -> mix -> decimate x4 (65 taps) -> FM demod -> 75 us de-emphasis -> resample to 48 kHz
+1M input samples; the last two stages run on real float audio
+chunk        sig pipe  sig buffer  sig blocks  liquid blk liquid fused    blk/pipe   blk/buf  liqB/buf  liqF/buf
+----------------------------------------------------------------------------------------------------------------------------
+64           94.90 ms    52.11 ms    91.55 ms   176.99 ms    188.17 ms       0.96x     1.76x     3.40x     3.61x
+256          64.30 ms    51.34 ms    64.01 ms   174.07 ms    189.69 ms       1.00x     1.25x     3.39x     3.69x
+1024         52.33 ms    51.29 ms    53.70 ms   172.49 ms    188.81 ms       1.03x     1.05x     3.36x     3.68x
+4096         50.08 ms    50.07 ms    50.12 ms   172.86 ms    188.79 ms       1.00x     1.00x     3.45x     3.77x
+16384        50.05 ms    50.06 ms    49.81 ms   175.33 ms    188.69 ms       1.00x     1.00x     3.50x     3.77x
+65536        50.18 ms    50.02 ms    53.77 ms   177.26 ms    188.95 ms       1.07x     1.07x     3.54x     3.78x
+all (1M)     50.23 ms    50.02 ms    53.34 ms   177.49 ms    187.86 ms       1.06x     1.07x     3.55x     3.76x
+sig pipe and buffered vs sig blocks, same objects: max difference 2.4e-07 of audio full scale (rounding only)
+
+Receiver pipe, tile size sweep (whole 1M input in one call, AGC block gain)
+tile           time
+--------------------
+64         91.50 ms
+128        78.03 ms
+256        66.51 ms
+512        59.72 ms
+1024       56.01 ms
+2048       54.04 ms
+4096       53.08 ms
+
+LTE turbo encoder vs turbofec, all 188 block sizes
+  188/188 sizes agree bit-for-bit, payload and all 12 tail bits
+
+LTE turbo decoder, K=1408, 6 iterations, 1024 frames per point
+decoder                   Eb/N0   us/frame       Mbps        BER       BLER
+--------------------------------------------------------------------------
+sigcpp f32 (1 frame)       0.25     1091.9       1.29   5.17e-02   7.34e-01
+sigcpp f32 exact           0.25     1951.3       0.72   2.20e-02   4.78e-01
+sigcpp i16 (16 frames)     0.25      516.9       2.72   5.12e-02   7.34e-01
+sigcpp i16 (16 windows)    0.25      380.8       3.70   5.82e-02   8.29e-01
+turbofec i8 (1 frame)      0.25      913.2       1.54   2.95e-01   9.71e-01
+
+sigcpp f32 (1 frame)       0.50     1070.7       1.31   1.11e-02   2.77e-01
+sigcpp f32 exact           0.50     1852.7       0.76   3.17e-03   1.26e-01
+sigcpp i16 (16 frames)     0.50      515.4       2.73   1.14e-02   2.80e-01
+sigcpp i16 (16 windows)    0.50      383.4       3.67   1.40e-02   3.91e-01
+turbofec i8 (1 frame)      0.50      913.6       1.54   1.56e-01   7.68e-01
+
+sigcpp f32 (1 frame)       0.75      975.8       1.44   6.37e-04   4.10e-02
+sigcpp f32 exact           0.75     1661.7       0.85   1.12e-04   9.77e-03
+sigcpp i16 (16 frames)     0.75      519.6       2.71   7.32e-04   4.39e-02
+sigcpp i16 (16 windows)    0.75      376.0       3.74   1.12e-03   7.62e-02
+turbofec i8 (1 frame)      0.75      913.2       1.54   4.17e-02   3.38e-01
+
+sigcpp f32 (1 frame)       1.00      864.8       1.63   8.32e-06   9.77e-04
+sigcpp f32 exact           1.00     1475.4       0.95   0.00e+00   0.00e+00
+sigcpp i16 (16 frames)     1.00      509.5       2.76   8.32e-06   9.77e-04
+sigcpp i16 (16 windows)    1.00      350.4       4.02   1.11e-05   2.93e-03
+turbofec i8 (1 frame)      1.00      913.4       1.54   2.92e-03   6.05e-02
+
+sigcpp f32 (1 frame)       1.25      779.8       1.81   0.00e+00   0.00e+00
+sigcpp f32 exact           1.25     1363.5       1.03   0.00e+00   0.00e+00
+sigcpp i16 (16 frames)     1.25      452.0       3.11   0.00e+00   0.00e+00
+sigcpp i16 (16 windows)    1.25      322.1       4.37   0.00e+00   0.00e+00
+turbofec i8 (1 frame)      1.25      913.4       1.54   6.94e-06   9.77e-04
+
+
+LTE turbo decoder, K=6144, 6 iterations, 1024 frames per point
+decoder                   Eb/N0   us/frame       Mbps        BER       BLER
+--------------------------------------------------------------------------
+sigcpp f32 (1 frame)       0.25     4960.8       1.24   4.03e-02   9.61e-01
+sigcpp f32 exact           0.25     8832.1       0.70   8.26e-03   6.50e-01
+sigcpp i16 (16 frames)     0.25     2602.5       2.36   4.08e-02   9.67e-01
+sigcpp i16 (16 windows)    0.25     1762.0       3.49   4.33e-02   9.79e-01
+turbofec i8 (1 frame)      0.25     4012.4       1.53   3.21e-01   1.00e+00
+
+sigcpp f32 (1 frame)       0.50     4966.3       1.24   1.03e-03   2.47e-01
+sigcpp f32 exact           0.50     8797.9       0.70   1.05e-05   1.66e-02
+sigcpp i16 (16 frames)     0.50     3206.6       1.92   1.01e-03   2.46e-01
+sigcpp i16 (16 windows)    0.50     1803.2       3.41   1.42e-03   3.16e-01
+turbofec i8 (1 frame)      0.50     3973.7       1.55   1.57e-01   9.78e-01
+
+sigcpp f32 (1 frame)       0.75     4760.0       1.29   4.77e-07   1.95e-03
+sigcpp f32 exact           0.75     8038.2       0.76   0.00e+00   0.00e+00
+sigcpp i16 (16 frames)     0.75     3075.0       2.00   3.18e-07   1.95e-03
+sigcpp i16 (16 windows)    0.75     1815.1       3.38   7.95e-07   2.93e-03
+turbofec i8 (1 frame)      0.75     3972.2       1.55   5.13e-03   3.58e-01
+
+sigcpp f32 (1 frame)       1.00     4221.3       1.46   0.00e+00   0.00e+00
+sigcpp f32 exact           1.00     7299.0       0.84   0.00e+00   0.00e+00
+sigcpp i16 (16 frames)     1.00     3035.8       2.02   0.00e+00   0.00e+00
+sigcpp i16 (16 windows)    1.00     1649.0       3.73   0.00e+00   0.00e+00
+turbofec i8 (1 frame)      1.00     3967.8       1.55   7.79e-06   8.79e-03
+
+sigcpp f32 (1 frame)       1.25     3740.6       1.64   0.00e+00   0.00e+00
+sigcpp f32 exact           1.25     6422.0       0.96   0.00e+00   0.00e+00
+sigcpp i16 (16 frames)     1.25     2687.5       2.29   0.00e+00   0.00e+00
+sigcpp i16 (16 windows)    1.25     1528.9       4.02   0.00e+00   0.00e+00
+turbofec i8 (1 frame)      1.25     3970.0       1.55   4.77e-07   9.77e-04
+

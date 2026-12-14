@@ -1,0 +1,22 @@
+
+== gate   [before: core 2 at 2016 MHz; temps: 35C 34C 33C 37C 37C 34C 33C 33C 35C 33C]
+   exit 0 in 0s   [after: core 2 at 2016 MHz; temps: 35C 35C 33C 36C 37C 33C 33C 33C 35C 33C]
+
+== tests-neon64   [before: core 2 at 2016 MHz; temps: 35C 35C 33C 37C 37C 34C 33C 33C 35C 33C]
+   exit 0 in 44s   [after: core 2 at 2016 MHz; temps: 35C 35C 34C 37C 37C 34C 34C 33C 35C 34C]
+   All tests passed (4847730 assertions in 134 test cases)
+
+== tests-scalar   [before: core 2 at 2016 MHz; temps: 35C 35C 34C 37C 37C 34C 34C 34C 35C 34C]
+   exit 0 in 44s   [after: core 2 at 2016 MHz; temps: 35C 35C 34C 37C 38C 34C 35C 34C 35C 34C]
+   All tests passed (4847730 assertions in 134 test cases)
+clock: quiet mode via sigcpp-bench-mode (services stopped, performance governor)
+
+== bench   [before: core 2 at 2016 MHz; temps: 35C 35C 34C 37C 38C 34C 34C 34C 35C 34C]
+   exit 0 in 43s   [after: core 2 at 2016 MHz; temps: 37C 36C 35C 39C 39C 35C 35C 35C 36C 35C]
+   1.50     single-frame + CRC stop       3.07    0.000e+00     0.0000
+
+== bench-ref   [before: core 2 at 2016 MHz; temps: 37C 36C 35C 39C 39C 35C 35C 35C 36C 35C]
+   exit 0 in 733s   [after: core 2 at 2016 MHz; temps: 39C 38C 37C 41C 41C 37C 37C 36C 39C 36C]
+   turbofec i8 (1 frame)      1.25     3970.0       1.55   4.77e-07   9.77e-04
+
+results in /home/arduino/sigcpp-a53/results-20261214-144227

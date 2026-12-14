@@ -1,0 +1,7 @@
+round 1 start 02:00:29 cpu2 400000 kHz gov powersave load 2.94 2.19 1.90
+round 2 start 02:00:56 cpu2 1477272 kHz gov powersave load 2.81 2.22 1.92
+round 3 start 02:01:23 cpu2 1768870 kHz gov powersave load 2.69 2.23 1.93
+round 4 start 02:01:50 cpu2 1901630 kHz gov powersave load 2.45 2.21 1.94
+round 5 start 02:02:17 cpu2 1930668 kHz gov powersave load 2.43 2.23 1.95
+round 6 start 02:02:43 cpu2 1702144 kHz gov powersave load 2.35 2.22 1.96
+round 7 start 02:03:10 cpu2 1893523 kHz gov powersave load 2.30 2.22 1.97

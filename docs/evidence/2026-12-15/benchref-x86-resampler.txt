@@ -1,0 +1,13 @@
+sigcpp reference comparison
+references compiled in: fftw3 liquid turbofec
+active ISA: avx2
+sections: fft resampler blocks chains turbo (name any to run only those)
+
+Arbitrary-ratio resampler, complex float, microseconds for 65536 input samples
+ratio       sig-arb  sig-near sig-fixed liq-resamp liq-msres   arb/liq
+------------------------------------------------------------------------------
+0.5000       213.27    185.81    103.02    1113.87   1079.70     5.22x
+0.3333       143.99    123.65     68.88     974.78   1230.26     6.77x
+1.5000       646.97    561.62    333.66    1778.85   1815.69     2.75x
+2.0000       865.07    744.69    196.92    2172.19   2189.03     2.51x
+1.2345       532.02    467.91         -    1668.37   1585.89     3.14x

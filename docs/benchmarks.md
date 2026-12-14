@@ -11,7 +11,7 @@ taskset -c 2 ./build/sigcpp-bench-ref                 # everything
 taskset -c 2 ./build/sigcpp-bench-ref blocks chains   # or any of: fft resampler blocks chains turbo
 ```
 
-**Machine and method.** Intel Core Ultra 7 155H, one P-core pinned, AVX2 (no AVX-512), GCC 15 at `-O3`. The references are FFTW 3.3.10 (AVX2 build), pocketfft (header only, built with `-march=native`), liquid-dsp 1.7.0 and turbofec. Each figure is the best of five timed rounds after warm-up, with the clock spun up first. Ratios are **reference time / sigcpp time**, so above 1.0× means sigcpp is faster. The numbers move by a few percent from run to run.
+**Machine and method.** Intel Core Ultra 7 155H, one P-core pinned, AVX2 (no AVX-512), GCC 15 at `-O3`. The references are FFTW 3.3.10 (AVX2 build), pocketfft (header only, built with `-march=native`), liquid-dsp 1.7.0 and turbofec. Each figure is the best of five timed rounds after warm-up, with the clock spun up first. Ratios are **reference time / sigcpp time**, so above 1.0× means sigcpp is faster. The numbers move by a few percent from run to run, and the tables were filled over several runs: rows for blocks that changed were re-measured with their reference in the same run, other rows were left as they were. The rational and arbitrary resamplers, the per-sample AGC and the QAM rows are from 2026-12-15. For a version-against-version comparison with spreads and raw data, see [performance_evidence.md](performance_evidence.md).
 
 ## 1. Blocks
 
@@ -123,19 +123,19 @@ Real-input FFT (`rfft_plan_t` against FFTW r2c `MEASURE`): sigcpp runs at 0.88�
 | FFT convolution (overlap-save) | 1025 taps | 386 | 4908 | 13× | same taps, 4e-7 |
 | FIR decimator | ×4, 65 taps | 208 | 472 | 2.3× | same taps, 1e-7 |
 | FIR interpolator | ×4, 65 taps | 1484 | 3515 | 2.4× | same taps, 1e-7 |
-| rational resampler | 3/2, 16 taps/arm | 409 | 1588 | 3.9× | own designs |
-| arbitrary resampler | rate 1.2345 | 1153 | 2929 | 2.5× | see below |
+| rational resampler | 3/2, 16 taps/arm | 339 | 1628 | 4.8× | own designs |
+| arbitrary resampler | rate 1.2345 | 532 | 1668 | 3.1× | see below |
 | NCO mix down | | 76 | 847 | 11× | error vs exact: sigcpp 3e-7, liquid 3e-3 |
 | IIR Butterworth | order 6 | 337 | 3356 | 10× | each designs its own, 6e-7 |
 | DC blocker | pole 0.995 | 223 | 1550 | 7.0× | |
 
-The arbitrary resampler is 1.8–5.8× faster than liquid's `resamp` across ratios 1/3 to 2. Its fixed-ratio classes are faster still (`halfband_interpolator_t` at ratio 2: 324 µs against liquid's 3349).
+The arbitrary resampler is 2.5–6.8× faster than liquid's `resamp` across ratios 1/3 to 2. Its fixed-ratio classes are faster still (`halfband_interpolator_t` at ratio 2: 324 µs against liquid's 3349).
 
 ### Gain, channelization, equalization, spectral estimation (µs per 65536 samples)
 
 | block | parameters | sigcpp | liquid | ratio | note |
 |---|---|---:|---:|---:|---|
-| AGC | gain updated every sample | 3090 | 3327 | 1.08× | see below |
+| AGC | gain updated every sample | 557 | 1881 | 3.4× | see below |
 | AGC | `set_gain_interval(64)` | 112 | 3327 | 30× | settles at RMS 1.00 |
 | PFB channelizer | 16 channels, 12 taps/ch | 575 | 1590 | 2.8× | own prototypes |
 | PFB channelizer | 64 channels, 12 taps/ch | 463 | 1805 | 3.9× | own prototypes |
@@ -149,8 +149,8 @@ The two AGC loops regulate different things. sigcpp's per-sample loop works in t
 | | sigcpp | liquid | ratio |
 |---|---:|---:|---:|
 | QPSK modulate / hard / soft (8-bit) | 27 / 5 / 23 | 476 / 988 / 1102 | 18× / 207× / 47× |
-| 16-QAM modulate / hard / soft | 31 / 53 / 92 | 86 / 1654 / 4265 | 2.8× / 31× / 46× |
-| 64-QAM modulate / hard / soft | 40 / 50 / 208 | 88 / 2117 / 5253 | 2.2× / 43× / 25× |
+| 16-QAM modulate / hard / soft | 32 / 53 / 94 | 91 / 1678 / 4384 | 2.8× / 32× / 47× |
+| 64-QAM modulate / hard / soft | 41 / 52 / 238 | 90 / 2118 / 5381 | 2.2× / 41× / 23× |
 | GMSK (h = 0.5, BT 0.3, 4 sps) modulate / demodulate | 408 / 287 | 810 / 847 | 2.0× / 3.0× |
 | Analog FM (k<sub>f</sub> 0.3) modulate / demodulate, per sample | 200 / 69 | 266 / 988 | 1.3× / 14× |
 
@@ -312,17 +312,18 @@ The power-of-two tables store each twiddle once on AArch64, half the x86 layout.
 | FIR, 129 taps | 8317 | 17215 | 2.07× | **0.92×** |
 | FIR decimator ×4, 65 taps | 1361 | 3814 | 2.80× | 1.48× |
 | FIR interpolator ×4, 65 taps | 7269 | 26800 | 3.69× | 1.77× |
-| rational resampler 3/2 | 4105 | 10280 | 2.50× | 1.53× |
+| rational resampler 3/2 | 4104 | 11488 | 2.80× | 1.53× |
 | PFB channelizer, 16 / 64 ch | 3625 / 3512 | 7613 / 9966 | 2.10× / 2.84× | 1.59× / 2.13× |
 | IIR, 6th-order Butterworth | 1231 | 5758 | 4.68× | 3.45× |
 | DC blocker | 566 | 4514 | 7.98× | |
 | NCO mix down | 854 | 3773 | 4.42× | |
-| AGC, block gain | 689 | 12124 | 17.6× | |
+| AGC, gain every sample | 2737 | 12123 | 4.43× | |
+| AGC, block gain | 687 | 12123 | 17.6× | |
 | CMA equalizer, 11 taps | 10510 | 47033 | 4.47× | 2.61× |
 | Welch PSD, 1024 | 3245 | 14234 | 4.39× | |
 | real FFT, 1024 / 65536 | 9.0 / 3369 | 17.6 / 3735 | 1.96× / 1.11× | |
 | 16-QAM / 64-QAM hard demod | 535 / 648 | 4185 / 5004 | 7.82× / 7.72× | 2.33× / 2.60× |
-| QPSK / 16-QAM / 64-QAM soft demod (8-bit) | 370 / 1156 / 3618 | 2857 / 25081 / 32377 | 7.7× / 21.7× / 8.9× | |
+| QPSK / 16-QAM / 64-QAM soft demod (8-bit) | 374 / 1215 / 2345 | 2855 / 25342 / 32510 | 7.6× / 20.9× / 13.9× | |
 | FM modulator | 604 | 785 | 1.30× | **0.69×** |
 | QPSK / 16-QAM / 64-QAM modulate | 279 / 217 / 334 | 1178 / 848 / 849 | 4.22× / 3.92× / 2.54× | 2.40× / 3.88× / 1.18× |
 | GMSK modulate, 4 sps, BT 0.3 | 1576 | 8525 | 5.41× | 1.24× |
@@ -343,6 +344,11 @@ The power-of-two tables store each twiddle once on AArch64, half the x86 layout.
 Every sigcpp decoder gives the same bit and block error rates as before its NEON kernel. Viterbi (K = 7, rate 1/2, 2048 bits) runs at 99 µs against turbofec's 200 µs, 2.02×, with the same six bit errors at 4 dB; it was 205 µs (0.97×) before its 64-state NEON kernel.
 
 **The modulators.** QPSK and QAM modulation looked each symbol up through a chain of byte loads, shifts and ors, then a table load waiting on it and a store waiting on that: 15 cycles a QPSK symbol and 22 a 64-QAM one, which an in-order core cannot overlap. A symbol's bits now come from one load and one multiply, four symbols a pass. GMSK modulation ran a FIR step, a phase wrap and a sine/cosine per sample, 200 cycles each; it now runs the Gaussian pulse through the block FIR and the phase through the FM modulator's NEON kernel. The real-valued block FIR under it was the generic one-output-at-a-time loop: now sixteen outputs a pass, 4.7× faster at 17 taps, 3.4× at 33, 2.7× at 65.
+
+**The per-sample AGC, the QAM soft demapper and the element-wise kernels** (2026-12-15; version-against-version numbers with spreads in [performance_evidence.md](performance_evidence.md)):
+- **AGC, gain every sample.** Each sample's gain update waited on the previous sample's multiply, log2 and exp2, about 190 cycles a sample on this in-order core. The loop now measures the output level as the input's log2 power plus the log2 gain it holds, so the serial part is a few adds and compares, and the levels and gains are computed four samples at a time around it: 5933 to 2737 µs per 65536 samples (2.2×). The output moves by float rounding only (2.9e-7 of its RMS).
+- **QAM soft demod.** 64-QAM and up now run four rails at a time on distances rather than negated metrics, with the same LLRs bit for bit: 64-QAM 3618 to 2345 µs (1.54×). 16-QAM was already vectorized by GCC: at 16384 symbols it gained 5%, and at 65536 an interleaved run of both versions measures no difference. The 1156 and 1215 µs in the two nightly runs are run-to-run variation.
+- **Element-wise kernels.** Complex multiply, conjugate multiply, |x|², scale and window do two vectors a pass, and the complex dot products keep two accumulator pairs: 1.16× to 1.58× at 1024 points.
 
 **The resamplers and the CMA equalizer.**
 - **Resamplers.** NEON ran the generic block kernel, which compiled to one output at a time with separate multiplies and adds. A NEON kernel now computes two outputs at once with fused multiply-adds, and the rational resampler's scheduler compares where it used to divide (an integer divide per output, tens of cycles here). Rational 3/2 went from 6771 to 4105 µs, and the arbitrary resampler is 1.3x faster at every ratio (1.2345: 7225 to 5560 µs). What limits it now is a property of this core: a 128-bit load does not issue alongside NEON arithmetic, so the inner loop costs its loads plus its FMAs rather than the larger of the two (measured in a steady-state loop: 17.5 cycles for the 8 loads, 11.3 for the 4 FMAs, 33.6 together). Alignment makes no difference: windows all 16-byte aligned, all 8 bytes off, or mixed as a real run gives them all take 32 ns an output at 16 taps. Two-register `ld1` loads shorten a long loop by 15%, but for 16 taps the loop runs four times an output pair, and the saving is lost in the per-output setup and reduction.
