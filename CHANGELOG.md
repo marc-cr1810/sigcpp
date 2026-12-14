@@ -332,6 +332,13 @@ is a compile error at the old call site, not a silent change of meaning.
     window energy as a running sum. It reports the same detections as calling
     `step()` on every sample, with scores equal to rounding, and leaves the
     same state. A53, 63-sample preamble: 2.7 to 15.5 MS/s; x86 5.8x.
+- Faster single-frame QC-LDPC decoding: each layer's check rows sit a whole
+  number of vectors apart (802.11's z = 27 padded to 28 on ARM, 32 on x86),
+  the extra rows unread, so the layer kernel no longer finishes 3 rows of
+  every 27 in scalar code. Decoded bits and iteration counts are the same.
+  802.11 N = 648, per iteration, all four rates: x86 AVX2 1.15-1.39x, SSE4.1
+  1.2-1.47x, Cortex-A53 1.11-1.14x. The forced-scalar build does the extra
+  rows too and is 6-10% slower.
 - Faster rational resampling: `polyphase_resampler_t` works its output
   schedule out once at `configure` (which arm and how far the input moves,
   over one period of L outputs) and fills its blocks from that table, a

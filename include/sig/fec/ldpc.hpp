@@ -613,11 +613,19 @@ public:
       return std::unexpected(error_e::invalid_argument);
     }
     const std::size_t z = code.expansion_factor();
+    // The QC path keeps each layer's rows `zp` apart, z rounded up to whole
+    // vectors. The rows past z are check rows of their own that nothing reads:
+    // they keep the layer kernel off its scalar tail (802.11's z = 27 left 3
+    // rows in 27 to it). Measured per iteration, 802.11 N = 648: Cortex-A53
+    // 1.11-1.14x faster padded to 28; x86 AVX2 1.17-1.5x padded to 32, and 3%
+    // slower padded to 28, which still leaves AVX2 a tail.
+    const std::size_t zp = (std::max<std::size_t>(z, 1) + QC_LANES - 1) / QC_LANES * QC_LANES;
+    const std::size_t qc_edges = code.num_edges() / std::max<std::size_t>(z, 1) * zp;
     if (!m_post.resize(code.codeword_size()) ||
-        !m_c2v.resize(code.num_edges()) ||
+        !m_c2v.resize(std::max(code.num_edges(), qc_edges)) ||
         !m_hard.resize(code.codeword_size()) ||
         !m_f32_scratch.resize(code.codeword_size()) ||
-        !m_qc_rot.resize(qc_ldpc_code_t::MAX_ROW_DEGREE * std::max<std::size_t>(z, 1)) ||
+        !m_qc_rot.resize(qc_ldpc_code_t::MAX_ROW_DEGREE * zp, 0.0f) ||
         !m_qc_syn.resize(std::max<std::size_t>(z, 1)))
     {
       return std::unexpected(error_e::out_of_memory);
@@ -642,6 +650,8 @@ public:
     m_codeword_size = code.codeword_size();
     m_num_checks = code.parity_size();
     m_z = z;
+    m_zp = zp;
+    m_num_edges = code.num_edges();
     m_valid = true;
     return {};
   }
@@ -830,7 +840,7 @@ public:
       float offset_beta = 0.0f) noexcept -> result_t<ldpc_decode_stats_t>
   {
     if (!m_valid || !code.valid() || max_iterations == 0 ||
-        code.codeword_size() != m_codeword_size || code.num_edges() != m_c2v.size())
+        code.codeword_size() != m_codeword_size || code.num_edges() != m_num_edges)
     {
       return std::unexpected(error_e::invalid_argument);
     }
@@ -874,12 +884,15 @@ public:
           const uint32_t q1 = qc_roff[rb + 1];
           const std::size_t deg = q1 - q0;
 
+          // Rows `zp` apart; the padding rows of `rot` keep whatever the
+          // kernel last left there, finite and read by nothing else.
+          const std::size_t zp = m_zp;
           for (std::size_t j = 0; j < deg; ++j)
           {
             const std::size_t col_off = static_cast<std::size_t>(qc_cols[q0 + j]) * m_z;
             const std::size_t sh = static_cast<std::size_t>(qc_shifts[q0 + j]);
             const std::size_t tail = m_z - sh;
-            float* dst = rot + j * m_z;
+            float* dst = rot + j * zp;
             std::copy_n(post + col_off + sh, tail, dst);
             if (sh > 0)
             {
@@ -887,14 +900,14 @@ public:
             }
           }
 
-          simd::ldpc_qc_layer_f32(rot, c2v + static_cast<std::size_t>(q0) * m_z, deg, m_z, norm_factor, offset_beta);
+          simd::ldpc_qc_layer_f32(rot, c2v + static_cast<std::size_t>(q0) * zp, deg, zp, norm_factor, offset_beta);
 
           for (std::size_t j = 0; j < deg; ++j)
           {
             const std::size_t col_off = static_cast<std::size_t>(qc_cols[q0 + j]) * m_z;
             const std::size_t sh = static_cast<std::size_t>(qc_shifts[q0 + j]);
             const std::size_t tail = m_z - sh;
-            const float* src = rot + j * m_z;
+            const float* src = rot + j * zp;
             std::copy_n(src, tail, post + col_off + sh);
             if (sh > 0)
             {
@@ -1100,6 +1113,12 @@ private:
     return true;
   }
 
+#if defined(__aarch64__) || defined(__arm__)
+  static constexpr std::size_t QC_LANES = 4;
+#else
+  static constexpr std::size_t QC_LANES = 8;
+#endif
+
   aligned_buffer_t<float> m_post;
   aligned_buffer_t<float> m_c2v;
   aligned_buffer_t<uint8_t> m_hard;
@@ -1110,6 +1129,8 @@ private:
   std::size_t m_codeword_size = 0;
   std::size_t m_num_checks = 0;
   std::size_t m_z = 0;
+  std::size_t m_zp = 0;
+  std::size_t m_num_edges = 0;
   aligned_buffer_t<float> m_bpost;
   aligned_buffer_t<float> m_bc2v;
   aligned_buffer_t<float> m_bqc_rot;
