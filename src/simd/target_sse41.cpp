@@ -810,7 +810,15 @@ auto sse41_turbo_lte_siso_f32(
     float* ext_out,
     float* app_out) noexcept -> void
 {
-  scalar::turbo_lte_siso_scalar(sys, apriori, par, tail6, k, ext_scale, exact_log_map, alpha_scratch, ext_out, app_out);
+  if (exact_log_map)
+  {
+    // The batch kernel on a single lane: the normalized MAP recursion in
+    // scalar code, 8-9x the log-domain one, whose every max* calls log1p
+    // and exp.
+    turbo_lte_siso_batch_linear<1>(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
+    return;
+  }
+  scalar::turbo_lte_siso_scalar(sys, apriori, par, tail6, k, ext_scale, false, alpha_scratch, ext_out, app_out);
 }
 
 auto sse41_viterbi_forward_i16(

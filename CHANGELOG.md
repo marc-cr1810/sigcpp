@@ -252,6 +252,10 @@ is a compile error at the old call site, not a silent change of meaning.
 - GMSK/GFSK modulation in float (`gfsk_modulator_t<float>`): a block at a
   time, the Gaussian pulse through the block FIR and the phase through the FM
   modulator's kernel on a 32-bit turn count, instead of a FIR step, a float
+  phase wrap and a sine/cosine per sample. 4.3x faster on the A53 (1.24x
+  liquid-dsp to 5.41x) and 2.4x on x86 (0.94x to 2.0x). The output moves by
+  rounding: it stays within 3e-5 of the double-precision modulator, as
+  before. Double precision is unchanged.
 - FFT odd-radix butterflies (radix 3 to 13, every target): written as folds
   over compile-time indices instead of loops. GCC had left the radix-11 and
   -13 loops rolled, computing each constant's index (k u mod P) and loading
@@ -264,15 +268,14 @@ is a compile error at the old call site, not a silent change of meaning.
   stages also take two vectors of columns a pass. Cortex-A53: 2016 points
   47.3 to 40.0 us (0.83x FFTW to level), 900 to 6300 points with a factor of 9
   1.15-1.25x; x86: 1.0-1.1x.
-  phase wrap and a sine/cosine per sample. 4.3x faster on the A53 (1.24x
-  liquid-dsp to 5.41x) and 2.4x on x86 (0.94x to 2.0x). The output moves by
-  rounding: it stays within 3e-5 of the double-precision modulator, as
-  before. Double precision is unchanged.
 - The reference-vector tests read `SIGCPP_VECTORS_DIR` when it is set, so a
   cross-built test binary can run on a board that has no source tree.
 - [docs/stability.md](docs/stability.md): what is tested where, what is
   stable, and what each part guarantees.
 - Continuous integration (`.github/workflows/ci.yml`): the test suite on every
+  x86 target, under AddressSanitizer and UBSan, and on AArch64 under QEMU, and
+  a downstream project built against an installed copy. The AArch64 toolchain
+  file is now in the tree, `cmake/toolchains/aarch64-linux-gnu.cmake`.
 - Exact Log-MAP turbo decoding as the normalized MAP recursion: the trellis
   run on probabilities instead of their logarithms, where max* is an addition,
   so the only exponentials are two a step, which depend on the inputs alone,
@@ -290,9 +293,20 @@ is a compile error at the old call site, not a silent change of meaning.
     the A53 it is faster than the batch kernel, the other way round from x86:
     the float batch kernels run at a third of the single-frame speed there in
     max-log too.
-  x86 target, under AddressSanitizer and UBSan, and on AArch64 under QEMU, and
-  a downstream project built against an installed copy. The AArch64 toolchain
-  file is now in the tree, `cmake/toolchains/aarch64-linux-gnu.cmake`.
+  - `decode(..., log_map_e::exact)` on x86. AVX2: a new kernel, the eight
+    states in one register and the forward and backward recursions
+    interleaved, half the frame each at a time, the extrinsic sums reduced
+    eight bits at a time; it had put an exponential, a division and a
+    logarithm on the recursion for every max*. K = 6144, 0.25-0.5 dB: 0.64-0.96
+    to 7.1-7.2 Mb/s (7-11x, 1.2x the max-log decoder's time); K = 1408 8-10x.
+    AVX-512 runs the same kernel and SSE4.1 the batch kernel on one lane, both
+    in place of the scalar log-domain SISO: SSE4.1 K = 6144 9-11x. Every
+    decoded bit is the log-domain decoder's over 300 frames at K = 1408 and
+    6144, 0.25 and 0.5 dB; the soft outputs are within 1.1e-5 of the scalar
+    SISO's. AVX-512 is built but was not run (no AVX-512 machine to hand).
+  - A NaN input to the batch kernel and the x86 single-frame one (an infinite
+    LLR added to its opposite) weighs as no evidence. It had poisoned the batch
+    kernel's whole frame (every extrinsic 0).
 - The test suite fails when `SIGCPP_FORCE_ARCH` names a target the CPU cannot
   run, instead of passing on whichever target dispatch fell back to.
 

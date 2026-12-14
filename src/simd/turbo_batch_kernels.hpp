@@ -383,8 +383,11 @@ inline auto turbo_lte_siso_batch_linear(
     std::array<float, Batch> pn;
     for (std::size_t i = 0; i < Batch; ++i)
     {
-      const float es = turbo_exp_nonpos(std::max(-2.0f * std::fabs(s[i]), -87.0f));
-      const float ep = turbo_exp_nonpos(std::max(-2.0f * std::fabs(p[i]), -80.0f));
+      // std::min(0, NaN) is 0: a NaN input (an infinite LLR met by its
+      // opposite) weighs as h = 0, no evidence, rather than poisoning the
+      // recursion.
+      const float es = turbo_exp_nonpos(std::max(-87.0f, std::min(0.0f, -2.0f * std::fabs(s[i]))));
+      const float ep = turbo_exp_nonpos(std::max(-80.0f, std::min(0.0f, -2.0f * std::fabs(p[i]))));
       sp[i] = s[i] >= 0.0f ? 1.0f : es;
       sn[i] = s[i] >= 0.0f ? es : 1.0f;
       pp[i] = p[i] >= 0.0f ? 1.0f : ep;

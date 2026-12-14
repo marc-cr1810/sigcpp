@@ -9,6 +9,7 @@
 #include "simd/x86_fec_kernels.hpp"
 #include "simd/turbo_batch_kernels.hpp"
 #include "simd/turbo_batch_i16_kernels.hpp"
+#include "simd/x86_turbo_kernels.hpp"
 
 #include <immintrin.h>
 
@@ -678,7 +679,14 @@ auto avx512_turbo_lte_siso_f32(
     float* ext_out,
     float* app_out) noexcept -> void
 {
-  scalar::turbo_lte_siso_scalar(sys, apriori, par, tail6, k, ext_scale, exact_log_map, alpha_scratch, ext_out, app_out);
+  if (exact_log_map)
+  {
+    // The AVX2 target's kernel: one register is the eight states, and the
+    // recursion's latency, not its width, is what it spends.
+    turbo_lte_siso_avx2_logmap(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
+    return;
+  }
+  scalar::turbo_lte_siso_scalar(sys, apriori, par, tail6, k, ext_scale, false, alpha_scratch, ext_out, app_out);
 }
 
 
