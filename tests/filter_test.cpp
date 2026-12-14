@@ -5,6 +5,7 @@
 #include <complex>
 #include <numbers>
 #include <random>
+#include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
@@ -287,6 +288,60 @@ TEST_CASE("Butterworth, Chebyshev I/II, RBJ biquads, and dc_blocker_t meet exact
       out = dc.step({2.5f + ac, -1.8f});
     }
     REQUIRE(std::abs(out.imag()) < 1e-3f);
+  }
+}
+
+TEST_CASE("biquad_sos_t::process equals step() bit for bit for every section count and chunking", "[filter][iir]")
+{
+  // process() skews the sections across samples; it must still be the same
+  // arithmetic per section and sample as the plain step() loop.
+  std::mt19937 rng(11);
+  std::uniform_real_distribution<float> d(-1.0f, 1.0f);
+  std::vector<std::complex<float>> in(1000);
+  for (auto& v : in)
+  {
+    v = {d(rng), d(rng)};
+  }
+  for (std::size_t order = 1; order <= 20; ++order)
+  {
+    biquad_sos_t<std::complex<float>, 10> ref;
+    REQUIRE(design_butterworth_lowpass<std::complex<float>, 10>(order, 0.11, ref).has_value());
+    auto blk = ref;
+    std::vector<std::complex<float>> want(in.size());
+    for (std::size_t k = 0; k < in.size(); ++k)
+    {
+      want[k] = ref.step(in[k]);
+    }
+    // Chunks shorter than the cascade, of one sample, and empty, to exercise fill and drain.
+    std::vector<std::complex<float>> got(in.size());
+    std::size_t pos = 0;
+    for (std::size_t chunk : {0U, 1U, 2U, 3U, 7U, 0U, 64U, 1U, 250U, 5U})
+    {
+      const std::size_t len = std::min(chunk, in.size() - pos);
+      REQUIRE(blk.process(std::span(in).subspan(pos, len), std::span(got).subspan(pos, len)) == len);
+      pos += len;
+    }
+    REQUIRE(blk.process(std::span(in).subspan(pos), std::span(got).subspan(pos)) == in.size() - pos);
+    for (std::size_t k = 0; k < in.size(); ++k)
+    {
+      INFO("order " << order << " sample " << k);
+      REQUIRE(got[k] == want[k]);
+    }
+  }
+
+  biquad_sos_t<float, 8> rsos;
+  REQUIRE(design_butterworth_lowpass<float, 8>(6, 0.2, rsos).has_value());
+  auto rblk = rsos;
+  std::vector<float> rin(333);
+  std::vector<float> rgot(333);
+  for (auto& v : rin)
+  {
+    v = d(rng);
+  }
+  REQUIRE(rblk.process(rin, rgot) == rin.size());
+  for (std::size_t k = 0; k < rin.size(); ++k)
+  {
+    REQUIRE(rgot[k] == rsos.step(rin[k]));
   }
 }
 

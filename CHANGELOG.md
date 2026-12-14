@@ -309,6 +309,20 @@ is a compile error at the old call site, not a silent change of meaning.
   frames at two SNRs, on the A53, AVX2 and scalar. At K = 6144 the A53 batch
   is still behind `decode` (1.22 Mb/s): 16 frames' inputs and outputs, 2 MB,
   outgrow its L2.
+- Faster `biquad_sos_t::process`, QAM hard demodulation and
+  `frame_correlator_t::find_best`, on every target (header code):
+  - The IIR cascade keeps its state in registers for a whole block, runs a
+    complex sample's I and Q as two vector lanes, and skews the sections so
+    they overlap. Its output is bit for bit `step()`'s. Cortex-A53, 6th order:
+    21.5 to 54 MS/s; x86 577 to 337 µs per 65536 samples.
+  - `qam_modem_t::demodulate_hard` slices four rails at a time without
+    branches, then writes each rail's bits from a table. Its output is bit
+    for bit the same. A53: 16-QAM 1797 to 535 µs per 65536 symbols, 64-QAM
+    1926 to 648; x86: 162 to 53 and 175 to 50.
+  - `find_best` correlates long blocks by overlap-save FFT and keeps the
+    window energy as a running sum. It reports the same detections as calling
+    `step()` on every sample, with scores equal to rounding, and leaves the
+    same state. A53, 63-sample preamble: 2.7 to 15.5 MS/s; x86 5.8x.
 - The reference-vector tests read `SIGCPP_VECTORS_DIR` when it is set, so a
   cross-built test binary can run on a board that has no source tree.
 - [docs/stability.md](docs/stability.md): what is tested where, what is
@@ -322,6 +336,12 @@ is a compile error at the old call site, not a silent change of meaning.
 
 ### Fixed
 
+- **QAM hard decisions took a huge or infinite rail to the opposite edge.**
+  `qam_modem_t::slice_symbol` (and so `demodulate_hard`) converted a rail to
+  an integer before clamping it, and that conversion is undefined past
+  +-2^31: on x86 it gave INT_MIN, so +inf, or anything past about 2e9 times the
+  level spacing, sliced as the most negative level. It now clamps first; every
+  rail within range slices as before.
 - **A NaN LLR wrecked whole frames.** One NaN in 500 inputs failed every
   frame of the float turbo decoders (`decode`, `decode_batch`); LDPC and
   polar lost each frame holding one, and one in 20 failed the int16 turbo

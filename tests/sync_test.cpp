@@ -14,6 +14,7 @@
 
 using namespace sig;
 using Catch::Matchers::WithinAbs;
+using Catch::Matchers::WithinRel;
 
 TEST_CASE("Log-domain agc_t normalizes -50 dBFS and +20 dBFS signals with accurate RSSI and zero allocations", "[sync][agc]")
 {
@@ -310,6 +311,83 @@ TEST_CASE("Barker, Zadoff-Chu CAZAC, and frame_correlator_t detect bursts and es
     REQUIRE(hit.score > 0.95f);
     REQUIRE_THAT(hit.channel_gain().real(), WithinAbs(true_gain.real(), 2e-3f));
     REQUIRE_THAT(hit.channel_gain().imag(), WithinAbs(true_gain.imag(), 2e-3f));
+  }
+}
+
+TEST_CASE("frame_correlator_t::find_best agrees with stepping sample by sample, across blocks", "[sync][frame_sync]")
+{
+  // find_best correlates long blocks by FFT and keeps a running window energy;
+  // it has to report what a step() loop reports and leave the same state.
+  constexpr std::size_t ZC_LEN = 63;
+  aligned_buffer_t<std::complex<float>> preamble(ZC_LEN);
+  REQUIRE(fill_zadoff_chu<float>(1, preamble.span()).has_value());
+
+  constexpr std::size_t TOTAL = 3000;
+  aligned_buffer_t<std::complex<float>> rx(TOTAL);
+  prng_t rng(77);
+  for (std::size_t i = 0; i < TOTAL; ++i)
+  {
+    rx[i] = 0.05f * rng.complex_normal_unit<float>();
+  }
+  // Bursts at different levels: one inside the first window after reset, one
+  // across a block boundary, one loud enough to dwarf the noise after it.
+  const std::array<std::pair<std::size_t, std::complex<float>>, 4> bursts{{
+      {10, std::polar(0.3f, 0.4f)},
+      {590, std::polar(0.2f, -2.0f)},
+      {1500, std::polar(40.0f, 1.0f)},
+      {2400, std::polar(0.5f, 2.5f)},
+  }};
+  for (const auto& [at, g] : bursts)
+  {
+    for (std::size_t i = 0; i < ZC_LEN; ++i)
+    {
+      rx[at + i] += g * preamble[i];
+    }
+  }
+
+  for (const float thr : {0.3f, 0.6f})
+  {
+    frame_correlator_t<float> by_step(preamble.span(), thr);
+    frame_correlator_t<float> by_block(preamble.span(), thr);
+    std::size_t pos = 0;
+    std::size_t hits = 0;
+    for (const std::size_t chunk : {0U, 5U, 600U, 40U, 1U, 900U, 64U, 70U, 1320U})
+    {
+      const std::size_t len = std::min(chunk, TOTAL - pos);
+      frame_detection_t<float> want{};
+      for (std::size_t i = 0; i < len; ++i)
+      {
+        auto cur = by_step.step(rx[pos + i]);
+        cur.end_sample_index = i;
+        if (cur.detected && (!want.detected || cur.score > want.score))
+        {
+          want = cur;
+        }
+      }
+      frame_detection_t<float> got{};
+      {
+        test::alloc_guard_t guard;
+        got = by_block.find_best(rx.span().subspan(pos, len));
+        REQUIRE(guard.allocations() == 0u);
+      }
+      INFO("threshold " << thr << " block at " << pos << " of " << len);
+      REQUIRE(got.detected == want.detected);
+      if (want.detected)
+      {
+        ++hits;
+        REQUIRE(got.end_sample_index == want.end_sample_index);
+        REQUIRE_THAT(got.score, WithinAbs(want.score, 2e-4f));
+        REQUIRE_THAT(got.gain_real, WithinRel(want.gain_real, 1e-3f));
+        REQUIRE_THAT(got.gain_imag, WithinRel(want.gain_imag, 1e-3f));
+      }
+      pos += len;
+    }
+    REQUIRE(pos == TOTAL);
+    REQUIRE(hits >= 4); // every burst found, including the one split across blocks
+    // The same state afterwards: the next sample scores alike.
+    const auto a = by_step.step(rx[7]);
+    const auto b = by_block.step(rx[7]);
+    REQUIRE(a.score == b.score);
   }
 }
 

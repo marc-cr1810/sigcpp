@@ -3,9 +3,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <complex>
 #include <cstddef>
 #include <span>
+#include <type_traits>
+#include <utility>
 
 #include "sig/core/config.hpp"
 #include "sig/core/error.hpp"
@@ -14,6 +17,24 @@
 
 namespace sig
 {
+
+#if SIG_VECTOR_EXT
+namespace detail
+{
+template <typename T>
+struct iir_lane_pair_t;
+template <>
+struct iir_lane_pair_t<float>
+{
+  typedef float type __attribute__((vector_size(8)));
+};
+template <>
+struct iir_lane_pair_t<double>
+{
+  typedef double type __attribute__((vector_size(16)));
+};
+} // namespace detail
+#endif
 
 // Normalized second-order IIR section (a0 == 1):
 // H(z) = (b0 + b1 * z^-1 + b2 * z^-2) / (1 + a1 * z^-1 + a2 * z^-2).
@@ -88,6 +109,9 @@ public:
   }
 
 private:
+  template <sample_c, std::size_t>
+  friend class biquad_sos_t;
+
   biquad_coeffs_t<CoeffT> m_c{};
   SampleT m_s1{};
   SampleT m_s2{};
@@ -155,17 +179,183 @@ public:
     return y;
   }
 
+  // Sections are skewed: in pass t section i filters sample t - i, so the
+  // sections of one pass do not wait on each other, and an in-order core can
+  // overlap them instead of running the cascade's whole latency per sample.
+  // Each section still sees its samples in order through the same arithmetic,
+  // so the output is identical to calling step() sample by sample.
   constexpr auto process(std::span<const SampleT> in, std::span<SampleT> out) noexcept -> std::size_t
   {
     const std::size_t n = std::min(in.size(), out.size());
-    for (std::size_t k = 0; k < n; ++k)
+    switch (m_count)
     {
-      out[k] = step(in[k]);
+    case 1: process_fixed<1>(in.data(), out.data(), n); break;
+    case 2: process_fixed<2>(in.data(), out.data(), n); break;
+    case 3: process_fixed<3>(in.data(), out.data(), n); break;
+    case 4: process_fixed<4>(in.data(), out.data(), n); break;
+    case 5: process_fixed<5>(in.data(), out.data(), n); break;
+    case 6: process_fixed<6>(in.data(), out.data(), n); break;
+    case 7: process_fixed<7>(in.data(), out.data(), n); break;
+    case 8: process_fixed<8>(in.data(), out.data(), n); break;
+    default:
+      for (std::size_t k = 0; k < n; ++k)
+      {
+        out[k] = step(in[k]);
+      }
+      break;
     }
     return n;
   }
 
 private:
+  // Coefficients as {b0, b1, b2, a1, a2}.
+  template <typename CV>
+  using section_coeffs_t = std::array<CV, 5>;
+
+  // The skewed cascade over S sections, for any value type V with coefficient
+  // type CV: in pass t section i filters sample t - i, highest section first,
+  // so each reads its input before the section below overwrites it. Guarded
+  // passes fill and drain the skew at the block ends.
+  template <std::size_t S, typename V, typename CV, typename In, typename Out>
+  SIG_ALWAYS_INLINE static constexpr auto run_skewed(const std::array<section_coeffs_t<CV>, S>& c,
+                                                     std::array<V, S>& s1,
+                                                     std::array<V, S>& s2,
+                                                     In&& load,
+                                                     Out&& store,
+                                                     std::size_t n) noexcept -> void
+  {
+    std::array<V, S> x{}; // x[i]: the sample waiting for section i (x[0] unused)
+    const auto pass = [&]<bool Guarded> SIG_ALWAYS_INLINE_LAMBDA(std::size_t t, std::bool_constant<Guarded>) noexcept
+    {
+      [&]<std::size_t... J> SIG_ALWAYS_INLINE_LAMBDA(std::index_sequence<J...>) noexcept
+      {
+        (
+            [&] SIG_ALWAYS_INLINE_LAMBDA() noexcept
+            {
+              constexpr std::size_t i = S - 1 - J;
+              if constexpr (Guarded)
+              {
+                if (t < i || t - i >= n)
+                {
+                  return;
+                }
+              }
+              V v;
+              if constexpr (i == 0)
+              {
+                v = load(t);
+              }
+              else
+              {
+                v = x[i];
+              }
+              const V y = v * c[i][0] + s1[i];
+              s1[i] = v * c[i][1] - y * c[i][3] + s2[i];
+              s2[i] = v * c[i][2] - y * c[i][4];
+              if constexpr (i + 1 == S)
+              {
+                store(t - i, y);
+              }
+              else
+              {
+                x[i + 1] = y;
+              }
+            }(),
+            ...);
+      }(std::make_index_sequence<S>{});
+    };
+
+    const std::size_t total = n + S - 1;
+    std::size_t t = 0;
+    for (; t + 1 < S && t < total; ++t)
+    {
+      pass(t, std::true_type{});
+    }
+    for (; t < n; ++t)
+    {
+      pass(t, std::false_type{});
+    }
+    for (; t < total; ++t)
+    {
+      pass(t, std::true_type{});
+    }
+  }
+
+  // A fixed section count keeps coefficients and state in registers for the
+  // whole block; they go back to the sections at the end.
+  template <std::size_t S>
+  constexpr auto process_fixed(const SampleT* in, SampleT* out, std::size_t n) noexcept -> void
+  {
+    if constexpr (S > MaxSections)
+    {
+      (void)in;
+      (void)out;
+      (void)n;
+    }
+    else
+    {
+#if SIG_VECTOR_EXT
+      // Complex samples with real coefficients: I and Q are two independent
+      // filters, so run them as the two lanes of one vector. Each lane does
+      // the same IEEE operations std::complex does, so results are unchanged.
+      if constexpr (complex_sample_c<SampleT> &&
+                    (std::is_same_v<real_of_t<SampleT>, float> || std::is_same_v<real_of_t<SampleT>, double>))
+      {
+        if (!std::is_constant_evaluated())
+        {
+          using lane_t = real_of_t<SampleT>;
+          using v2_t = typename detail::iir_lane_pair_t<lane_t>::type;
+          std::array<section_coeffs_t<v2_t>, S> c{};
+          std::array<v2_t, S> s1{};
+          std::array<v2_t, S> s2{};
+          for (std::size_t i = 0; i < S; ++i)
+          {
+            const auto& k = m_sections[i].m_c;
+            const lane_t kv[5] = {k.b0, k.b1, k.b2, k.a1, k.a2};
+            for (std::size_t j = 0; j < 5; ++j)
+            {
+              c[i][j] = v2_t{kv[j], kv[j]};
+            }
+            s1[i] = std::bit_cast<v2_t>(m_sections[i].m_s1);
+            s2[i] = std::bit_cast<v2_t>(m_sections[i].m_s2);
+          }
+          run_skewed<S>(
+              c, s1, s2,
+              [in] SIG_ALWAYS_INLINE_LAMBDA(std::size_t t) noexcept { return std::bit_cast<v2_t>(in[t]); },
+              [out] SIG_ALWAYS_INLINE_LAMBDA(std::size_t k, v2_t y) noexcept { out[k] = std::bit_cast<SampleT>(y); },
+              n);
+          for (std::size_t i = 0; i < S; ++i)
+          {
+            m_sections[i].m_s1 = std::bit_cast<SampleT>(s1[i]);
+            m_sections[i].m_s2 = std::bit_cast<SampleT>(s2[i]);
+          }
+          return;
+        }
+      }
+#endif
+      std::array<section_coeffs_t<coeff_t>, S> c{};
+      std::array<SampleT, S> s1{};
+      std::array<SampleT, S> s2{};
+      for (std::size_t i = 0; i < S; ++i)
+      {
+        const auto& k = m_sections[i].m_c;
+        c[i] = {k.b0, k.b1, k.b2, k.a1, k.a2};
+        s1[i] = m_sections[i].m_s1;
+        s2[i] = m_sections[i].m_s2;
+      }
+      run_skewed<S>(
+          c, s1, s2,
+          [in] SIG_ALWAYS_INLINE_LAMBDA(std::size_t t) noexcept { return in[t]; },
+          [out] SIG_ALWAYS_INLINE_LAMBDA(std::size_t k, const SampleT& y) noexcept { out[k] = y; },
+          n);
+      for (std::size_t i = 0; i < S; ++i)
+      {
+        m_sections[i].m_s1 = s1[i];
+        m_sections[i].m_s2 = s2[i];
+      }
+    }
+  }
+
   std::array<biquad_t<SampleT, coeff_t>, MaxSections> m_sections{};
   std::size_t m_count = 0;
 };

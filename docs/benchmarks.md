@@ -126,7 +126,7 @@ Real-input FFT (`rfft_plan_t` against FFTW r2c `MEASURE`): sigcpp runs at 0.88�
 | rational resampler | 3/2, 16 taps/arm | 1275 | 2553 | 2.0× | own designs |
 | arbitrary resampler | rate 1.2345 | 1153 | 2929 | 2.5× | see below |
 | NCO mix down | | 76 | 847 | 11× | error vs exact: sigcpp 3e-7, liquid 3e-3 |
-| IIR Butterworth | order 6 | 577 | 6173 | 11× | each designs its own, 6e-7 |
+| IIR Butterworth | order 6 | 337 | 3356 | 10× | each designs its own, 6e-7 |
 | DC blocker | pole 0.995 | 223 | 1550 | 7.0× | |
 
 The arbitrary resampler is 1.8–5.8× faster than liquid's `resamp` across ratios 1/3 to 2. Its fixed-ratio classes are faster still (`halfband_interpolator_t` at ratio 2: 324 µs against liquid's 3349).
@@ -149,8 +149,8 @@ The two AGC loops regulate different things. sigcpp's per-sample loop works in t
 | | sigcpp | liquid | ratio |
 |---|---:|---:|---:|
 | QPSK modulate / hard / soft (8-bit) | 27 / 5 / 23 | 476 / 988 / 1102 | 18× / 207× / 47× |
-| 16-QAM modulate / hard / soft | 31 / 162 / 92 | 86 / 1646 / 4265 | 2.8× / 10× / 46× |
-| 64-QAM modulate / hard / soft | 40 / 175 / 208 | 88 / 2081 / 5253 | 2.2× / 12× / 25× |
+| 16-QAM modulate / hard / soft | 31 / 53 / 92 | 86 / 1654 / 4265 | 2.8× / 31× / 46× |
+| 64-QAM modulate / hard / soft | 40 / 50 / 208 | 88 / 2117 / 5253 | 2.2× / 43× / 25× |
 | GMSK (h = 0.5, BT 0.3, 4 sps) modulate / demodulate | 408 / 287 | 810 / 847 | 2.0× / 3.0× |
 | Analog FM (k<sub>f</sub> 0.3) modulate / demodulate, per sample | 200 / 69 | 266 / 988 | 1.3× / 14× |
 
@@ -297,13 +297,14 @@ The power-of-two tables store each twiddle once on AArch64, half the x86 layout.
 | FIR interpolator ×4, 65 taps | 7269 | 26800 | 3.69× | 1.77× |
 | rational resampler 3/2 | 6771 | 10329 | 1.53× | |
 | PFB channelizer, 16 / 64 ch | 3625 / 3512 | 7613 / 9966 | 2.10× / 2.84× | 1.59× / 2.13× |
-| IIR, 6th-order Butterworth | 1670 | 5756 | 3.45× | |
+| IIR, 6th-order Butterworth | 1231 | 5758 | 4.68× | 3.45× |
 | DC blocker | 566 | 4514 | 7.98× | |
 | NCO mix down | 854 | 3773 | 4.42× | |
 | AGC, block gain | 689 | 12124 | 17.6× | |
 | CMA equalizer, 11 taps | 18066 | 47108 | 2.61× | |
 | Welch PSD, 1024 | 3245 | 14234 | 4.39× | |
 | real FFT, 1024 / 65536 | 9.0 / 3369 | 17.6 / 3735 | 1.96× / 1.11× | |
+| 16-QAM / 64-QAM hard demod | 535 / 648 | 4185 / 5004 | 7.82× / 7.72× | 2.33× / 2.60× |
 | QPSK / 16-QAM / 64-QAM soft demod (8-bit) | 370 / 1156 / 3618 | 2857 / 25081 / 32377 | 7.7× / 21.7× / 8.9× | |
 | FM modulator | 604 | 785 | 1.30× | **0.69×** |
 | QPSK / 16-QAM / 64-QAM modulate | 279 / 217 / 334 | 1178 / 848 / 849 | 4.22× / 3.92× / 2.54× | 2.40× / 3.88× / 1.18× |
@@ -325,5 +326,10 @@ The power-of-two tables store each twiddle once on AArch64, half the x86 layout.
 Every sigcpp decoder gives the same bit and block error rates as before its NEON kernel. Viterbi (K = 7, rate 1/2, 2048 bits) runs at 99 µs against turbofec's 200 µs, 2.02×, with the same six bit errors at 4 dB; it was 205 µs (0.97×) before its 64-state NEON kernel.
 
 **The modulators.** QPSK and QAM modulation looked each symbol up through a chain of byte loads, shifts and ors, then a table load waiting on it and a store waiting on that: 15 cycles a QPSK symbol and 22 a 64-QAM one, which an in-order core cannot overlap. A symbol's bits now come from one load and one multiply, four symbols a pass. GMSK modulation ran a FIR step, a phase wrap and a sine/cosine per sample, 200 cycles each; it now runs the Gaussian pulse through the block FIR and the phase through the FM modulator's NEON kernel. The real-valued block FIR under it was the generic one-output-at-a-time loop: now sixteen outputs a pass, 4.7× faster at 17 taps, 3.4× at 33, 2.7× at 65.
+
+**The IIR cascade, the QAM slicer and the frame correlator.** These are header code, faster on x86 too, and none needed a NEON kernel:
+- **IIR.** `biquad_sos_t` ran its sections one after another on each sample, with the state stored and reloaded every sample and the section count known only at run time: about 100 cycles a complex sample for three sections. With the count fixed at compile time, the state in registers, a complex sample's I and Q as the two lanes of one vector, and the sections skewed so section i filters sample t - i, it is 2.5x faster (21.5 to 54 MS/s in `sigcpp-bench`). The output is bit for bit `step()`'s.
+- **QAM hard demod.** Each rail went through two compare-and-branch steps, a third of the samples stalled on the compares, then the bits were unpacked one at a time. Now four rails at a time get their grid position with no branches, and each position's bits come from a table as one 8-byte store: 3.0-3.4x (16-QAM 1797 to 535 µs).
+- **Frame correlator.** `find_best` made two passes over the 63-sample window for every sample, the correlation and the window energy. Long blocks are now correlated by overlap-save FFT, and the energy is a running sum: 2.7 to 15.5 MS/s (`ZC63-Corr`), with the same detections as stepping sample by sample.
 
 **Exact log-map turbo decoding** ran in scalar code here, 30× slower than the max-log decoder. It now runs the recursion on probabilities rather than their logarithms (the normalized MAP form, where max* is an addition), with the same BER and BLER at every point: 0.70 Mb/s at K = 6144, 58% of max-log's speed. turbofec has no exact mode to compare with. The float batch decoder (`decode_batch`, not in this table) had spilled every state metric to the stack here and ran at a third of `decode`'s speed. It now runs as groups of 4 frames whose metrics fit the registers. At 0.5 dB, 16 frames: max-log 1.3 Mb/s at K = 1408, level with `decode`, and 0.75 Mb/s at K = 6144 (was 0.45), where 16 frames' data outgrows the L2. Exact runs at 0.92 and 0.59 Mb/s (was 0.038 before the normalized MAP form).

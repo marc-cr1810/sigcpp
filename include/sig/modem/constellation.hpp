@@ -476,6 +476,15 @@ public:
       const double level = (2.0 * static_cast<double>(pos) - static_cast<double>(PAM_M - 1)) * norm;
       m_pam_levels[b] = static_cast<T>(level);
     }
+    // The rail's bits, MSB first, for each grid position (as slice_rail maps it).
+    for (uint32_t pos = 0; pos < PAM_M; ++pos)
+    {
+      const uint32_t g = gray_encode(pos);
+      for (std::size_t k = 0; k < RAIL_BITS; ++k)
+      {
+        m_rail_bits[pos][k] = static_cast<uint8_t>((g >> (RAIL_BITS - 1 - k)) & 1U);
+      }
+    }
   }
 
   [[nodiscard]] static constexpr auto bits_per_symbol() noexcept -> std::size_t
@@ -523,10 +532,19 @@ public:
   // O(1) direct arithmetic PAM slicer + Gray encoder (zero search loop even for 4096-QAM!).
   [[nodiscard]] SIG_ALWAYS_INLINE constexpr auto slice_rail(T v) const noexcept -> uint32_t
   {
+    return gray_encode(static_cast<uint32_t>(rail_position(v)));
+  }
+
+  // A rail's grid position, rounded and clamped to [0, PAM_M - 1] without
+  // branches. The clamp comes before the conversion to an integer, so it is
+  // defined for every input: past the outer levels, however far and including
+  // infinity, is the outer position, and NaN is position 0.
+  [[nodiscard]] SIG_ALWAYS_INLINE constexpr auto rail_position(T v) const noexcept -> int32_t
+  {
     const T shifted = v * m_inv_step + T{0.5} * static_cast<T>(PAM_M - 1);
-    const auto idx = static_cast<int32_t>(shifted >= T{0} ? (shifted + T{0.5}) : T{0});
-    const auto clamped = static_cast<uint32_t>(std::clamp<int32_t>(idx, 0, static_cast<int32_t>(PAM_M - 1)));
-    return gray_encode(clamped);
+    const T lo = shifted > T{0} ? shifted : T{0};
+    const T hi = lo < static_cast<T>(PAM_M - 1) ? lo : static_cast<T>(PAM_M - 1);
+    return static_cast<int32_t>(hi + T{0.5});
   }
 
   [[nodiscard]] SIG_ALWAYS_INLINE constexpr auto slice_symbol(std::complex<T> rx) const noexcept -> uint32_t
@@ -543,10 +561,93 @@ public:
     {
       return std::unexpected(error_e::buffer_too_small);
     }
-    for (std::size_t s = 0; s < rx_symbols.size(); ++s)
+    if (std::is_constant_evaluated())
     {
-      const uint32_t word = slice_symbol(rx_symbols[s]);
-      detail::unpack_msb_bits(word, BITS_PER_SYMBOL, bits_out.subspan(s * BITS_PER_SYMBOL, BITS_PER_SYMBOL));
+      for (std::size_t s = 0; s < rx_symbols.size(); ++s)
+      {
+        const uint32_t word = slice_symbol(rx_symbols[s]);
+        detail::unpack_msb_bits(word, BITS_PER_SYMBOL, bits_out.subspan(s * BITS_PER_SYMBOL, BITS_PER_SYMBOL));
+      }
+      return out_bits;
+    }
+    // A symbol's bits are its I rail's then its Q rail's, and the samples'
+    // parts lie I, Q, I, Q in memory, so slice them as one run of rails: first
+    // every rail's grid position, in a loop with no branches the compiler
+    // vectorizes, then each position's bits from a table.
+    const T* const rails = reinterpret_cast<const T*>(rx_symbols.data());
+    const std::size_t num_rails = 2 * rx_symbols.size();
+    uint8_t* const out = bits_out.data();
+    // An 8-byte copy per rail writes into the slots of the rails after it,
+    // which those then overwrite; the last few, whose copy would pass the end
+    // of the output, copy only their own bits.
+    constexpr std::size_t TAIL_RAILS = (8 + RAIL_BITS - 1) / RAIL_BITS;
+    const std::size_t wide_rails = num_rails > TAIL_RAILS ? num_rails - TAIL_RAILS : 0;
+    constexpr std::size_t BLOCK = 64;
+    std::array<int32_t, BLOCK> pos;
+    for (std::size_t r0 = 0; r0 < num_rails; r0 += BLOCK)
+    {
+      const std::size_t n = std::min(BLOCK, num_rails - r0);
+      std::size_t i = 0;
+#if SIG_VECTOR_EXT
+      // rail_position four rails at a time: masks in place of the selects,
+      // which GCC will not turn into min and max on its own (NaN rules).
+      if constexpr (std::is_same_v<T, float>)
+      {
+        typedef float vf __attribute__((vector_size(16)));
+        typedef int32_t vi __attribute__((vector_size(16)));
+        const float sc = m_inv_step;
+        const float off = 0.5f * static_cast<float>(PAM_M - 1);
+        const float top = static_cast<float>(PAM_M - 1);
+        const vf top_v = {top, top, top, top};
+        for (; i + 4 <= n; i += 4)
+        {
+          vf v;
+          std::memcpy(&v, rails + r0 + i, sizeof v);
+          const vf shifted = v * sc + off;
+          const vi above0 = shifted > 0.0f;                                   // NaN: false
+          const vf lo = std::bit_cast<vf>(std::bit_cast<vi>(shifted) & above0); // else 0
+          const vi below_top = lo < top_v;
+          const vf hi = std::bit_cast<vf>((std::bit_cast<vi>(lo) & below_top) | (std::bit_cast<vi>(top_v) & ~below_top));
+          const vi p = __builtin_convertvector(hi + 0.5f, vi);
+          std::memcpy(pos.data() + i, &p, sizeof p);
+        }
+      }
+#endif
+      for (; i < n; ++i)
+      {
+        pos[i] = rail_position(rails[r0 + i]);
+      }
+      // Four rails' words are loaded before any is stored: a byte store may
+      // alias anything, so otherwise each load waits behind the store before.
+      const auto word = [&](std::size_t j) noexcept -> uint64_t
+      {
+        uint64_t w;
+        std::memcpy(&w, m_rail_bits[static_cast<std::size_t>(pos[j])].data(), 8);
+        return w;
+      };
+      const std::size_t wide_n = r0 < wide_rails ? std::min(n, wide_rails - r0) : 0;
+      uint8_t* o = out + r0 * RAIL_BITS;
+      std::size_t j = 0;
+      for (; j + 4 <= wide_n; j += 4, o += 4 * RAIL_BITS)
+      {
+        const uint64_t w0 = word(j);
+        const uint64_t w1 = word(j + 1);
+        const uint64_t w2 = word(j + 2);
+        const uint64_t w3 = word(j + 3);
+        std::memcpy(o, &w0, 8);
+        std::memcpy(o + RAIL_BITS, &w1, 8);
+        std::memcpy(o + 2 * RAIL_BITS, &w2, 8);
+        std::memcpy(o + 3 * RAIL_BITS, &w3, 8);
+      }
+      for (; j < wide_n; ++j, o += RAIL_BITS)
+      {
+        const uint64_t w = word(j);
+        std::memcpy(o, &w, 8);
+      }
+      for (; j < n; ++j, o += RAIL_BITS)
+      {
+        std::memcpy(o, m_rail_bits[static_cast<std::size_t>(pos[j])].data(), RAIL_BITS);
+      }
     }
     return out_bits;
   }
@@ -643,6 +744,8 @@ private:
   }
 
   std::array<T, PAM_M> m_pam_levels{};
+  // Grid position -> the rail's bits, MSB first, padded to 8 for whole-word copies.
+  std::array<std::array<uint8_t, 8>, PAM_M> m_rail_bits{};
   T m_step = T{1};
   T m_inv_step = T{1};
 };

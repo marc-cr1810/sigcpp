@@ -2,6 +2,9 @@
 #include "alloc_guard.hpp"
 
 #include <bit>
+#include <random>
+#include <limits>
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <vector>
@@ -150,6 +153,75 @@ TEST_CASE("8-bit soft demappers equal the quantized float LLRs across block boun
   check(qam_modem_t<float, 16>{}, "16-QAM");
   check(qam_modem_t<float, 64>{}, "64-QAM");
   check(qam_modem_t<float, 4096>{}, "4096-QAM");
+}
+
+TEST_CASE("QAM hard demodulation equals slicing each symbol, for every order, length and input", "[modem][constellation]")
+{
+  // demodulate_hard slices all rails branch-free, then copies each rail's bits
+  // a word at a time; it must give slice_symbol's bits and write nothing past
+  // the output it was given.
+  const auto check = [](auto modem)
+  {
+    using M = decltype(modem);
+    constexpr std::size_t BPS = M::bits_per_symbol();
+    constexpr float INF = std::numeric_limits<float>::infinity();
+    constexpr float NAN_F = std::numeric_limits<float>::quiet_NaN();
+    std::vector<std::complex<float>> rx;
+    // Every decision boundary and grid point, a hair either side, the clamped
+    // ranges, and values whose conversion to an integer would overflow.
+    const float step = std::abs(modem.modulate_symbol(1).imag() - modem.modulate_symbol(0).imag());
+    for (int k = -80; k <= 80; ++k)
+    {
+      const float v = 0.25f * step * static_cast<float>(k);
+      rx.emplace_back(v, std::nextafter(v, INF));
+      rx.emplace_back(std::nextafter(v, -INF), -v);
+    }
+    for (const float v : {1e30f, -1e30f, INF, -INF, NAN_F, 0.0f, -0.0f, 3e9f})
+    {
+      rx.emplace_back(v, -v);
+      rx.emplace_back(0.1f, v);
+    }
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<float> d(-1.6f, 1.6f);
+    for (int i = 0; i < 2000; ++i)
+    {
+      rx.emplace_back(d(rng), d(rng));
+    }
+
+    // Past the outer levels is the outer level, however far (this once sliced
+    // as the opposite edge, through an integer conversion that overflowed).
+    REQUIRE(modem.slice_symbol({INF, -INF}) == modem.slice_symbol({10.0f, -10.0f}));
+    REQUIRE(modem.slice_symbol({3e9f, -1e30f}) == modem.slice_symbol({10.0f, -10.0f}));
+
+    std::vector<uint8_t> want(rx.size() * BPS);
+    for (std::size_t s = 0; s < rx.size(); ++s)
+    {
+      const uint32_t w = modem.slice_symbol(rx[s]);
+      for (std::size_t k = 0; k < BPS; ++k)
+      {
+        want[s * BPS + k] = static_cast<uint8_t>((w >> (BPS - 1 - k)) & 1U);
+      }
+    }
+    std::vector<uint8_t> got(rx.size() * BPS + 16, 0xEE);
+    REQUIRE(modem.demodulate_hard(rx, std::span(got).first(rx.size() * BPS)) == rx.size() * BPS);
+    REQUIRE(std::equal(want.begin(), want.end(), got.begin()));
+    REQUIRE(std::all_of(got.begin() + static_cast<std::ptrdiff_t>(want.size()), got.end(), [](uint8_t b) { return b == 0xEE; }));
+
+    // Short calls, into a buffer exactly their size.
+    for (std::size_t n = 0; n <= 40; ++n)
+    {
+      std::vector<uint8_t> exact(n * BPS + 16, 0xEE);
+      REQUIRE(modem.demodulate_hard(std::span(rx).subspan(100, n), std::span(exact).first(n * BPS)) == n * BPS);
+      REQUIRE(std::equal(want.begin() + 100 * BPS, want.begin() + static_cast<std::ptrdiff_t>((100 + n) * BPS), exact.begin()));
+      REQUIRE(exact[n * BPS] == 0xEE);
+    }
+  };
+  check(qam_modem_t<float, 4>{});
+  check(qam_modem_t<float, 16>{});
+  check(qam_modem_t<float, 64>{});
+  check(qam_modem_t<float, 256>{});
+  check(qam_modem_t<float, 1024>{});
+  check(qam_modem_t<float, 4096>{});
 }
 
 TEST_CASE("QPSK and 16-QAM simulated AWGN BER and soft LLR signs match theoretical erfc curves", "[modem][ber][llr]")
