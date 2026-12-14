@@ -26,6 +26,21 @@
 #include <cstring>
 #include <limits>
 #include <type_traits>
+#include <utility>
+
+#if defined(SIG_TURBO_NEON_MAX)
+#include <arm_neon.h>
+#include <bit>
+#endif
+
+// Force-inlines a lambda the state loops are written out through.
+#if !defined(SIG_TURBO_LAMBDA_INLINE)
+#if defined(__GNUC__) || defined(__clang__)
+#define SIG_TURBO_LAMBDA_INLINE __attribute__((always_inline))
+#else
+#define SIG_TURBO_LAMBDA_INLINE
+#endif
+#endif
 
 namespace sig::simd::detail
 {
@@ -159,6 +174,16 @@ SIG_ALWAYS_INLINE auto turbo_lanes_max(V a, V b) noexcept -> V
   {
     return V::map([&](std::size_t i) { return a.v[i] > b.v[i] ? a.v[i] : b.v[i]; });
   }
+#if defined(SIG_TURBO_NEON_MAX)
+  else if constexpr (sizeof(V) == 16)
+  {
+    // fmax: one instruction where the select below is a compare and a bit
+    // select, both on every recursion's critical path. It differs from the
+    // select only for NaN, which the clamped inputs never give, and in which
+    // of two equal zeros it returns, which no later sum or sign test sees.
+    return std::bit_cast<V>(vmaxq_f32(std::bit_cast<float32x4_t>(a), std::bit_cast<float32x4_t>(b)));
+  }
+#endif
   else
   {
     return a > b ? a : b;
@@ -217,6 +242,22 @@ SIG_ALWAYS_INLINE auto turbo_lanes_max_star(turbo_lanes_t<Batch> a, turbo_lanes_
 template <std::size_t Batch>
 using turbo_lane_states_t = std::array<turbo_lanes_t<Batch>, TURBO_STATES>;
 
+// f(integral_constant<s>) for each state s in order: the state loops written
+// out, so every trellis index is a constant and the states stay in registers.
+// As plain loops GCC kept some rolled on NEON, loading the indices from the
+// tables and the states from the stack.
+template <typename F, std::size_t... S>
+SIG_ALWAYS_INLINE auto turbo_each_state(F&& f, std::index_sequence<S...> /*states*/) noexcept -> void
+{
+  (f(std::integral_constant<std::size_t, S>{}), ...);
+}
+
+template <typename F>
+SIG_ALWAYS_INLINE auto turbo_each_state(F&& f) noexcept -> void
+{
+  turbo_each_state(f, std::make_index_sequence<TURBO_STATES>{});
+}
+
 // Subtract state 0 from every state to keep the recursion bounded.
 template <std::size_t Batch>
 SIG_ALWAYS_INLINE auto turbo_lanes_normalize(turbo_lane_states_t<Batch>& m) noexcept -> void
@@ -240,11 +281,13 @@ SIG_ALWAYS_INLINE auto turbo_lanes_step(
     const turbo_lane_states_t<Batch>& cur) noexcept -> turbo_lane_states_t<Batch>
 {
   turbo_lane_states_t<Batch> next;
-  for (std::size_t s = 0; s < TURBO_STATES; ++s)
-  {
-    const auto g = hs + parity[s] * hp;
-    next[s] = turbo_lanes_max_star<Exact, Batch>(cur[from0[s]] + g, cur[from1[s]] - g);
-  }
+  turbo_each_state(
+      [&](auto sc) SIG_TURBO_LAMBDA_INLINE
+      {
+        constexpr std::size_t s = decltype(sc)::value;
+        const auto g = hs + parity[s] * hp;
+        next[s] = turbo_lanes_max_star<Exact, Batch>(cur[from0[s]] + g, cur[from1[s]] - g);
+      });
   turbo_lanes_normalize<Batch>(next);
   return next;
 }
@@ -324,6 +367,57 @@ SIG_ALWAYS_INLINE auto turbo_lanes_apply(V a, F f) noexcept -> V
   return a;
 }
 
+// The backward sweeps read the alpha rows in descending order, which the
+// Cortex-A53's prefetcher does not follow: every row waited on L2, and on
+// memory once the trace outgrew L2 (K = 6144). Each cache line of the row
+// TURBO_PREFETCH_ROWS ahead is asked for here.
+inline constexpr std::size_t TURBO_PREFETCH_ROWS = 8;
+
+template <std::size_t SB>
+SIG_ALWAYS_INLINE auto turbo_prefetch_alpha_row(const float* cur_a, std::size_t ii) noexcept -> void
+{
+#if defined(__GNUC__)
+  if (ii >= TURBO_PREFETCH_ROWS)
+  {
+    for (std::size_t o = 0; o < SB; o += 16)
+    {
+      __builtin_prefetch(cur_a - TURBO_PREFETCH_ROWS * SB + o);
+    }
+  }
+#else
+  (void)cur_a;
+  (void)ii;
+#endif
+}
+
+// The forward sweep, every row of alpha stored, then the backward one:
+// fwd(i, alpha) is the forward step over bit i, bwd(i, row) the backward step
+// over bit i, given the alpha before it as SB floats.
+template <std::size_t Batch, typename Fwd, typename Bwd>
+SIG_ALWAYS_INLINE auto turbo_batch_sweeps(
+    std::size_t k,
+    const turbo_lane_states_t<Batch>& alpha0,
+    float* __restrict alpha_scratch,
+    Fwd&& fwd,
+    Bwd&& bwd) noexcept -> void
+{
+  constexpr std::size_t SB = TURBO_STATES * Batch;
+  using states = turbo_lane_states_t<Batch>;
+  states alpha = alpha0;
+  turbo_lanes_store_states<Batch>(alpha_scratch, alpha);
+  for (std::size_t i = 0; i < k; ++i)
+  {
+    alpha = fwd(i, alpha);
+    turbo_lanes_store_states<Batch>(alpha_scratch + (i + 1) * SB, alpha);
+  }
+  for (std::size_t ii = k; ii-- > 0;)
+  {
+    const float* cur_a = alpha_scratch + ii * SB;
+    turbo_prefetch_alpha_row<SB>(cur_a, ii);
+    bwd(ii, cur_a);
+  }
+}
+
 // Exact Log-MAP as the normalized MAP recursion: the trellis in the linear
 // domain, where max* is an addition -- mathematically the log-domain kernel
 // below, up to one positive scale a step, which cancels. The log-domain one
@@ -346,7 +440,7 @@ SIG_ALWAYS_INLINE auto turbo_lanes_apply(V a, F f) noexcept -> V
 // app = L_e + l_in: app first, less l_in, would lose L_e to an underflowed
 // systematic factor whenever |l_in| is large. The single-frame NEON kernel
 // (neon64_turbo_siso_logmap_f32) is the same algorithm.
-template <std::size_t Batch>
+template <std::size_t Batch, std::size_t Stride = Batch>
 inline auto turbo_lte_siso_batch_linear(
     const float* __restrict sys,
     const float* __restrict apriori,
@@ -360,7 +454,6 @@ inline auto turbo_lte_siso_batch_linear(
 {
   using lanes = turbo_lanes_t<Batch>;
   using states = turbo_lane_states_t<Batch>;
-  constexpr std::size_t SB = TURBO_STATES * Batch;
 
   struct factors
   {
@@ -438,21 +531,11 @@ inline auto turbo_lte_siso_batch_linear(
     return m;
   };
 
-  states alpha = initial();
-  turbo_lanes_store_states<Batch>(alpha_scratch, alpha);
-  for (std::size_t i = 0; i < k; ++i)
-  {
-    const auto hs = 0.5f * (turbo_lanes_load<lanes>(sys + i * Batch) + turbo_lanes_load<lanes>(apriori + i * Batch));
-    const auto hp = 0.5f * turbo_lanes_load<lanes>(par + i * Batch);
-    alpha = step(make_factors(hs, hp), TURBO_PRE0, TURBO_PRE1, TURBO_FWD_PAR, alpha);
-    turbo_lanes_store_states<Batch>(alpha_scratch + (i + 1) * SB, alpha);
-  }
-
   states beta = initial();
   for (std::size_t t = 3; t-- > 0;)
   {
-    const auto hs = 0.5f * turbo_lanes_load<lanes>(tail6 + (2 * t) * Batch);
-    const auto hp = 0.5f * turbo_lanes_load<lanes>(tail6 + (2 * t + 1) * Batch);
+    const auto hs = 0.5f * turbo_lanes_load<lanes>(tail6 + (2 * t) * Stride);
+    const auto hp = 0.5f * turbo_lanes_load<lanes>(tail6 + (2 * t + 1) * Stride);
     beta = step(make_factors(hs, hp), TURBO_NXT0, TURBO_NXT1, TURBO_BWD_PAR, beta);
   }
 
@@ -460,11 +543,16 @@ inline auto turbo_lte_siso_batch_linear(
   const auto ext_hi = turbo_lanes_splat<lanes>(24.0f);
   const auto tiny = turbo_lanes_splat<lanes>(std::numeric_limits<float>::min());
   const auto huge = turbo_lanes_splat<lanes>(std::numeric_limits<float>::max());
-  for (std::size_t ii = k; ii-- > 0;)
+  const auto fwd = [&](std::size_t i, const states& a) SIG_TURBO_LAMBDA_INLINE -> states
   {
-    const float* cur_a = alpha_scratch + ii * SB;
-    const auto l_in = turbo_lanes_load<lanes>(sys + ii * Batch) + turbo_lanes_load<lanes>(apriori + ii * Batch);
-    const auto hp = 0.5f * turbo_lanes_load<lanes>(par + ii * Batch);
+    const auto hs = 0.5f * (turbo_lanes_load<lanes>(sys + i * Stride) + turbo_lanes_load<lanes>(apriori + i * Stride));
+    const auto hp = 0.5f * turbo_lanes_load<lanes>(par + i * Stride);
+    return step(make_factors(hs, hp), TURBO_PRE0, TURBO_PRE1, TURBO_FWD_PAR, a);
+  };
+  const auto bwd = [&](std::size_t ii, const float* cur_a) SIG_TURBO_LAMBDA_INLINE
+  {
+    const auto l_in = turbo_lanes_load<lanes>(sys + ii * Stride) + turbo_lanes_load<lanes>(apriori + ii * Stride);
+    const auto hp = 0.5f * turbo_lanes_load<lanes>(par + ii * Stride);
     const factors f = make_factors(0.5f * l_in, hp);
 
     // S_u over the input-u branches, with the parity factor alone.
@@ -481,14 +569,15 @@ inline auto turbo_lte_siso_batch_linear(
     // inside the normal floats.
     const auto ratio = turbo_lanes_max(s0, tiny) * (1.0f / turbo_lanes_max(s1, tiny));
     const auto le = turbo_lanes_apply<lanes, Batch>(turbo_lanes_min(turbo_lanes_max(ratio, tiny), huge), turbo_log_pos);
-    turbo_lanes_store(app_out + ii * Batch, le + l_in);
-    turbo_lanes_store(ext_out + ii * Batch, turbo_lanes_min(turbo_lanes_max(le * ext_scale, ext_lo), ext_hi));
+    turbo_lanes_store(app_out + ii * Stride, le + l_in);
+    turbo_lanes_store(ext_out + ii * Stride, turbo_lanes_min(turbo_lanes_max(le * ext_scale, ext_lo), ext_hi));
 
     beta = step(f, TURBO_NXT0, TURBO_NXT1, TURBO_BWD_PAR, beta);
-  }
+  };
+  turbo_batch_sweeps<Batch>(k, initial(), alpha_scratch, fwd, bwd);
 }
 
-template <bool Exact, std::size_t Batch>
+template <bool Exact, std::size_t Batch, std::size_t Stride = Batch>
 inline auto turbo_lte_siso_batch_impl(
     const float* __restrict sys,
     const float* __restrict apriori,
@@ -502,68 +591,117 @@ inline auto turbo_lte_siso_batch_impl(
 {
   using lanes = turbo_lanes_t<Batch>;
   using states = turbo_lane_states_t<Batch>;
-  constexpr std::size_t SB = TURBO_STATES * Batch;
 
-  // ---- Forward recursion, every step stored for the backward sweep ----------
-  states alpha = turbo_lanes_initial<Batch>();
-  turbo_lanes_store_states<Batch>(alpha_scratch, alpha);
-  for (std::size_t i = 0; i < k; ++i)
-  {
-    const auto hs = 0.5f * (turbo_lanes_load<lanes>(sys + i * Batch) + turbo_lanes_load<lanes>(apriori + i * Batch));
-    const auto hp = 0.5f * turbo_lanes_load<lanes>(par + i * Batch);
-    alpha = turbo_lanes_step<Exact, Batch>(hs, hp, TURBO_PRE0, TURBO_PRE1, TURBO_FWD_PAR, alpha);
-    turbo_lanes_store_states<Batch>(alpha_scratch + (i + 1) * SB, alpha);
-  }
-
-  // ---- Backward recursion ---------------------------------------------------
   states beta = turbo_lanes_initial<Batch>();
 
   // Three tail steps terminate the trellis before the data sweep begins.
   for (std::size_t t = 3; t-- > 0;)
   {
-    const auto hs = 0.5f * turbo_lanes_load<lanes>(tail6 + (2 * t) * Batch);
-    const auto hp = 0.5f * turbo_lanes_load<lanes>(tail6 + (2 * t + 1) * Batch);
+    const auto hs = 0.5f * turbo_lanes_load<lanes>(tail6 + (2 * t) * Stride);
+    const auto hp = 0.5f * turbo_lanes_load<lanes>(tail6 + (2 * t + 1) * Stride);
     beta = turbo_lanes_step<Exact, Batch>(hs, hp, TURBO_NXT0, TURBO_NXT1, TURBO_BWD_PAR, beta);
   }
 
   const auto ext_lo = turbo_lanes_splat<lanes>(-24.0f);
   const auto ext_hi = turbo_lanes_splat<lanes>(24.0f);
-  for (std::size_t ii = k; ii-- > 0;)
+  const auto fwd = [&](std::size_t i, const states& a) SIG_TURBO_LAMBDA_INLINE -> states
   {
-    const float* cur_a = alpha_scratch + ii * SB;
-    const auto l_in = turbo_lanes_load<lanes>(sys + ii * Batch) + turbo_lanes_load<lanes>(apriori + ii * Batch);
+    const auto hs = 0.5f * (turbo_lanes_load<lanes>(sys + i * Stride) + turbo_lanes_load<lanes>(apriori + i * Stride));
+    const auto hp = 0.5f * turbo_lanes_load<lanes>(par + i * Stride);
+    return turbo_lanes_step<Exact, Batch>(hs, hp, TURBO_PRE0, TURBO_PRE1, TURBO_FWD_PAR, a);
+  };
+  const auto bwd = [&](std::size_t ii, const float* cur_a) SIG_TURBO_LAMBDA_INLINE
+  {
+    const auto l_in = turbo_lanes_load<lanes>(sys + ii * Stride) + turbo_lanes_load<lanes>(apriori + ii * Stride);
     const auto hs = 0.5f * l_in;
-    const auto hp = 0.5f * turbo_lanes_load<lanes>(par + ii * Batch);
+    const auto hp = 0.5f * turbo_lanes_load<lanes>(par + ii * Stride);
 
-    states b0;
-    states b1;
-    for (std::size_t s = 0; s < TURBO_STATES; ++s)
-    {
-      const auto bg = hs + TURBO_BWD_PAR[s] * hp;
-      b0[s] = beta[TURBO_NXT0[s]] + bg;
-      b1[s] = beta[TURBO_NXT1[s]] - bg;
-    }
-
-    // Per-frame APP: a max* over the eight state rows, each lane its own frame.
-    const auto a0 = turbo_lanes_load<lanes>(cur_a);
-    auto m0 = a0 + b0[0];
-    auto m1 = a0 + b1[0];
-    for (std::size_t s = 1; s < TURBO_STATES; ++s)
-    {
-      const auto a_s = turbo_lanes_load<lanes>(cur_a + s * Batch);
-      m0 = turbo_lanes_max_star<Exact, Batch>(m0, a_s + b0[s]);
-      m1 = turbo_lanes_max_star<Exact, Batch>(m1, a_s + b1[s]);
-    }
+    // One pass over the states: their two candidates, the APP's running max*
+    // and the new beta. In state order the trellis's butterflies -- (0, 1),
+    // (2, 3), (4, 5), (6, 7), each pair reading the same two betas -- come one
+    // after another, so each pair of old betas dies as its pair of new ones is
+    // made: separate passes held all sixteen candidates at once. The
+    // operations and their order are those of separate passes.
+    states next;
+    lanes m0;
+    lanes m1;
+    turbo_each_state(
+        [&](auto sc) SIG_TURBO_LAMBDA_INLINE
+        {
+          constexpr std::size_t s = decltype(sc)::value;
+          const auto bg = hs + TURBO_BWD_PAR[s] * hp;
+          const auto b0 = beta[TURBO_NXT0[s]] + bg;
+          const auto b1 = beta[TURBO_NXT1[s]] - bg;
+          // Per-frame APP: a max* over the eight state rows, each lane its own frame.
+          const auto a_s = turbo_lanes_load<lanes>(cur_a + s * Batch);
+          if constexpr (s == 0)
+          {
+            m0 = a_s + b0;
+            m1 = a_s + b1;
+          }
+          else
+          {
+            m0 = turbo_lanes_max_star<Exact, Batch>(m0, a_s + b0);
+            m1 = turbo_lanes_max_star<Exact, Batch>(m1, a_s + b1);
+          }
+          next[s] = turbo_lanes_max_star<Exact, Batch>(b0, b1);
+        });
 
     const auto app = m0 - m1;
-    turbo_lanes_store(app_out + ii * Batch, app);
-    turbo_lanes_store(ext_out + ii * Batch, turbo_lanes_min(turbo_lanes_max((app - l_in) * ext_scale, ext_lo), ext_hi));
+    turbo_lanes_store(app_out + ii * Stride, app);
+    turbo_lanes_store(ext_out + ii * Stride, turbo_lanes_min(turbo_lanes_max((app - l_in) * ext_scale, ext_lo), ext_hi));
 
-    for (std::size_t s = 0; s < TURBO_STATES; ++s)
-    {
-      beta[s] = turbo_lanes_max_star<Exact, Batch>(b0[s], b1[s]);
-    }
+    beta = next;
     turbo_lanes_normalize<Batch>(beta);
+  };
+  turbo_batch_sweeps<Batch>(k, turbo_lanes_initial<Batch>(), alpha_scratch, fwd, bwd);
+}
+
+// Lanes a kernel pass takes at once: 0 for the whole batch, else a divisor
+// of it. A target whose registers cannot hold eight states of the whole batch
+// defines SIG_TURBO_LANE_GROUP before including this header and the batch
+// runs as groups of that many frames, one pass each, every group reading its
+// lanes of the interleaved rows and keeping its own part of alpha_scratch.
+// The arithmetic of every lane is unchanged.
+//
+// NEON (4): eight frames in two registers a state spilled the states of both
+// recursions to the stack around every step, on a Cortex-A53 a third of the
+// single-frame decoder's speed; four frames hold a step's sixteen metrics in
+// sixteen registers.
+#if defined(SIG_TURBO_LANE_GROUP)
+inline constexpr std::size_t TURBO_LANE_GROUP = SIG_TURBO_LANE_GROUP;
+#else
+inline constexpr std::size_t TURBO_LANE_GROUP = 0;
+#endif
+
+template <std::size_t Batch>
+SIG_ALWAYS_INLINE auto turbo_lte_siso_batch_width(
+    const float* sys,
+    const float* apriori,
+    const float* par,
+    const float* tail6,
+    std::size_t k,
+    float ext_scale,
+    bool exact_log_map,
+    float* alpha_scratch,
+    float* ext_out,
+    float* app_out) noexcept -> void
+{
+  constexpr std::size_t G = (TURBO_LANE_GROUP != 0 && TURBO_LANE_GROUP < Batch) ? TURBO_LANE_GROUP : Batch;
+  static_assert(Batch % G == 0, "the lane group must divide the batch");
+  for (std::size_t g = 0; g < Batch; g += G)
+  {
+    float* alpha = alpha_scratch + (g / G) * (k + 1) * TURBO_STATES * G;
+    if (exact_log_map)
+    {
+      turbo_lte_siso_batch_linear<G, Batch>(
+          sys + g, apriori + g, par + g, tail6 + g, k, ext_scale, alpha, ext_out + g, app_out + g);
+    }
+    else
+    {
+      turbo_lte_siso_batch_impl<false, G, Batch>(
+          sys + g, apriori + g, par + g, tail6 + g, k, ext_scale, alpha, ext_out + g, app_out + g);
+    }
   }
 }
 
@@ -585,25 +723,12 @@ inline auto turbo_lte_siso_batch_generic(
   // than they save. Only the widths the decoders actually use are instantiated.
   if (batch == 8)
   {
-    if (exact_log_map)
-    {
-      turbo_lte_siso_batch_linear<8>(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
-    }
-    else
-    {
-      turbo_lte_siso_batch_impl<false, 8>(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
-    }
+    turbo_lte_siso_batch_width<8>(sys, apriori, par, tail6, k, ext_scale, exact_log_map, alpha_scratch, ext_out, app_out);
   }
   else if (batch == 16)
   {
-    if (exact_log_map)
-    {
-      turbo_lte_siso_batch_linear<16>(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
-    }
-    else
-    {
-      turbo_lte_siso_batch_impl<false, 16>(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
-    }
+    turbo_lte_siso_batch_width<16>(
+        sys, apriori, par, tail6, k, ext_scale, exact_log_map, alpha_scratch, ext_out, app_out);
   }
 }
 

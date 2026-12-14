@@ -6,6 +6,8 @@
 #include "simd/fft_small_simd.hpp"
 #include "simd/fft_direct_simd.hpp"
 #include "simd/fft_twopass_simd.hpp"
+#define SIG_TURBO_LANE_GROUP 4 // see turbo_lte_siso_batch_width
+#define SIG_TURBO_NEON_MAX 1   // see turbo_lanes_max
 #include "simd/turbo_batch_kernels.hpp"
 #include "simd/turbo_batch_i16_kernels.hpp"
 
