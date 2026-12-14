@@ -332,6 +332,16 @@ is a compile error at the old call site, not a silent change of meaning.
     window energy as a running sum. It reports the same detections as calling
     `step()` on every sample, with scores equal to rounding, and leaves the
     same state. A53, 63-sample preamble: 2.7 to 15.5 MS/s; x86 5.8x.
+- A faster CMA equalizer for float, up to 32 taps on ARM and at any length
+  elsewhere. Each output is computed from weights one update old plus a
+  correction from the input alone, so the weight update no longer sits
+  between one sample and the next. The taps run four to a vector, real and
+  imaginary parts apart, with the weights in registers for a block of 64
+  samples. `step()` and `process()` agree bit for bit for any chunking, also
+  with FMA contraction on. Outputs differ from 0.2.0's by float rounding;
+  a test follows the update written out tap by tap in double. 11 taps:
+  Cortex-A53 1.95x, x86 1.75x; 3 to 21 taps 1.6-1.9x on the A53. Longer
+  equalizers on ARM keep the previous code, which was faster there.
 - A faster per-sample AGC, QAM soft demapper and element-wise kernels:
   - `agc_t` with a gain update every sample (the default) measures the
     output level as the input's log2 power plus the log2 gain it holds, so

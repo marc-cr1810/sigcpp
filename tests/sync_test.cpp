@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "alloc_guard.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <limits>
+#include <span>
 #include <bit>
 #include <cmath>
 #include <random>
@@ -589,6 +592,122 @@ TEST_CASE("AGC block gain gives the same output for every chunking", "[sync][agc
     }
     INFO("chunk " << chunk);
     REQUIRE(got == want);
+  }
+}
+
+// The CMA equalizer runs its float taps two to a vector, in a block. Against
+// the update written out tap by tap in double, for tap counts on both sides
+// of the in-register limit, odd and even (the odd ones end on a padded lane).
+TEST_CASE("CMA equalizer follows the tap-by-tap CMA update", "[sync][equalizer][cma]")
+{
+  using cx = std::complex<float>;
+  using cxd = std::complex<double>;
+  for (const std::size_t taps : {1U, 2U, 3U, 5U, 11U, 16U, 17U, 25U, 40U})
+  {
+    CAPTURE(taps);
+    std::mt19937 rng(static_cast<unsigned>(taps));
+    std::normal_distribution<float> g(0.0F, 0.7F);
+    constexpr std::size_t N = 3000;
+    std::vector<cx> in(N);
+    for (auto& v : in)
+    {
+      v = {g(rng), g(rng)};
+    }
+    const float mu = 0.01F;
+    cma_equalizer_t<float> cma(taps, mu, 1.0F);
+    std::vector<cx> out(N);
+    REQUIRE(cma.process(in, out) == N);
+
+    std::vector<cxd> h(taps), win(taps);
+    h[taps / 2] = 1.0;
+    double max_err = 0.0;
+    for (std::size_t k = 0; k < N; ++k)
+    {
+      for (std::size_t i = 0; i + 1 < taps; ++i)
+      {
+        win[i] = win[i + 1];
+      }
+      win[taps - 1] = cxd(in[k]);
+      cxd y{};
+      double e = 0.0;
+      for (std::size_t i = 0; i < taps; ++i)
+      {
+        y += win[i] * h[i];
+        e += std::norm(win[i]);
+      }
+      const double dev = std::clamp(1.0 - std::norm(y), -4.0, 4.0);
+      const cxd st = (mu * dev / (1e-3 + e)) * y;
+      for (std::size_t i = 0; i < taps; ++i)
+      {
+        h[i] += st * std::conj(win[i]);
+      }
+      max_err = std::max(max_err, std::abs(cxd(out[k]) - y));
+    }
+    CHECK(max_err < 1e-4);
+    const auto w = cma.weights();
+    REQUIRE(w.size() == taps);
+    for (std::size_t i = 0; i < taps; ++i)
+    {
+      CHECK(std::abs(cxd(w[i]) - h[i]) < 1e-4);
+    }
+  }
+}
+
+TEST_CASE("CMA equalizer process() equals step() bit for bit, for every chunking", "[sync][equalizer][cma][chunking]")
+{
+  using cx = std::complex<float>;
+  for (const std::size_t taps : {1U, 4U, 11U, 16U, 25U})
+  {
+    CAPTURE(taps);
+    std::mt19937 rng(9);
+    std::normal_distribution<float> g(0.0F, 1.0F);
+    constexpr std::size_t N = 1500;
+    std::vector<cx> in(N);
+    for (auto& v : in)
+    {
+      v = {g(rng), g(rng)};
+    }
+    // Specials partway through: the equalizer may go non-finite from here,
+    // but step() and process() must do so identically.
+    in[700] = {std::numeric_limits<float>::infinity(), 0.0F};
+    in[1200] = {std::numeric_limits<float>::quiet_NaN(), 1.0F};
+
+    cma_equalizer_t<float> ref(taps, 0.02F, 1.0F);
+    std::vector<cx> expect(N);
+    for (std::size_t k = 0; k < N; ++k)
+    {
+      expect[k] = ref.step(in[k]);
+    }
+    for (const std::size_t chunk : {1U, 3U, 63U, 64U, 65U, 1000U, 1500U})
+    {
+      CAPTURE(chunk);
+      cma_equalizer_t<float> eq(taps, 0.02F, 1.0F);
+      std::vector<cx> out(N);
+      for (std::size_t k = 0; k < N; k += chunk)
+      {
+        const std::size_t c = std::min(chunk, N - k);
+        REQUIRE(eq.process(std::span<const cx>(in).subspan(k, c), std::span<cx>(out).subspan(k, c)) == c);
+      }
+      // Bit for bit, except that a NaN may come out with another sign or
+      // payload: which operand's NaN an operation passes on depends on the
+      // operand order the compiler picked, which can differ between a
+      // vectorized loop and its scalar tail.
+      const auto same = [](float x, float y) { return std::bit_cast<std::uint32_t>(x) == std::bit_cast<std::uint32_t>(y) || (std::isnan(x) && std::isnan(y)); };
+      std::size_t differ = 0;
+      for (std::size_t k = 0; k < N; ++k)
+      {
+        differ += (same(out[k].real(), expect[k].real()) && same(out[k].imag(), expect[k].imag())) ? 0U : 1U;
+      }
+      CHECK(differ == 0);
+      const auto a = eq.weights();
+      const auto b = ref.weights();
+      std::size_t wdiffer = 0;
+      for (std::size_t i = 0; i < taps; ++i)
+      {
+        wdiffer += (same(a[i].real(), b[i].real()) && same(a[i].imag(), b[i].imag())) ? 0U : 1U;
+      }
+      CHECK(wdiffer == 0);
+    }
   }
 }
 
