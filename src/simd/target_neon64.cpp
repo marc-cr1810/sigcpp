@@ -29,6 +29,10 @@ namespace
 // ARM64 NEON has native two-stream deinterleave/interleave loads and stores
 // (vld2q_f32 / vst2q_f32), so complex arithmetic operates directly on planar
 // I and Q register pairs with zero shuffle instructions.
+//
+// These element-wise loops do two vectors a pass: on the in-order Cortex-A53
+// one vector's loads, arithmetic and store form a dependent chain, and a
+// second independent one fills its stalls.
 auto neon64_complex_mul_cf32(
     const std::complex<float>* a,
     const std::complex<float>* b,
@@ -39,6 +43,21 @@ auto neon64_complex_mul_cf32(
   const auto* pb = reinterpret_cast<const float*>(b);
   auto* po = reinterpret_cast<float*>(out);
   std::size_t k = 0;
+  for (; k + 8 <= n; k += 8)
+  {
+    const float32x4x2_t va = vld2q_f32(pa + 2 * k);
+    const float32x4x2_t vb = vld2q_f32(pb + 2 * k);
+    const float32x4x2_t wa = vld2q_f32(pa + 2 * k + 8);
+    const float32x4x2_t wb = vld2q_f32(pb + 2 * k + 8);
+    float32x4x2_t vo;
+    float32x4x2_t wo;
+    vo.val[0] = vfmsq_f32(vmulq_f32(va.val[0], vb.val[0]), va.val[1], vb.val[1]);
+    wo.val[0] = vfmsq_f32(vmulq_f32(wa.val[0], wb.val[0]), wa.val[1], wb.val[1]);
+    vo.val[1] = vfmaq_f32(vmulq_f32(va.val[0], vb.val[1]), va.val[1], vb.val[0]);
+    wo.val[1] = vfmaq_f32(vmulq_f32(wa.val[0], wb.val[1]), wa.val[1], wb.val[0]);
+    vst2q_f32(po + 2 * k, vo);
+    vst2q_f32(po + 2 * k + 8, wo);
+  }
   for (; k + 4 <= n; k += 4)
   {
     const float32x4x2_t va = vld2q_f32(pa + 2 * k);
@@ -61,6 +80,21 @@ auto neon64_complex_conj_mul_cf32(
   const auto* pb = reinterpret_cast<const float*>(b);
   auto* po = reinterpret_cast<float*>(out);
   std::size_t k = 0;
+  for (; k + 8 <= n; k += 8)
+  {
+    const float32x4x2_t va = vld2q_f32(pa + 2 * k);
+    const float32x4x2_t vb = vld2q_f32(pb + 2 * k);
+    const float32x4x2_t wa = vld2q_f32(pa + 2 * k + 8);
+    const float32x4x2_t wb = vld2q_f32(pb + 2 * k + 8);
+    float32x4x2_t vo;
+    float32x4x2_t wo;
+    vo.val[0] = vfmaq_f32(vmulq_f32(va.val[0], vb.val[0]), va.val[1], vb.val[1]);
+    wo.val[0] = vfmaq_f32(vmulq_f32(wa.val[0], wb.val[0]), wa.val[1], wb.val[1]);
+    vo.val[1] = vfmsq_f32(vmulq_f32(va.val[1], vb.val[0]), va.val[0], vb.val[1]);
+    wo.val[1] = vfmsq_f32(vmulq_f32(wa.val[1], wb.val[0]), wa.val[0], wb.val[1]);
+    vst2q_f32(po + 2 * k, vo);
+    vst2q_f32(po + 2 * k + 8, wo);
+  }
   for (; k + 4 <= n; k += 4)
   {
     const float32x4x2_t va = vld2q_f32(pa + 2 * k);
@@ -80,6 +114,13 @@ auto neon64_complex_mag_sq_cf32(
 {
   const auto* pin = reinterpret_cast<const float*>(in);
   std::size_t k = 0;
+  for (; k + 8 <= n; k += 8)
+  {
+    const float32x4x2_t v = vld2q_f32(pin + 2 * k);
+    const float32x4x2_t w = vld2q_f32(pin + 2 * k + 8);
+    vst1q_f32(out + k, vfmaq_f32(vmulq_f32(v.val[0], v.val[0]), v.val[1], v.val[1]));
+    vst1q_f32(out + k + 4, vfmaq_f32(vmulq_f32(w.val[0], w.val[0]), w.val[1], w.val[1]));
+  }
   for (; k + 4 <= n; k += 4)
   {
     const float32x4x2_t v = vld2q_f32(pin + 2 * k);
@@ -100,6 +141,13 @@ auto neon64_complex_scale_cf32(
   const auto* pin = reinterpret_cast<const float*>(in);
   auto* po = reinterpret_cast<float*>(out);
   std::size_t k = 0;
+  for (; k + 4 <= n; k += 4)
+  {
+    const float32x4_t v = vld1q_f32(pin + 2 * k);
+    const float32x4_t w = vld1q_f32(pin + 2 * k + 4);
+    vst1q_f32(po + 2 * k, vmulq_n_f32(v, gain));
+    vst1q_f32(po + 2 * k + 4, vmulq_n_f32(w, gain));
+  }
   for (; k + 2 <= n; k += 2)
   {
     vst1q_f32(po + 2 * k, vmulq_n_f32(vld1q_f32(pin + 2 * k), gain));
@@ -119,6 +167,19 @@ auto neon64_apply_window_cf32(
   const auto* pin = reinterpret_cast<const float*>(in);
   auto* po = reinterpret_cast<float*>(out);
   std::size_t k = 0;
+  for (; k + 8 <= n; k += 8)
+  {
+    const float32x4_t w0 = vld1q_f32(win + k);
+    const float32x4_t w1 = vld1q_f32(win + k + 4);
+    float32x4x2_t v = vld2q_f32(pin + 2 * k);
+    float32x4x2_t u = vld2q_f32(pin + 2 * k + 8);
+    v.val[0] = vmulq_f32(v.val[0], w0);
+    u.val[0] = vmulq_f32(u.val[0], w1);
+    v.val[1] = vmulq_f32(v.val[1], w0);
+    u.val[1] = vmulq_f32(u.val[1], w1);
+    vst2q_f32(po + 2 * k, v);
+    vst2q_f32(po + 2 * k + 8, u);
+  }
   for (; k + 4 <= n; k += 4)
   {
     const float32x4_t w = vld1q_f32(win + k);
@@ -183,7 +244,22 @@ auto neon64_dot_cf32_f32(
   const auto* piq = reinterpret_cast<const float*>(iq);
   float32x4_t acc_re = vdupq_n_f32(0.0f);
   float32x4_t acc_im = vdupq_n_f32(0.0f);
+  float32x4_t acc_re1 = vdupq_n_f32(0.0f);
+  float32x4_t acc_im1 = vdupq_n_f32(0.0f);
   std::size_t k = 0;
+  for (; k + 8 <= n; k += 8)
+  {
+    const float32x4x2_t v = vld2q_f32(piq + 2 * k);
+    const float32x4x2_t u = vld2q_f32(piq + 2 * k + 8);
+    const float32x4_t h = vld1q_f32(taps + k);
+    const float32x4_t g = vld1q_f32(taps + k + 4);
+    acc_re = vfmaq_f32(acc_re, v.val[0], h);
+    acc_re1 = vfmaq_f32(acc_re1, u.val[0], g);
+    acc_im = vfmaq_f32(acc_im, v.val[1], h);
+    acc_im1 = vfmaq_f32(acc_im1, u.val[1], g);
+  }
+  acc_re = vaddq_f32(acc_re, acc_re1);
+  acc_im = vaddq_f32(acc_im, acc_im1);
   for (; k + 4 <= n; k += 4)
   {
     const float32x4x2_t v = vld2q_f32(piq + 2 * k);
@@ -211,6 +287,21 @@ auto neon64_dot_cf32(
   float32x4_t acc_re = vdupq_n_f32(0.0f);
   float32x4_t acc_im = vdupq_n_f32(0.0f);
   std::size_t k = 0;
+  float32x4_t acc_re1 = vdupq_n_f32(0.0f);
+  float32x4_t acc_im1 = vdupq_n_f32(0.0f);
+  for (; k + 8 <= n; k += 8)
+  {
+    const float32x4x2_t ua = vld2q_f32(pa + 2 * k + 8);
+    const float32x4x2_t ub = vld2q_f32(pb + 2 * k + 8);
+    const float32x4x2_t va = vld2q_f32(pa + 2 * k);
+    const float32x4x2_t vb = vld2q_f32(pb + 2 * k);
+    acc_re = vfmsq_f32(vfmaq_f32(acc_re, va.val[0], vb.val[0]), va.val[1], vb.val[1]);
+    acc_im = vfmaq_f32(vfmaq_f32(acc_im, va.val[0], vb.val[1]), va.val[1], vb.val[0]);
+    acc_re1 = vfmsq_f32(vfmaq_f32(acc_re1, ua.val[0], ub.val[0]), ua.val[1], ub.val[1]);
+    acc_im1 = vfmaq_f32(vfmaq_f32(acc_im1, ua.val[0], ub.val[1]), ua.val[1], ub.val[0]);
+  }
+  acc_re = vaddq_f32(acc_re, acc_re1);
+  acc_im = vaddq_f32(acc_im, acc_im1);
   for (; k + 4 <= n; k += 4)
   {
     const float32x4x2_t va = vld2q_f32(pa + 2 * k);
@@ -242,6 +333,21 @@ auto neon64_dot_conj_cf32(
   float32x4_t acc_re = vdupq_n_f32(0.0f);
   float32x4_t acc_im = vdupq_n_f32(0.0f);
   std::size_t k = 0;
+  float32x4_t acc_re1 = vdupq_n_f32(0.0f);
+  float32x4_t acc_im1 = vdupq_n_f32(0.0f);
+  for (; k + 8 <= n; k += 8)
+  {
+    const float32x4x2_t ua = vld2q_f32(pa + 2 * k + 8);
+    const float32x4x2_t ub = vld2q_f32(pb + 2 * k + 8);
+    const float32x4x2_t va = vld2q_f32(pa + 2 * k);
+    const float32x4x2_t vb = vld2q_f32(pb + 2 * k);
+    acc_re = vfmaq_f32(vfmaq_f32(acc_re, va.val[0], vb.val[0]), va.val[1], vb.val[1]);
+    acc_im = vfmsq_f32(vfmaq_f32(acc_im, va.val[1], vb.val[0]), va.val[0], vb.val[1]);
+    acc_re1 = vfmaq_f32(vfmaq_f32(acc_re1, ua.val[0], ub.val[0]), ua.val[1], ub.val[1]);
+    acc_im1 = vfmsq_f32(vfmaq_f32(acc_im1, ua.val[1], ub.val[0]), ua.val[0], ub.val[1]);
+  }
+  acc_re = vaddq_f32(acc_re, acc_re1);
+  acc_im = vaddq_f32(acc_im, acc_im1);
   for (; k + 4 <= n; k += 4)
   {
     const float32x4x2_t va = vld2q_f32(pa + 2 * k);

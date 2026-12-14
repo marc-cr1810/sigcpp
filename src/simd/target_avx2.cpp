@@ -1024,6 +1024,151 @@ auto avx2_fir_block_f32(
   fir_block_f32_generic(in, taps, n_taps, count, in_stride, out_stride, out);
 }
 
+// Resampler outputs two at a time, as on NEON: the generic loop compiles to
+// one output at a time with a reduction through the stack, about 20 cycles a
+// 16-tap output here. Two outputs with two accumulators each keep four
+// independent FMA chains in flight, and both reductions finish in registers.
+// The banks are the duplicated ones ([h0, h0, h1, h1, ...]), so even lanes sum
+// the real part and odd lanes the imaginary; interpolated taps are h + f * d.
+template <bool Interpolated>
+SIG_ALWAYS_INLINE auto avx2_resamp_taps(const float* h, const float* d, __m256 f, std::size_t i) noexcept -> __m256
+{
+  if constexpr (Interpolated)
+  {
+    return _mm256_fmadd_ps(_mm256_loadu_ps(d + i), f, _mm256_loadu_ps(h + i));
+  }
+  else
+  {
+    (void)d;
+    (void)f;
+    return _mm256_loadu_ps(h + i);
+  }
+}
+
+template <bool Interpolated>
+SIG_ALWAYS_INLINE auto avx2_resamp_taps4(const float* h, const float* d, __m128 f, std::size_t i) noexcept -> __m128
+{
+  if constexpr (Interpolated)
+  {
+    return _mm_fmadd_ps(_mm_loadu_ps(d + i), f, _mm_loadu_ps(h + i));
+  }
+  else
+  {
+    (void)d;
+    (void)f;
+    return _mm_loadu_ps(h + i);
+  }
+}
+
+// [re, im, re, im] partial sums down to (re, im) in the low two lanes.
+SIG_ALWAYS_INLINE auto avx2_resamp_reduce(__m256 a0, __m256 a1, __m128 t) noexcept -> __m128
+{
+  const __m256 a = _mm256_add_ps(a0, a1);
+  __m128 r = _mm_add_ps(_mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1)), t);
+  return _mm_add_ps(r, _mm_movehl_ps(r, r));
+}
+
+template <bool Interpolated>
+auto avx2_resamp_arb_block_impl(
+    const std::complex<float>* __restrict in,
+    const float* __restrict bank_dup,
+    const float* __restrict diff_dup,
+    const uint32_t* __restrict pos,
+    const uint32_t* __restrict arm,
+    const float* __restrict frac,
+    std::size_t count,
+    std::size_t taps,
+    std::complex<float>* __restrict out) noexcept -> void
+{
+  const std::size_t n2 = 2 * taps;
+  const std::size_t n16 = n2 - (n2 % 16);
+  const std::size_t n8 = n2 - (n2 % 8);
+  const std::size_t n4 = n2 - (n2 % 4);
+  float* const of = reinterpret_cast<float*>(out);
+  const auto window = [&](std::size_t j) noexcept { return reinterpret_cast<const float*>(in + pos[j]); };
+  const auto bank = [&](const float* b, std::size_t j) noexcept { return b + static_cast<std::size_t>(arm[j]) * n2; };
+  const auto blend = [&](std::size_t j) noexcept { return Interpolated ? frac[j] : 0.0f; };
+
+  // One output's remainder after the 16-float steps: an 8-float step into a0,
+  // the 4- and 2-float tails into t.
+  const auto one = [&] SIG_ALWAYS_INLINE_LAMBDA(const float* w, const float* h, const float* d, float fs, __m256& a0, __m128& t, std::size_t i) noexcept
+  {
+    const __m256 f = _mm256_set1_ps(fs);
+    if (i < n8)
+    {
+      a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i), avx2_resamp_taps<Interpolated>(h, d, f, i), a0);
+      i += 8;
+    }
+    if (i < n4)
+    {
+      t = _mm_fmadd_ps(_mm_loadu_ps(w + i), avx2_resamp_taps4<Interpolated>(h, d, _mm256_castps256_ps128(f), i), t);
+      i += 4;
+    }
+    if (i < n2)
+    {
+      const __m128 w2 = _mm_castpd_ps(_mm_load_sd(reinterpret_cast<const double*>(w + i)));
+      const __m128 h2 = _mm_castpd_ps(_mm_load_sd(reinterpret_cast<const double*>(h + i)));
+      __m128 t2 = h2;
+      if constexpr (Interpolated)
+      {
+        const __m128 d2 = _mm_castpd_ps(_mm_load_sd(reinterpret_cast<const double*>(d + i)));
+        t2 = _mm_fmadd_ps(d2, _mm256_castps256_ps128(f), h2);
+      }
+      t = _mm_fmadd_ps(w2, t2, t);
+    }
+  };
+
+  std::size_t j = 0;
+  for (; j + 2 <= count; j += 2)
+  {
+    const float* wa = window(j);
+    const float* wb = window(j + 1);
+    const float* ha = bank(bank_dup, j);
+    const float* hb = bank(bank_dup, j + 1);
+    const float* da = Interpolated ? bank(diff_dup, j) : nullptr;
+    const float* db = Interpolated ? bank(diff_dup, j + 1) : nullptr;
+    const __m256 fa = _mm256_set1_ps(blend(j));
+    const __m256 fb = _mm256_set1_ps(blend(j + 1));
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = a0;
+    __m256 b0 = a0;
+    __m256 b1 = a0;
+    std::size_t i = 0;
+    for (; i < n16; i += 16)
+    {
+      a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wa + i), avx2_resamp_taps<Interpolated>(ha, da, fa, i), a0);
+      b0 = _mm256_fmadd_ps(_mm256_loadu_ps(wb + i), avx2_resamp_taps<Interpolated>(hb, db, fb, i), b0);
+      a1 = _mm256_fmadd_ps(_mm256_loadu_ps(wa + i + 8), avx2_resamp_taps<Interpolated>(ha, da, fa, i + 8), a1);
+      b1 = _mm256_fmadd_ps(_mm256_loadu_ps(wb + i + 8), avx2_resamp_taps<Interpolated>(hb, db, fb, i + 8), b1);
+    }
+    __m128 ta = _mm_setzero_ps();
+    __m128 tb = ta;
+    one(wa, ha, da, blend(j), a0, ta, i);
+    one(wb, hb, db, blend(j + 1), b0, tb, i);
+    const __m128 ra = avx2_resamp_reduce(a0, a1, ta);
+    const __m128 rb = avx2_resamp_reduce(b0, b1, tb);
+    _mm_storeu_ps(of + 2 * j, _mm_movelh_ps(ra, rb));
+  }
+  if (j < count)
+  {
+    const float* wa = window(j);
+    const float* ha = bank(bank_dup, j);
+    const float* da = Interpolated ? bank(diff_dup, j) : nullptr;
+    const __m256 fa = _mm256_set1_ps(blend(j));
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = a0;
+    std::size_t i = 0;
+    for (; i < n16; i += 16)
+    {
+      a0 = _mm256_fmadd_ps(_mm256_loadu_ps(wa + i), avx2_resamp_taps<Interpolated>(ha, da, fa, i), a0);
+      a1 = _mm256_fmadd_ps(_mm256_loadu_ps(wa + i + 8), avx2_resamp_taps<Interpolated>(ha, da, fa, i + 8), a1);
+    }
+    __m128 ta = _mm_setzero_ps();
+    one(wa, ha, da, blend(j), a0, ta, i);
+    _mm_storel_pi(reinterpret_cast<__m64*>(of + 2 * j), avx2_resamp_reduce(a0, a1, ta));
+  }
+}
+
 auto avx2_resamp_arb_block_cf32(
     const std::complex<float>* in,
     const float* bank_rev,
@@ -1036,7 +1181,14 @@ auto avx2_resamp_arb_block_cf32(
     bool interpolated,
     std::complex<float>* out) noexcept -> void
 {
-  resamp_arb_block_generic(in, bank_rev, diff_rev, pos, arm, frac, count, taps, interpolated, out);
+  if (interpolated)
+  {
+    avx2_resamp_arb_block_impl<true>(in, bank_rev, diff_rev, pos, arm, frac, count, taps, out);
+  }
+  else
+  {
+    avx2_resamp_arb_block_impl<false>(in, bank_rev, diff_rev, pos, arm, frac, count, taps, out);
+  }
 }
 
 auto avx2_fm_discriminate_cf32(

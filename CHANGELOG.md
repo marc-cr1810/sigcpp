@@ -332,6 +332,26 @@ is a compile error at the old call site, not a silent change of meaning.
     window energy as a running sum. It reports the same detections as calling
     `step()` on every sample, with scores equal to rounding, and leaves the
     same state. A53, 63-sample preamble: 2.7 to 15.5 MS/s; x86 5.8x.
+- A faster per-sample AGC, QAM soft demapper and element-wise kernels:
+  - `agc_t` with a gain update every sample (the default) measures the
+    output level as the input's log2 power plus the log2 gain it holds, so
+    its loop no longer waits for a multiply, a log2 and an exp2 each sample;
+    the levels and the gains are computed four samples at a time around it.
+    The float AGC's log2 and exp2 are branch-free polynomials (log2 as
+    `fast_log2`, exp2 relative error below 2e-7) shared by `step()` and
+    `process()`, which give the same output bit for bit. Outputs move by
+    float rounding (2.9e-7 of the RMS against 0.2.0's). Cortex-A53 2.2x,
+    x86 4.3x.
+  - QAM max-log soft demapping (`demodulate_llr`, `demodulate_llr8`) works on
+    distances rather than negated metrics, and from 64-QAM up four rails at
+    a time; on x86 the minimum is one `minps`. The LLRs are unchanged bit for
+    bit (a new test holds them to the rail-by-rail definition, with NaN,
+    infinities and huge inputs). 64-QAM: A53 1.75x, x86 2.2x.
+  - NEON element-wise kernels (complex multiply, conjugate multiply, |x|^2,
+    scale, window) do two vectors a pass, and the complex dot products keep
+    two accumulator pairs: 1.13x to 1.6x on the A53 at 1024 points.
+  - An AVX2 kernel for the complex resamplers, two outputs at a time:
+    rational and arbitrary 1.28x.
 - Faster resamplers on NEON and a faster CMA equalizer everywhere:
   - A NEON kernel for the complex polyphase and arbitrary resamplers (NEON
     ran the generic loop), two outputs at a time with fused multiply-adds,

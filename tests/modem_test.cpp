@@ -224,6 +224,96 @@ TEST_CASE("QAM hard demodulation equals slicing each symbol, for every order, le
   check(qam_modem_t<float, 4096>{});
 }
 
+namespace
+{
+// The max-log demapper as it was first written: rail by rail, metric
+// -(d * d) * inv_var, merged with std::max, LLR m0 - m1. The library now
+// computes it differently (costs, minimum, vectors); this is the definition.
+template <std::size_t Order>
+auto max_log_reference(const sig::qam_modem_t<float, Order>& modem, std::complex<float> y, float noise_var) -> std::vector<float>
+{
+  constexpr uint32_t rail_bits = static_cast<uint32_t>(std::countr_zero(Order) / 2);
+  constexpr uint32_t pam_m = 1U << rail_bits;
+  const float inv_var = 1.0f / std::max(noise_var, 1e-12f);
+  std::vector<float> out;
+  for (const float v : {y.real(), y.imag()})
+  {
+    for (uint32_t bit = 0; bit < rail_bits; ++bit)
+    {
+      const uint32_t mask = 1U << (rail_bits - 1 - bit);
+      float m0 = -std::numeric_limits<float>::max();
+      float m1 = -std::numeric_limits<float>::max();
+      for (uint32_t b = 0; b < pam_m; ++b)
+      {
+        const float d = v - modem.modulate_symbol(b).imag(); // Q rail carries level b
+        const float metric = -(d * d) * inv_var;
+        if ((b & mask) == 0U)
+        {
+          m0 = std::max(m0, metric);
+        }
+        else
+        {
+          m1 = std::max(m1, metric);
+        }
+      }
+      out.push_back(m0 - m1);
+    }
+  }
+  return out;
+}
+
+template <std::size_t Order>
+void check_max_log_bits()
+{
+  const sig::qam_modem_t<float, Order> modem;
+  constexpr std::size_t bps = static_cast<std::size_t>(std::countr_zero(Order));
+  std::mt19937 rng(Order);
+  std::uniform_real_distribution<float> u(-1.6f, 1.6f);
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float big = std::numeric_limits<float>::max();
+  std::vector<std::complex<float>> in;
+  for (const float a : {0.0f, -0.0f, inf, -inf, nan, big, -big, 1e19f, -1e19f, 1e-30f})
+  {
+    in.emplace_back(a, u(rng));
+    in.emplace_back(u(rng), a);
+  }
+  while (in.size() < 1000)
+  {
+    in.emplace_back(u(rng), u(rng));
+  }
+  const auto same = [](float a, float b) { return std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b) || (std::isnan(a) && std::isnan(b)); };
+  for (const float noise_var : {0.05f, 1.0f, 0.0f})
+  {
+    for (const std::size_t len : {std::size_t{1}, std::size_t{3}, std::size_t{4}, std::size_t{7}, std::size_t{64}, std::size_t{65}, in.size()})
+    {
+      std::vector<float> llr(len * bps);
+      REQUIRE(modem.demodulate_llr(std::span<const std::complex<float>>(in.data(), len), noise_var, std::span<float>(llr)).value() == len * bps);
+      std::size_t bad = 0;
+      for (std::size_t s = 0; s < len; ++s)
+      {
+        const auto ref = max_log_reference(modem, in[s], noise_var);
+        for (std::size_t k = 0; k < bps; ++k)
+        {
+          bad += same(llr[s * bps + k], ref[k]) ? 0U : 1U;
+        }
+      }
+      INFO("order " << Order << ", noise variance " << noise_var << ", " << len << " symbols");
+      REQUIRE(bad == 0U);
+    }
+  }
+}
+} // namespace
+
+TEST_CASE("QAM max-log LLRs equal the rail-by-rail definition bit for bit", "[modem][llr]")
+{
+  check_max_log_bits<4>();
+  check_max_log_bits<16>();
+  check_max_log_bits<64>();
+  check_max_log_bits<256>();
+  check_max_log_bits<1024>();
+}
+
 TEST_CASE("QPSK and 16-QAM simulated AWGN BER and soft LLR signs match theoretical erfc curves", "[modem][ber][llr]")
 {
   prng_t bit_rng(20261209ULL);

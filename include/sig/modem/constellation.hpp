@@ -17,6 +17,10 @@
 #include "sig/core/math.hpp"
 #include "sig/core/types.hpp"
 
+#if defined(__SSE__) || defined(_M_X64)
+#include <xmmintrin.h> // _mm_min_ps in the QAM max-log demapper
+#endif
+
 namespace sig
 {
 
@@ -705,6 +709,98 @@ private:
   template <bool Exact>
   auto demap_symbols(std::span<const std::complex<T>> rx_symbols, T inv_var, std::span<T> llr_out) const noexcept -> void
   {
+#if SIG_VECTOR_EXT
+    if constexpr (!Exact && std::is_same_v<T, float> && RAIL_BITS >= 3)
+    {
+      // Max-log, four rails at a time (64-QAM and up: GCC vectorizes the
+      // scalar loop below by itself for 16-QAM, not past it). A symbol's LLRs are its I rail's then
+      // its Q rail's, and its parts lie I, Q in memory, so the rails are just
+      // the floats in order. Each lane does what demap_rail_llr does, in its
+      // order, and the selects make its choice (the new cost only when it is
+      // less, so a NaN cost is never taken): the LLRs are bit for bit the
+      // scalar ones.
+      typedef float vf __attribute__((vector_size(16)));
+      const float* const rails = reinterpret_cast<const float*>(rx_symbols.data());
+      const std::size_t num_rails = 2 * rx_symbols.size();
+      float* const out = llr_out.data();
+      // Costs, not metrics, as in demap_rail_llr: no negations.
+      const float top = std::numeric_limits<float>::max();
+      const vf top_v = {top, top, top, top};
+      // The new cost only where it is less. That is exactly minps(c, acc) on
+      // x86 (NaN and signed zeros included), which GCC does not see in the
+      // compare-and-select; elsewhere it is a compare and a bit select.
+      const auto min_of = [](vf acc, vf c) noexcept -> vf
+      {
+#if defined(__SSE__) || defined(_M_X64)
+        return std::bit_cast<vf>(_mm_min_ps(std::bit_cast<__m128>(c), std::bit_cast<__m128>(acc)));
+#else
+        return c < acc ? c : acc;
+#endif
+      };
+      std::size_t r = 0;
+      for (; r + 4 <= num_rails; r += 4)
+      {
+        vf y;
+        std::memcpy(&y, rails + r, sizeof y);
+        std::array<vf, PAM_M> cost;
+        for (uint32_t b = 0; b < PAM_M; ++b)
+        {
+          const vf d = y - m_pam_levels[b];
+          cost[b] = (d * d) * inv_var;
+        }
+        std::array<vf, RAIL_BITS> llr;
+        for (std::size_t bit_idx = 0; bit_idx < RAIL_BITS; ++bit_idx)
+        {
+          const uint32_t mask = 1U << (RAIL_BITS - 1 - bit_idx);
+          vf c0 = top_v;
+          vf c1 = top_v;
+          for (uint32_t b = 0; b < PAM_M; ++b)
+          {
+            if ((b & mask) == 0U)
+            {
+              c0 = min_of(c0, cost[b]);
+            }
+            else
+            {
+              c1 = min_of(c1, cost[b]);
+            }
+          }
+          llr[bit_idx] = c1 - c0;
+        }
+        // Lane l's bits go to out[(r + l) * RAIL_BITS ...]: a transpose. On
+        // x86 shuffles are cheap and it is done in registers for 64-QAM; on
+        // the A53 element stores measured faster than the shuffles.
+        float* const o = out + r * RAIL_BITS;
+#if defined(__x86_64__) || defined(_M_X64)
+        if constexpr (RAIL_BITS == 3)
+        {
+          const vf& a = llr[0];
+          const vf& b = llr[1];
+          const vf& c = llr[2];
+          const vf o0 = __builtin_shufflevector(__builtin_shufflevector(a, b, 0, 4, 1, 5), c, 0, 1, 4, 2); // a0 b0 c0 a1
+          const vf o1 = __builtin_shufflevector(__builtin_shufflevector(b, c, 1, 5, 2, 6), a, 0, 1, 6, 2); // b1 c1 a2 b2
+          const vf o2 = __builtin_shufflevector(c, __builtin_shufflevector(a, b, 3, 7, 3, 7), 2, 4, 5, 3); // c2 a3 b3 c3
+          std::memcpy(o, &o0, sizeof o0);
+          std::memcpy(o + 4, &o1, sizeof o1);
+          std::memcpy(o + 8, &o2, sizeof o2);
+          continue;
+        }
+#endif
+        for (std::size_t bit_idx = 0; bit_idx < RAIL_BITS; ++bit_idx)
+        {
+          for (std::size_t l = 0; l < 4; ++l)
+          {
+            o[l * RAIL_BITS + bit_idx] = llr[bit_idx][l];
+          }
+        }
+      }
+      for (; r < num_rails; ++r)
+      {
+        demap_rail_llr<false>(rails[r], inv_var, llr_out.subspan(r * RAIL_BITS, RAIL_BITS));
+      }
+      return;
+    }
+#endif
     for (std::size_t s = 0; s < rx_symbols.size(); ++s)
     {
       auto sym_llr = llr_out.subspan(s * BITS_PER_SYMBOL, BITS_PER_SYMBOL);
@@ -716,6 +812,37 @@ private:
   template <bool Exact>
   auto demap_rail_llr(T y, T inv_var, std::span<T> out_rail) const noexcept -> void
   {
+    if constexpr (!Exact)
+    {
+      // Max-log on costs: max(-c) is -min(c), and (-a) - (-b) is b - a
+      // exactly, so this is the metric form below without its negations.
+      // "acc < m" there is "c < a" here: the same choice, NaN included.
+      std::array<T, PAM_M> cost{};
+      for (uint32_t b = 0; b < PAM_M; ++b)
+      {
+        const T d = y - m_pam_levels[b];
+        cost[b] = (d * d) * inv_var;
+      }
+      for (std::size_t bit_idx = 0; bit_idx < RAIL_BITS; ++bit_idx)
+      {
+        const uint32_t mask = 1U << (RAIL_BITS - 1 - bit_idx);
+        T c0 = std::numeric_limits<T>::max();
+        T c1 = std::numeric_limits<T>::max();
+        for (uint32_t b = 0; b < PAM_M; ++b)
+        {
+          if ((b & mask) == 0U)
+          {
+            c0 = cost[b] < c0 ? cost[b] : c0;
+          }
+          else
+          {
+            c1 = cost[b] < c1 ? cost[b] : c1;
+          }
+        }
+        out_rail[bit_idx] = c1 - c0;
+      }
+      return;
+    }
     std::array<T, PAM_M> metric{};
     for (uint32_t b = 0; b < PAM_M; ++b)
     {

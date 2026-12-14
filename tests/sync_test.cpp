@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "alloc_guard.hpp"
 
+#include <limits>
+#include <bit>
 #include <cmath>
 #include <random>
 #include <vector>
@@ -587,6 +589,64 @@ TEST_CASE("AGC block gain gives the same output for every chunking", "[sync][agc
     }
     INFO("chunk " << chunk);
     REQUIRE(got == want);
+  }
+}
+
+TEST_CASE("Per-sample AGC process() equals step() bit for bit, for every chunking and input", "[sync][agc][chunking]")
+{
+  constexpr std::size_t N = 3000;
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  std::mt19937 rng(7);
+  std::normal_distribution<float> g(0.0f, 1.0f);
+  std::vector<std::complex<float>> x(N);
+  for (std::size_t i = 0; i < N; ++i)
+  {
+    // Level steps from -100 dB to +40 dB, silence, and a few special values.
+    const float a = i < 600 ? 1e-5f : i < 1200 ? 100.0f : i < 1300 ? 0.0f : i < 2000 ? 0.3f : 1e-12f;
+    x[i] = a * std::complex<float>(g(rng), g(rng));
+  }
+  for (const std::size_t i : {std::size_t{5}, std::size_t{701}, std::size_t{1500}, std::size_t{2500}})
+  {
+    x[i] = {nan, 0.0f};
+    x[i + 1] = {0.0f, inf};
+    x[i + 2] = {-0.0f, -0.0f};
+    x[i + 3] = {3e38f, 3e38f};
+    x[i + 4] = {1e-40f, 0.0f};
+  }
+
+  for (const float max_gain : {10000.0f, 1e30f})
+  {
+    agc_t<std::complex<float>> ref(1.0f, 0.02f, max_gain);
+    std::vector<std::complex<float>> want(N);
+    std::vector<float> want_gain(N);
+    for (std::size_t i = 0; i < N; ++i)
+    {
+      want[i] = ref.step(x[i]);
+      want_gain[i] = ref.gain();
+    }
+    for (const std::size_t chunk : {std::size_t{1}, std::size_t{3}, std::size_t{4}, std::size_t{63}, std::size_t{64}, std::size_t{65}, std::size_t{1000}, N})
+    {
+      agc_t<std::complex<float>> a(1.0f, 0.02f, max_gain);
+      std::vector<std::complex<float>> got(N);
+      std::size_t gain_mismatch = 0;
+      for (std::size_t k = 0; k < N; k += chunk)
+      {
+        const std::size_t len = std::min(chunk, N - k);
+        REQUIRE(a.process(std::span(x).subspan(k, len), std::span(got).subspan(k, len)) == len);
+        gain_mismatch += std::bit_cast<uint32_t>(a.gain()) == std::bit_cast<uint32_t>(want_gain[k + len - 1]) ? 0U : 1U;
+      }
+      std::size_t bad = 0;
+      for (std::size_t i = 0; i < N; ++i)
+      {
+        const auto bits = [](std::complex<float> v) { return std::pair{std::bit_cast<uint32_t>(v.real()), std::bit_cast<uint32_t>(v.imag())}; };
+        bad += bits(got[i]) == bits(want[i]) ? 0U : 1U;
+      }
+      INFO("max gain " << max_gain << ", chunk " << chunk);
+      REQUIRE(bad == 0U);
+      REQUIRE(gain_mismatch == 0U);
+      REQUIRE(a.rssi_db() == ref.rssi_db());
+    }
   }
 }
 
