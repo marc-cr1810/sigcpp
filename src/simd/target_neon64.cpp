@@ -11,6 +11,11 @@
 
 #include <arm_neon.h>
 
+#include <cstring>
+#if defined(__linux__)
+#include <sys/auxv.h>
+#endif
+
 namespace sig::simd::detail
 {
 
@@ -782,13 +787,112 @@ auto neon64_viterbi_forward_i16(
   return scalar::viterbi_forward_target(trellis, llrs, steps, metrics, scratch, decisions, row_bytes, general, symmetric);
 }
 
+// The CRC32 instructions are optional in ARMv8.0, though every Cortex-A53 we
+// target has them. Built for them whatever -mcpu says, and used only when the
+// kernel reports them.
+[[nodiscard]] auto neon64_has_crc32() noexcept -> bool
+{
+#if defined(__ARM_FEATURE_CRC32)
+  return true;
+#elif defined(__linux__)
+  static const bool has = (getauxval(AT_HWCAP) & (1UL << 7)) != 0; // HWCAP_CRC32
+  return has;
+#else
+  return false;
+#endif
+}
+
+template <bool Castagnoli>
+__attribute__((target("+crc"))) SIG_ALWAYS_INLINE auto neon64_crc32_word(uint32_t c, uint64_t v) noexcept -> uint32_t
+{
+  if constexpr (Castagnoli)
+  {
+    return __builtin_aarch64_crc32cx(c, v);
+  }
+  else
+  {
+    return __builtin_aarch64_crc32x(c, v);
+  }
+}
+
+template <bool Castagnoli>
+__attribute__((target("+crc"))) SIG_ALWAYS_INLINE auto neon64_crc32_byte(uint32_t c, uint8_t v) noexcept -> uint32_t
+{
+  if constexpr (Castagnoli)
+  {
+    return __builtin_aarch64_crc32cb(c, v);
+  }
+  else
+  {
+    return __builtin_aarch64_crc32b(c, v);
+  }
+}
+
+// Three streams of `BLOCK` bytes while at least 3 * BLOCK remain, as on x86:
+// the A53's crc32x has a latency of several cycles and issues every cycle, so
+// one dependency chain leaves most of it idle. Streams two and three start from
+// zero and are folded in with the zero-shift tables.
+template <bool Castagnoli, std::size_t BLOCK>
+__attribute__((target("+crc"))) SIG_ALWAYS_INLINE auto neon64_crc32_three_way(
+    uint32_t& c, const uint8_t*& p, std::size_t& len) noexcept -> void
+{
+  constexpr uint32_t POLY = Castagnoli ? 0x82F63B78U : 0xEDB88320U;
+  constexpr const auto& shift = scalar::CRC32_SHIFT<POLY, BLOCK>;
+  while (len >= 3 * BLOCK)
+  {
+    uint32_t c1 = 0;
+    uint32_t c2 = 0;
+    for (std::size_t i = 0; i < BLOCK; i += 8)
+    {
+      uint64_t v0 = 0;
+      uint64_t v1 = 0;
+      uint64_t v2 = 0;
+      std::memcpy(&v0, p + i, 8);
+      std::memcpy(&v1, p + BLOCK + i, 8);
+      std::memcpy(&v2, p + 2 * BLOCK + i, 8);
+      c = neon64_crc32_word<Castagnoli>(c, v0);
+      c1 = neon64_crc32_word<Castagnoli>(c1, v1);
+      c2 = neon64_crc32_word<Castagnoli>(c2, v2);
+    }
+    c = shift(shift(c) ^ c1) ^ c2;
+    p += 3 * BLOCK;
+    len -= 3 * BLOCK;
+  }
+}
+
+template <bool Castagnoli>
+__attribute__((target("+crc"))) auto neon64_crc32_hw(uint32_t c, const uint8_t* p, std::size_t len) noexcept -> uint32_t
+{
+  neon64_crc32_three_way<Castagnoli, 1024>(c, p, len);
+  neon64_crc32_three_way<Castagnoli, 128>(c, p, len);
+  for (; len >= 8; p += 8, len -= 8)
+  {
+    uint64_t v = 0;
+    std::memcpy(&v, p, 8);
+    c = neon64_crc32_word<Castagnoli>(c, v);
+  }
+  for (; len > 0; ++p, --len)
+  {
+    c = neon64_crc32_byte<Castagnoli>(c, *p);
+  }
+  return c;
+}
+
 auto neon64_crc32_ieee(uint32_t state, const uint8_t* data, std::size_t len) noexcept -> uint32_t
 {
+  if (neon64_has_crc32())
+  {
+    return neon64_crc32_hw<false>(state, data, len);
+  }
   return scalar::crc32_ref_scalar<0xEDB88320U>(state, data, len);
 }
 
 auto neon64_crc32c(uint32_t state, const uint8_t* data, std::size_t len) noexcept -> uint32_t
 {
+  if (neon64_has_crc32())
+  {
+    return neon64_crc32_hw<true>(state, data, len);
+  }
   return scalar::crc32_ref_scalar<0x82F63B78U>(state, data, len);
 }
 
@@ -848,6 +952,116 @@ auto neon64_ldpc_qc_layer_f32(
   scalar::ldpc_qc_layer_tail(post_rot, c2v_base, deg, z, k, norm_factor, offset_beta);
 }
 
+// Single-frame max-log BCJR on NEON: the eight states in two registers.
+//
+// AVX2 holds the states in one register and permutes it twice a step; NEON has
+// no cheap eight-lane permute (a two-register TBL), so the states are kept in
+// orders where one step needs only a zip or unzip of the two registers.
+// Searched over every split of the trellis into two lane orders:
+//
+//   alpha, even/odd: X = states (0, 2, 4, 6), Y = (1, 3, 5, 7). Each lane of
+//     X and Y holds both predecessors of state j (and of j + 4), so a step
+//     yields states 0-3 and 4-7 lane by lane, and uzp1 / uzp2 of those give
+//     the even/odd layout back.
+//   beta, natural: U = (0, 1, 2, 3), V = (4, 5, 6, 7). A step yields the even
+//     and odd states lane by lane -- the layout alpha is stored in, so the
+//     app sums pair up lane for lane -- and zip1 / zip2 restore U and V.
+//
+// Which register holds the input-0 branch alternates by lane; that becomes a
+// fixed sign pattern on the branch metric (forward) or a fixed select
+// (backward). The branch metrics are the scalar kernel's own hs + hp and
+// hs - hp, so every sum matches it; max is exact whatever the order.
+// alpha_scratch holds the even/odd layout, which only this kernel reads.
+auto neon64_turbo_siso_maxlog_f32(
+    const float* sys,
+    const float* apriori,
+    const float* par,
+    const float* tail6,
+    std::size_t k,
+    float ext_scale,
+    float* alpha_scratch,
+    float* ext_out,
+    float* app_out) noexcept -> void
+{
+  constexpr float NEG_INF = -1.0e9f;
+  // Lanes 1 and 3 negated: (a, -b, b, -a) from (a, b, b, a).
+  const uint32x4_t odd_sign = {0U, 0x80000000U, 0U, 0x80000000U};
+  // Backward: lanes where U, not V, holds the even state's input-0 successor.
+  const uint32x4_t u_first = {~0U, 0U, ~0U, 0U};
+
+  // (a, b, b, a) with a = hs + hp and b = hs - hp, rounded as the scalar does.
+  const auto branch = [](float hs, float hp) noexcept -> float32x4_t
+  {
+    const float32x2_t ab = {hs + hp, hs - hp};
+    return vcombine_f32(ab, vrev64_f32(ab));
+  };
+
+  float32x4_t x = {0.0f, NEG_INF, NEG_INF, NEG_INF};
+  float32x4_t y = vdupq_n_f32(NEG_INF);
+  vst1q_f32(alpha_scratch, x);
+  vst1q_f32(alpha_scratch + 4, y);
+
+  for (std::size_t i = 0; i < k; ++i)
+  {
+    const float hs = 0.5f * (sys[i] + apriori[i]);
+    const float hp = 0.5f * par[i];
+    // State j's branch metric, signed for the register its input-0
+    // predecessor is in: + where that is X, - where it is Y.
+    const float32x4_t g = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(branch(hs, hp)), odd_sign));
+    const float32x4_t lo = vmaxq_f32(vaddq_f32(x, g), vsubq_f32(y, g)); // states 0-3
+    const float32x4_t hi = vmaxq_f32(vsubq_f32(x, g), vaddq_f32(y, g)); // states 4-7
+    const float32x4_t norm = vdupq_laneq_f32(lo, 0);
+    x = vsubq_f32(vuzp1q_f32(lo, hi), norm);
+    y = vsubq_f32(vuzp2q_f32(lo, hi), norm);
+    vst1q_f32(alpha_scratch + (i + 1) * 8, x);
+    vst1q_f32(alpha_scratch + (i + 1) * 8 + 4, y);
+  }
+
+  float32x4_t u = {0.0f, NEG_INF, NEG_INF, NEG_INF};
+  float32x4_t v = vdupq_n_f32(NEG_INF);
+  // One backward step: the even and odd states' candidates from U and V.
+  const auto candidates = [&](float hs, float hp, float32x4_t& b0e, float32x4_t& b1e, float32x4_t& b0o,
+                              float32x4_t& b1o) noexcept
+  {
+    const float32x4_t g = branch(hs, hp);
+    const float32x4_t p = vbslq_f32(u_first, u, v);
+    const float32x4_t q = vbslq_f32(u_first, v, u);
+    b0e = vaddq_f32(p, g);
+    b1e = vsubq_f32(q, g);
+    b0o = vaddq_f32(q, g);
+    b1o = vsubq_f32(p, g);
+  };
+  const auto advance = [&](float32x4_t ne, float32x4_t no) noexcept
+  {
+    const float32x4_t norm = vdupq_laneq_f32(ne, 0);
+    u = vsubq_f32(vzip1q_f32(ne, no), norm);
+    v = vsubq_f32(vzip2q_f32(ne, no), norm);
+  };
+
+  for (int t = 2; t >= 0; --t)
+  {
+    float32x4_t b0e, b1e, b0o, b1o;
+    candidates(0.5f * tail6[2 * t], 0.5f * tail6[2 * t + 1], b0e, b1e, b0o, b1o);
+    advance(vmaxq_f32(b0e, b1e), vmaxq_f32(b0o, b1o));
+  }
+
+  for (std::size_t ii = k; ii > 0; --ii)
+  {
+    const std::size_t i = ii - 1;
+    const float l_in = sys[i] + apriori[i];
+    float32x4_t b0e, b1e, b0o, b1o;
+    candidates(0.5f * l_in, 0.5f * par[i], b0e, b1e, b0o, b1o);
+    const float32x4_t ae = vld1q_f32(alpha_scratch + i * 8);
+    const float32x4_t ao = vld1q_f32(alpha_scratch + i * 8 + 4);
+    const float m0 = vmaxvq_f32(vmaxq_f32(vaddq_f32(ae, b0e), vaddq_f32(ao, b0o)));
+    const float m1 = vmaxvq_f32(vmaxq_f32(vaddq_f32(ae, b1e), vaddq_f32(ao, b1o)));
+    const float app = m0 - m1;
+    app_out[i] = app;
+    ext_out[i] = std::clamp((app - l_in) * ext_scale, -24.0f, 24.0f);
+    advance(vmaxq_f32(b0e, b1e), vmaxq_f32(b0o, b1o));
+  }
+}
+
 auto neon64_turbo_lte_siso_f32(
     const float* sys,
     const float* apriori,
@@ -860,7 +1074,13 @@ auto neon64_turbo_lte_siso_f32(
     float* ext_out,
     float* app_out) noexcept -> void
 {
-  scalar::turbo_lte_siso_scalar(sys, apriori, par, tail6, k, ext_scale, exact_log_map, alpha_scratch, ext_out, app_out);
+  // Exact Log-MAP needs a vector log1p(exp(-x)); it stays scalar here.
+  if (exact_log_map)
+  {
+    scalar::turbo_lte_siso_scalar(sys, apriori, par, tail6, k, ext_scale, true, alpha_scratch, ext_out, app_out);
+    return;
+  }
+  neon64_turbo_siso_maxlog_f32(sys, apriori, par, tail6, k, ext_scale, alpha_scratch, ext_out, app_out);
 }
 
 
@@ -1022,6 +1242,86 @@ auto neon64_adaptive_fir_eval_cf32(
   *energy_out = neon64_energy_cf32(win, n);
 }
 
+// Complex-by-real block FIR, written for in-order cores such as the
+// Cortex-A53. The generic loop computes one output at a time: two
+// multiply-add chains, a separate multiply and add (no fusing without
+// -ffp-contract), and two 128-bit loads per two complex products, which leaves
+// it waiting on loads and on its own accumulators. These kernels compute
+// several outputs at once instead, so each loaded tap or window serves more
+// than one product and there are four independent accumulators.
+
+// Eight consecutive outputs of a stride-1 FIR. Output j + m is the sum over i
+// of h[i] * x[j + m + i]; the 128-bit load at x + j + i + 2q holds outputs
+// 2q and 2q + 1's samples for tap i, so each tap is one fused multiply-add by
+// lane per pair of outputs, and taps arrive two at a time from the duplicated
+// layout (lanes 0 and 2 of [h_i, h_i, h_i+1, h_i+1]).
+SIG_ALWAYS_INLINE auto neon64_fir8_stride1(
+    const float* x, const float* taps_dup, std::size_t n_taps, float32x4_t (&acc)[4]) noexcept -> void
+{
+  float32x4_t a0 = vdupq_n_f32(0.0f);
+  float32x4_t a1 = a0;
+  float32x4_t a2 = a0;
+  float32x4_t a3 = a0;
+  std::size_t i = 0;
+  for (; i + 2 <= n_taps; i += 2)
+  {
+    const float32x4_t h = vld1q_f32(taps_dup + 2 * i);
+    const float* w = x + 2 * i;
+    a0 = vfmaq_laneq_f32(a0, vld1q_f32(w), h, 0);
+    a1 = vfmaq_laneq_f32(a1, vld1q_f32(w + 4), h, 0);
+    a2 = vfmaq_laneq_f32(a2, vld1q_f32(w + 8), h, 0);
+    a3 = vfmaq_laneq_f32(a3, vld1q_f32(w + 12), h, 0);
+    a0 = vfmaq_laneq_f32(a0, vld1q_f32(w + 2), h, 2);
+    a1 = vfmaq_laneq_f32(a1, vld1q_f32(w + 6), h, 2);
+    a2 = vfmaq_laneq_f32(a2, vld1q_f32(w + 10), h, 2);
+    a3 = vfmaq_laneq_f32(a3, vld1q_f32(w + 14), h, 2);
+  }
+  if (i < n_taps)
+  {
+    const float32x4_t h = vdupq_n_f32(taps_dup[2 * i]);
+    const float* w = x + 2 * i;
+    a0 = vfmaq_f32(a0, vld1q_f32(w), h);
+    a1 = vfmaq_f32(a1, vld1q_f32(w + 4), h);
+    a2 = vfmaq_f32(a2, vld1q_f32(w + 8), h);
+    a3 = vfmaq_f32(a3, vld1q_f32(w + 12), h);
+  }
+  acc[0] = a0;
+  acc[1] = a1;
+  acc[2] = a2;
+  acc[3] = a3;
+}
+
+// Four outputs with windows and tap rows of their own (a decimator's strided
+// windows, or a channelizer's scattered ones). Tap rows that coincide are
+// loaded once: the compiler folds the repeated loads when SharedTaps.
+template <bool SharedTaps>
+SIG_ALWAYS_INLINE auto neon64_fir4_windows(
+    const float* const (&w)[4], const float* const (&h)[4], std::size_t n_taps, std::complex<float> (&y)[4]) noexcept
+    -> void
+{
+  const std::size_t n2 = 2 * n_taps;
+  float32x4_t a[4] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
+  std::size_t i = 0;
+  for (; i + 4 <= n2; i += 4)
+  {
+    const float32x4_t t0 = vld1q_f32(h[0] + i);
+    for (int m = 0; m < 4; ++m)
+    {
+      const float32x4_t t = SharedTaps ? t0 : vld1q_f32(h[m] + i);
+      a[m] = vfmaq_f32(a[m], vld1q_f32(w[m] + i), t);
+    }
+  }
+  for (int m = 0; m < 4; ++m)
+  {
+    float32x2_t r = vadd_f32(vget_low_f32(a[m]), vget_high_f32(a[m]));
+    if (i < n2) // one tap left over: an odd tap count
+    {
+      r = vfma_f32(r, vld1_f32(w[m] + i), vld1_f32(h[SharedTaps ? 0 : m] + i));
+    }
+    y[m] = {vget_lane_f32(r, 0), vget_lane_f32(r, 1)};
+  }
+}
+
 auto neon64_fir_block_cf32(
     const std::complex<float>* in,
     const float* taps_dup,
@@ -1031,7 +1331,39 @@ auto neon64_fir_block_cf32(
     std::size_t out_stride,
     std::complex<float>* out) noexcept -> void
 {
-  fir_block_cf32_generic(in, taps_dup, n_taps, count, in_stride, out_stride, out);
+  std::size_t j = 0;
+  if (in_stride == 1)
+  {
+    for (; j + 8 <= count; j += 8)
+    {
+      float32x4_t acc[4];
+      neon64_fir8_stride1(reinterpret_cast<const float*>(in + j), taps_dup, n_taps, acc);
+      for (int q = 0; q < 4; ++q)
+      {
+        out[(j + 2 * q) * out_stride] = {vgetq_lane_f32(acc[q], 0), vgetq_lane_f32(acc[q], 1)};
+        out[(j + 2 * q + 1) * out_stride] = {vgetq_lane_f32(acc[q], 2), vgetq_lane_f32(acc[q], 3)};
+      }
+    }
+  }
+  for (; j + 4 <= count; j += 4)
+  {
+    const float* w[4];
+    for (int m = 0; m < 4; ++m)
+    {
+      w[m] = reinterpret_cast<const float*>(in + (j + m) * in_stride);
+    }
+    const float* const h[4] = {taps_dup, taps_dup, taps_dup, taps_dup};
+    std::complex<float> y[4];
+    neon64_fir4_windows<true>(w, h, n_taps, y);
+    for (int m = 0; m < 4; ++m)
+    {
+      out[(j + m) * out_stride] = y[m];
+    }
+  }
+  if (j < count)
+  {
+    fir_block_cf32_generic(in + j * in_stride, taps_dup, n_taps, count - j, in_stride, out_stride, out + j * out_stride);
+  }
 }
 
 auto neon64_fir_block_gather_cf32(
@@ -1042,7 +1374,27 @@ auto neon64_fir_block_gather_cf32(
     std::size_t arm_stride,
     std::complex<float>* out) noexcept -> void
 {
-  fir_block_gather_cf32_generic(windows, bank_dup, n_taps, count, arm_stride, out);
+  std::size_t j = 0;
+  for (; j + 4 <= count; j += 4)
+  {
+    const float* w[4];
+    const float* h[4];
+    for (std::size_t m = 0; m < 4; ++m)
+    {
+      w[m] = reinterpret_cast<const float*>(windows[j + m]);
+      h[m] = bank_dup + (j + m) * arm_stride;
+    }
+    std::complex<float> y[4];
+    neon64_fir4_windows<false>(w, h, n_taps, y);
+    for (int m = 0; m < 4; ++m)
+    {
+      out[j + m] = y[m];
+    }
+  }
+  if (j < count)
+  {
+    fir_block_gather_cf32_generic(windows + j, bank_dup + j * arm_stride, n_taps, count - j, arm_stride, out + j);
+  }
 }
 
 auto neon64_fir_block_f32(
@@ -1082,9 +1434,100 @@ auto neon64_fm_discriminate_cf32(
   fm_discriminate_generic(in, prev, gain, out, n);
 }
 
+// FM modulator, four samples a pass, bit-identical to fm_modulate_generic:
+// the same float multiply for each phase step, the same round-half-away (one
+// float add of +-0.5) and truncation through int64 (exact via double, which
+// holds every float), a four-lane prefix sum of the steps, and sincos_turns32's
+// polynomial with its multiplies and adds unfused and in its order. GCC
+// vectorized the polynomial of the generic loop but left the int64 rounding and
+// the phase accumulation scalar, which on the A53 cost more than the polynomial.
 auto neon64_fm_modulate_cf32(const float* in, float scale, uint32_t& phase_inout, std::complex<float>* out, std::size_t n) noexcept -> void
 {
-  fm_modulate_generic(in, scale, phase_inout, out, n);
+  constexpr float RAD_PER_LSB = static_cast<float>(TWO_PI<double> / 4294967296.0);
+  const float32x4_t half = vdupq_n_f32(0.5f);
+  const float32x4_t neg_half = vdupq_n_f32(-0.5f);
+  const float32x4_t one = vdupq_n_f32(1.0f);
+  const uint32x4_t zero_u = vdupq_n_u32(0U);
+  float* f = reinterpret_cast<float*>(out);
+  uint32_t p = phase_inout;
+
+  // turns32_from_float(in[j] * scale) for four samples.
+  const auto steps = [&](const float* src) noexcept -> uint32x4_t
+  {
+    const float32x4_t lsbs = vmulq_n_f32(vld1q_f32(src), scale);
+    const float32x4_t rounded = vaddq_f32(lsbs, vbslq_f32(vcgeq_f32(lsbs, vdupq_n_f32(0.0f)), half, neg_half));
+    const int64x2_t lo = vcvtq_s64_f64(vcvt_f64_f32(vget_low_f32(rounded)));
+    const int64x2_t hi = vcvtq_s64_f64(vcvt_high_f64_f32(rounded));
+    return vreinterpretq_u32_s32(vcombine_s32(vmovn_s64(lo), vmovn_s64(hi)));
+  };
+  // Inclusive prefix sum of four steps.
+  const auto prefix = [&](uint32x4_t step) noexcept -> uint32x4_t
+  {
+    const uint32x4_t ph = vaddq_u32(step, vextq_u32(zero_u, step, 3));
+    return vaddq_u32(ph, vextq_u32(zero_u, ph, 2));
+  };
+  // sincos_turns32, lane by lane, as cos/sin pairs.
+  const auto sincos = [&](uint32x4_t ph) noexcept -> float32x4x2_t
+  {
+    const uint32x4_t quad = vshrq_n_u32(vaddq_u32(ph, vdupq_n_u32(1U << 29)), 30);
+    const int32x4_t rem = vreinterpretq_s32_u32(vsubq_u32(ph, vshlq_n_u32(quad, 30)));
+    const float32x4_t r = vmulq_n_f32(vcvtq_f32_s32(rem), RAD_PER_LSB);
+    const float32x4_t r2 = vmulq_f32(r, r);
+    float32x4_t ts = vmulq_n_f32(r2, 0.00000275573192239859f);
+    ts = vaddq_f32(vdupq_n_f32(-0.00019841270113829523f), ts);
+    ts = vmulq_f32(r2, ts);
+    ts = vaddq_f32(vdupq_n_f32(0.00833333376795053482f), ts);
+    ts = vmulq_f32(r2, ts);
+    ts = vaddq_f32(vdupq_n_f32(-0.16666667163372039795f), ts);
+    const float32x4_t sv = vaddq_f32(r, vmulq_f32(vmulq_f32(r, r2), ts));
+    float32x4_t tc = vmulq_n_f32(r2, 0.00002480158728947673f);
+    tc = vaddq_f32(vdupq_n_f32(-0.00138888892251998186f), tc);
+    tc = vmulq_f32(r2, tc);
+    tc = vaddq_f32(vdupq_n_f32(0.04166666790843010000f), tc);
+    tc = vmulq_f32(r2, tc);
+    tc = vaddq_f32(vdupq_n_f32(-0.5f), tc);
+    const float32x4_t cv = vaddq_f32(one, vmulq_f32(r2, tc));
+
+    const float32x4_t odd = vcvtq_f32_s32(vreinterpretq_s32_u32(vandq_u32(quad, vdupq_n_u32(1U))));
+    const float32x4_t sin_sign = vsubq_f32(one, vcvtq_f32_s32(vreinterpretq_s32_u32(vandq_u32(quad, vdupq_n_u32(2U)))));
+    const float32x4_t cos_sign =
+        vsubq_f32(one, vcvtq_f32_s32(vreinterpretq_s32_u32(vandq_u32(vaddq_u32(quad, vdupq_n_u32(1U)), vdupq_n_u32(2U)))));
+    const float32x4_t even = vsubq_f32(one, odd);
+    float32x4x2_t cs;
+    cs.val[0] = vmulq_f32(vaddq_f32(vmulq_f32(cv, even), vmulq_f32(sv, odd)), cos_sign);
+    cs.val[1] = vmulq_f32(vaddq_f32(vmulq_f32(sv, even), vmulq_f32(cv, odd)), sin_sign);
+    return cs;
+  };
+
+  // Eight samples a pass: two independent polynomial chains, which the
+  // in-order core interleaves. With one, it waits out every multiply's and
+  // add's latency in turn (fusing them saved under 2%: an fmla's latency is
+  // about that of the pair).
+  uint32x4_t carry = vdupq_n_u32(p);
+  std::size_t i = 0;
+  for (; i + 8 <= n; i += 8)
+  {
+    const uint32x4_t ph0 = vaddq_u32(prefix(steps(in + i)), carry);
+    const uint32x4_t ph1 = vaddq_u32(prefix(steps(in + i + 4)), vdupq_laneq_u32(ph0, 3));
+    carry = vdupq_laneq_u32(ph1, 3);
+    vst2q_f32(f + 2 * i, sincos(ph0));
+    vst2q_f32(f + 2 * i + 8, sincos(ph1));
+  }
+  for (; i + 4 <= n; i += 4)
+  {
+    const uint32x4_t ph = vaddq_u32(prefix(steps(in + i)), carry);
+    carry = vdupq_laneq_u32(ph, 3);
+    vst2q_f32(f + 2 * i, sincos(ph));
+  }
+  p = vgetq_lane_u32(carry, 0);
+  for (; i < n; ++i)
+  {
+    p += turns32_from_float(in[i] * scale);
+    const auto sc = sincos_turns32(p);
+    f[2 * i] = sc.cos;
+    f[2 * i + 1] = sc.sin;
+  }
+  phase_inout = p;
 }
 
 auto neon64_resamp_arb_block_f32(
@@ -1102,6 +1545,266 @@ auto neon64_resamp_arb_block_f32(
   resamp_arb_block_f32_generic(in, bank_rev, diff_rev, pos, arm, frac, count, taps, interpolated, out);
 }
 
+// The fixed-point batch SISO with its state metrics in registers.
+//
+// turbo_lte_siso_batch_i16_generic computes the same thing through small
+// arrays; GCC vectorizes the lane loops but leaves every intermediate (branch
+// metrics, both metric sets, the per-state candidates) going through memory,
+// about 720 instructions a trellis step on the Cortex-A53 where the arithmetic
+// is about 200. Sixteen int16 lanes are two NEON registers, so the eight
+// states of one half (eight frames) are eight registers, and the two halves of
+// a step are independent and run one after the other. Every operation is the
+// generic kernel's own -- wrapping int16 add, subtract, max and arithmetic
+// shift -- and the two clamps are rewritten in int16 with the same results
+// (see the backward step), so the output is bit-identical to every other ISA.
+//
+// The alpha trace is the one large working set: K x 256 bytes, 1.5 MB at
+// K = 6144, three times the A53's L2. The backward sweep reads it in
+// descending order and the in-order core stalls on every miss, so both
+// sweeps prefetch it a few steps ahead.
+namespace neon64_turbo_i16
+{
+
+using v_t = int16x8_t;
+constexpr std::size_t B = TURBO_BATCH_I16; // 16 lanes: two halves of 8
+constexpr std::size_t SB = TURBO_STATES * B;
+// Prefetch distances, measured on the A53 at K = 6144: 6 steps of alpha trace
+// (1.5 KB) beat 16 and 32. The inputs are 32 bytes a step per array, so a line
+// lasts two steps and they run further ahead.
+constexpr std::size_t AHEAD = 6;
+constexpr std::size_t IN_AHEAD = 4 * AHEAD;
+
+struct metrics_t
+{
+  v_t m[2][TURBO_STATES]; // [half][state]
+};
+
+SIG_ALWAYS_INLINE auto load(metrics_t& out, const int16_t* src) noexcept -> void
+{
+  for (std::size_t h = 0; h < 2; ++h)
+  {
+    for (std::size_t s = 0; s < TURBO_STATES; ++s)
+    {
+      out.m[h][s] = vld1q_s16(src + s * B + 8 * h);
+    }
+  }
+}
+
+SIG_ALWAYS_INLINE auto store(int16_t* dst, const metrics_t& in) noexcept -> void
+{
+  for (std::size_t h = 0; h < 2; ++h)
+  {
+    for (std::size_t s = 0; s < TURBO_STATES; ++s)
+    {
+      vst1q_s16(dst + s * B + 8 * h, in.m[h][s]);
+    }
+  }
+}
+
+SIG_ALWAYS_INLINE auto initial(metrics_t& out) noexcept -> void
+{
+  for (std::size_t h = 0; h < 2; ++h)
+  {
+    out.m[h][0] = vdupq_n_s16(0);
+    for (std::size_t s = 1; s < TURBO_STATES; ++s)
+    {
+      out.m[h][s] = vdupq_n_s16(TURBO_I16_NEG_INF);
+    }
+  }
+}
+
+// Subtract state 0 from every state, as turbo_batch_i16_normalize does.
+SIG_ALWAYS_INLINE auto normalize(v_t (&m)[TURBO_STATES]) noexcept -> void
+{
+  const v_t base = m[0];
+  for (std::size_t s = 0; s < TURBO_STATES; ++s)
+  {
+    m[s] = vsubq_s16(m[s], base);
+  }
+}
+
+// One backward step of beta alone, for one half: the tail steps' form.
+SIG_ALWAYS_INLINE auto beta_step(v_t (&beta)[TURBO_STATES], v_t hs, v_t hp) noexcept -> void
+{
+  const v_t gp = vaddq_s16(hs, hp);
+  const v_t gm = vsubq_s16(hs, hp);
+  v_t nb[TURBO_STATES];
+  for (std::size_t s = 0; s < TURBO_STATES; ++s)
+  {
+    const v_t g = TURBO_BWD_PAR[s] < 0.0f ? gm : gp;
+    nb[s] = vmaxq_s16(vaddq_s16(beta[TURBO_NXT0[s]], g), vsubq_s16(beta[TURBO_NXT1[s]], g));
+  }
+  normalize(nb);
+  for (std::size_t s = 0; s < TURBO_STATES; ++s)
+  {
+    beta[s] = nb[s];
+  }
+}
+
+SIG_ALWAYS_INLINE auto prefetch_read(const int16_t* p) noexcept -> void
+{
+  for (std::size_t line = 0; line < SB * sizeof(int16_t); line += 64)
+  {
+    __builtin_prefetch(reinterpret_cast<const char*>(p) + line, 0, 3);
+  }
+}
+
+SIG_ALWAYS_INLINE auto prefetch_write(int16_t* p) noexcept -> void
+{
+  for (std::size_t line = 0; line < SB * sizeof(int16_t); line += 64)
+  {
+    __builtin_prefetch(reinterpret_cast<char*>(p) + line, 1, 3);
+  }
+}
+
+inline auto siso(
+    const int16_t* __restrict sys,
+    const int16_t* __restrict apriori,
+    const int16_t* __restrict par,
+    const int16_t* __restrict tail6,
+    std::size_t k,
+    int16_t* __restrict alpha_scratch,
+    int16_t* __restrict ext_out,
+    int16_t* __restrict app_out,
+    const turbo_window_bounds_t* bounds) noexcept -> void
+{
+  metrics_t a;
+  if (bounds != nullptr && bounds->alpha_init != nullptr)
+  {
+    load(a, bounds->alpha_init);
+  }
+  else
+  {
+    initial(a);
+  }
+  store(alpha_scratch, a);
+
+  for (std::size_t i = 0; i < k; ++i)
+  {
+    prefetch_write(alpha_scratch + (i + 1 + AHEAD) * SB);
+    if ((i & 1) == 0)
+    {
+      __builtin_prefetch(sys + (i + IN_AHEAD) * B, 0, 3);
+      __builtin_prefetch(apriori + (i + IN_AHEAD) * B, 0, 3);
+      __builtin_prefetch(par + (i + IN_AHEAD) * B, 0, 3);
+    }
+    for (std::size_t h = 0; h < 2; ++h)
+    {
+      const std::size_t o = i * B + 8 * h;
+      const v_t hs = vshrq_n_s16(vaddq_s16(vld1q_s16(sys + o), vld1q_s16(apriori + o)), 1);
+      const v_t hp = vshrq_n_s16(vld1q_s16(par + o), 1);
+      const v_t gp = vaddq_s16(hs, hp);
+      const v_t gm = vsubq_s16(hs, hp);
+      v_t na[TURBO_STATES];
+      for (std::size_t s = 0; s < TURBO_STATES; ++s)
+      {
+        const v_t g = TURBO_FWD_PAR[s] < 0.0f ? gm : gp;
+        na[s] = vmaxq_s16(vaddq_s16(a.m[h][TURBO_PRE0[s]], g), vsubq_s16(a.m[h][TURBO_PRE1[s]], g));
+      }
+      normalize(na);
+      for (std::size_t s = 0; s < TURBO_STATES; ++s)
+      {
+        a.m[h][s] = na[s];
+        vst1q_s16(alpha_scratch + (i + 1) * SB + s * B + 8 * h, na[s]);
+      }
+    }
+  }
+
+  metrics_t b;
+  const bool windowed = bounds != nullptr && bounds->beta_init != nullptr;
+  if (windowed)
+  {
+    load(b, bounds->beta_init);
+  }
+  else
+  {
+    initial(b);
+    for (std::size_t t = 3; t-- > 0;)
+    {
+      for (std::size_t h = 0; h < 2; ++h)
+      {
+        const v_t hs = vshrq_n_s16(vld1q_s16(tail6 + 2 * t * B + 8 * h), 1);
+        const v_t hp = vshrq_n_s16(vld1q_s16(tail6 + (2 * t + 1) * B + 8 * h), 1);
+        beta_step(b.m[h], hs, hp);
+      }
+    }
+  }
+
+  const v_t clip_hi = vdupq_n_s16(TURBO_I16_CLIP_Q);
+  const v_t clip_lo = vdupq_n_s16(static_cast<int16_t>(-TURBO_I16_CLIP_Q));
+  const v_t pre_hi = vdupq_n_s16(1024);
+  const v_t pre_lo = vdupq_n_s16(-1024);
+  const v_t app_lo = vdupq_n_s16(-32767);
+
+  for (std::size_t ii = k; ii-- > 0;)
+  {
+    const int16_t* cur_a = alpha_scratch + ii * SB;
+    if (ii >= AHEAD)
+    {
+      prefetch_read(cur_a - AHEAD * SB);
+    }
+    if ((ii & 1) == 0 && ii >= IN_AHEAD)
+    {
+      __builtin_prefetch(sys + (ii - IN_AHEAD) * B, 0, 3);
+      __builtin_prefetch(apriori + (ii - IN_AHEAD) * B, 0, 3);
+      __builtin_prefetch(par + (ii - IN_AHEAD) * B, 0, 3);
+    }
+    for (std::size_t h = 0; h < 2; ++h)
+    {
+      const std::size_t o = ii * B + 8 * h;
+      const v_t l_in = vaddq_s16(vld1q_s16(sys + o), vld1q_s16(apriori + o));
+      const v_t hs = vshrq_n_s16(l_in, 1);
+      const v_t hp = vshrq_n_s16(vld1q_s16(par + o), 1);
+      const v_t gp = vaddq_s16(hs, hp);
+      const v_t gm = vsubq_s16(hs, hp);
+
+      // A running max over the states. A three-deep tree measured slower on
+      // the A53 (it holds sixteen candidates live and spills).
+      v_t m0 = vdupq_n_s16(0);
+      v_t m1 = m0;
+      v_t nb[TURBO_STATES];
+      for (std::size_t s = 0; s < TURBO_STATES; ++s)
+      {
+        const v_t g = TURBO_BWD_PAR[s] < 0.0f ? gm : gp;
+        const v_t c0 = vaddq_s16(b.m[h][TURBO_NXT0[s]], g);
+        const v_t c1 = vsubq_s16(b.m[h][TURBO_NXT1[s]], g);
+        const v_t as = vld1q_s16(cur_a + s * B + 8 * h);
+        const v_t t0 = vaddq_s16(as, c0);
+        const v_t t1 = vaddq_s16(as, c1);
+        m0 = s == 0 ? t0 : vmaxq_s16(m0, t0);
+        m1 = s == 0 ? t1 : vmaxq_s16(m1, t1);
+        nb[s] = vmaxq_s16(c0, c1);
+      }
+
+      // app = clamp(m0 - m1, -32767, 32767) in int32: a saturating int16
+      // subtract gives the same except at -32768, which the max lifts.
+      const v_t app = vmaxq_s16(vqsubq_s16(m0, m1), app_lo);
+      vst1q_s16(app_out + o, app);
+      // ext = clamp(((m0 - m1 - l_in) * 3) >> 2, -768, 768) in int32. The
+      // result hits +768 exactly from 1024 up and -768 from -1023 down, so
+      // clamping the difference to +-1024 first changes nothing, and keeps
+      // 3 * t inside int16. Where m0 - m1 saturated, the difference is far
+      // outside +-1024 either way.
+      const v_t t = vminq_s16(vmaxq_s16(vqsubq_s16(vqsubq_s16(m0, m1), l_in), pre_lo), pre_hi);
+      const v_t e = vshrq_n_s16(vaddq_s16(t, vshlq_n_s16(t, 1)), 2);
+      vst1q_s16(ext_out + o, vminq_s16(vmaxq_s16(e, clip_lo), clip_hi));
+
+      normalize(nb);
+      for (std::size_t s = 0; s < TURBO_STATES; ++s)
+      {
+        b.m[h][s] = nb[s];
+      }
+    }
+  }
+
+  if (bounds != nullptr && bounds->beta_out != nullptr)
+  {
+    store(bounds->beta_out, b);
+  }
+}
+
+} // namespace neon64_turbo_i16
+
 auto neon64_turbo_lte_siso_batch_i16(
     const int16_t* sys,
     const int16_t* apriori,
@@ -1114,7 +1817,10 @@ auto neon64_turbo_lte_siso_batch_i16(
     int16_t* app_out,
     const sig::simd::turbo_window_bounds_t* bounds) noexcept -> void
 {
-  turbo_lte_siso_batch_i16_generic(sys, apriori, par, tail6, k, batch, alpha_scratch, ext_out, app_out, bounds);
+  if (batch == TURBO_BATCH_I16)
+  {
+    neon64_turbo_i16::siso(sys, apriori, par, tail6, k, alpha_scratch, ext_out, app_out, bounds);
+  }
 }
 
 auto neon64_turbo_lte_siso_batch_f32(

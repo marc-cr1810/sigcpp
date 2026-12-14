@@ -16,6 +16,8 @@
 //   load_tw(p)                   one twiddle row slice: 2K values, aligned to their size
 //   add / sub / scale(v, T)
 //   tw_mul<Inv>(x, wr, wi)       x * w, or x * conj(w) when Inv, from duplicated rows
+//   dup_re / dup_im              real or imaginary parts duplicated over each pair
+//                                (to split compact twiddle rows, fft_dit::TW_COMPACT)
 //   rot<Inv>(x)                  -i * x, or +i * x when Inv
 //   pm_rot<Inv>(a, b, p, m)      p = a + rot(b), m = a - rot(b)
 //   transpose(in, out)           K x K complex transpose, registers <-> lanes
@@ -46,6 +48,23 @@ struct fft_dit_simd
   static constexpr std::size_t K = Ops::K;
   static constexpr std::size_t ROW = sig::detail::fft_dit::TW_ROW;
   static constexpr std::size_t GROUP = sig::detail::fft_dit::TW_GROUP;
+  static constexpr std::size_t RSTRIDE = sig::detail::fft_dit::TW_RSTRIDE;
+  static constexpr bool COMPACT = sig::detail::fft_dit::TW_COMPACT;
+
+  // x * w for the twiddle at `row`.
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto tw_apply(v x, const T* row) noexcept -> v
+  {
+    if constexpr (COMPACT)
+    {
+      const v w = Ops::load_tw(row);
+      return Ops::template tw_mul<Inv>(x, Ops::dup_re(w), Ops::dup_im(w));
+    }
+    else
+    {
+      return Ops::template tw_mul<Inv>(x, Ops::load_tw(row), Ops::load_tw(row + ROW));
+    }
+  }
   static_assert(GROUP % K == 0, "a vector must not straddle a twiddle group");
 
   // Lane-wise natural-order DFT of four vectors.
@@ -94,8 +113,8 @@ struct fft_dit_simd
   SIG_ALWAYS_INLINE static auto leg(const std::complex<T>* p, const T* group, std::size_t jj, std::size_t r)
       noexcept -> v
   {
-    const T* row = group + (r - 1) * 2 * ROW + 2 * jj;
-    return Ops::template tw_mul<Inv>(Ops::load(p), Ops::load_tw(row), Ops::load_tw(row + ROW));
+    const T* row = group + (r - 1) * RSTRIDE + 2 * jj;
+    return tw_apply<Inv>(Ops::load(p), row);
   }
 
   template <bool Inv>
@@ -106,7 +125,7 @@ struct fft_dit_simd
       std::complex<T>* p = data + base;
       for (std::size_t j = 0; j < l; j += K)
       {
-        const T* group = tw + (j / GROUP) * 2 * ROW;
+        const T* group = tw + (j / GROUP) * RSTRIDE;
         const v x0 = Ops::load(p + j);
         const v x1 = leg<Inv, 2>(p + l + j, group, j % GROUP, 1);
         Ops::store(p + j, Ops::add(x0, x1));
@@ -123,7 +142,7 @@ struct fft_dit_simd
       std::complex<T>* p = data + base;
       for (std::size_t j = 0; j < l; j += K)
       {
-        const T* group = tw + (j / GROUP) * 3 * 2 * ROW;
+        const T* group = tw + (j / GROUP) * 3 * RSTRIDE;
         const std::size_t jj = j % GROUP;
         // Leg p holds residue bitrev_4(p): 0, 2, 1, 3.
         v x0 = Ops::load(p + j);
@@ -147,7 +166,7 @@ struct fft_dit_simd
       std::complex<T>* p = data + base;
       for (std::size_t j = 0; j < l; j += K)
       {
-        const T* group = tw + (j / GROUP) * 7 * 2 * ROW;
+        const T* group = tw + (j / GROUP) * 7 * RSTRIDE;
         const std::size_t jj = j % GROUP;
         // Leg p holds residue bitrev_8(p): 0, 4, 2, 6, 1, 5, 3, 7.
         v x[8];
@@ -180,7 +199,7 @@ struct fft_dit_simd
       std::complex<T>* p = data + base;
       for (std::size_t j = 0; j < l; j += K)
       {
-        const T* group = tw + (j / GROUP) * (P - 1) * 2 * ROW;
+        const T* group = tw + (j / GROUP) * (P - 1) * RSTRIDE;
         const std::size_t jj = j % GROUP;
         v x[P];
         x[0] = Ops::load(p + j);
@@ -287,20 +306,20 @@ struct fft_dit_simd
   static auto stage_prime(std::complex<T>* data, const T* tw, std::size_t n, std::size_t l, unsigned p) noexcept
       -> void
   {
-    const T* c = tw + (p - 1) * 4 * l;
+    const T* c = tw + (p - 1) * sig::detail::fft_dit::TW_PER * l;
     for (std::size_t base = 0; base < n; base += p * l)
     {
       std::complex<T>* d = data + base;
       for (std::size_t j = 0; j < l; j += K)
       {
-        const T* group = tw + (j / GROUP) * (p - 1) * 2 * ROW;
+        const T* group = tw + (j / GROUP) * (p - 1) * RSTRIDE;
         const std::size_t jj = j % GROUP;
         v x[sig::detail::fft_dit::MAX_PRIME_RADIX];
         x[0] = Ops::load(d + j);
         for (unsigned r = 1; r < p; ++r)
         {
-          const T* row = group + (r - 1) * 2 * ROW + 2 * jj;
-          x[r] = Ops::template tw_mul<Inv>(Ops::load(d + r * l + j), Ops::load_tw(row), Ops::load_tw(row + ROW));
+          const T* row = group + (r - 1) * RSTRIDE + 2 * jj;
+          x[r] = tw_apply<Inv>(Ops::load(d + r * l + j), row);
         }
         dft_prime<Inv>(x, p, c);
         for (unsigned u = 0; u < p; ++u)

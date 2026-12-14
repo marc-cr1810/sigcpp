@@ -490,6 +490,64 @@ SIG_ALWAYS_INLINE auto crc32_ref_scalar(uint32_t state, const uint8_t* data, std
   return c;
 }
 
+// Advancing a reflected CRC-32 state (polynomial `RefPoly`) past `BYTES` zero bytes is a linear map on the
+// 32-bit state; tabulated a byte of the state at a time, it costs four loads.
+// Built at compile time: the map for one zero bit, squared log2(8 * BYTES)
+// times, as a GF(2) matrix whose column i is the image of bit i.
+template <uint32_t RefPoly, std::size_t BYTES>
+struct crc32_shift_t
+{
+  static_assert(BYTES >= 8 && (BYTES & (BYTES - 1)) == 0, "BYTES must be a power of two");
+  uint32_t t[4][256]{};
+
+  static constexpr auto apply(const uint32_t (&m)[32], uint32_t x) noexcept -> uint32_t
+  {
+    uint32_t r = 0;
+    for (unsigned i = 0; i < 32; ++i)
+    {
+      r ^= ((x >> i) & 1U) != 0U ? m[i] : 0U;
+    }
+    return r;
+  }
+
+  constexpr crc32_shift_t() noexcept
+  {
+    uint32_t m[32]{};
+    for (unsigned i = 0; i < 32; ++i) // one zero bit through the reflected register
+    {
+      const uint32_t x = uint32_t{1} << i;
+      m[i] = (x >> 1) ^ ((x & 1U) != 0U ? RefPoly : 0U);
+    }
+    for (std::size_t bits = 1; bits < 8 * BYTES; bits *= 2)
+    {
+      uint32_t sq[32]{};
+      for (unsigned i = 0; i < 32; ++i)
+      {
+        sq[i] = apply(m, m[i]);
+      }
+      for (unsigned i = 0; i < 32; ++i)
+      {
+        m[i] = sq[i];
+      }
+    }
+    for (unsigned j = 0; j < 4; ++j)
+    {
+      for (unsigned b = 0; b < 256; ++b)
+      {
+        t[j][b] = apply(m, b << (8 * j));
+      }
+    }
+  }
+
+  [[nodiscard]] auto operator()(uint32_t x) const noexcept -> uint32_t
+  {
+    return t[0][x & 0xFFU] ^ t[1][(x >> 8) & 0xFFU] ^ t[2][(x >> 16) & 0xFFU] ^ t[3][x >> 24];
+  }
+};
+
+template <uint32_t RefPoly, std::size_t BYTES>
+constexpr crc32_shift_t<RefPoly, BYTES> CRC32_SHIFT{};
+
 SIG_ALWAYS_INLINE auto ldpc_qc_layer_tail(
     float* post_rot,
     float* c2v_base,

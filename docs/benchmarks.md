@@ -1,6 +1,6 @@
 # Benchmarks against reference libraries
 
-How sigcpp compares with FFTW, pocketfft, liquid-dsp and turbofec, block by block. Then whole chains, built as `sig::pipe` chains, as sigcpp blocks called one at a time, and as the same chains in liquid-dsp.
+How sigcpp compares with FFTW, pocketfft, liquid-dsp and turbofec, block by block. Then whole chains, built as `sig::pipe` chains, as sigcpp blocks called one at a time, and as the same chains in liquid-dsp. Section 4 repeats the blocks on a Cortex-A53, the ARM deployment core.
 
 Everything here is produced by `sigcpp-bench-ref` (`tools/bench_ref*.cpp`), which checks that the two implementations agree before it reports a time:
 
@@ -255,3 +255,71 @@ The same consistency pass found three more:
 - **Rate changers did not say where to resume.** Decimators and interpolators returned only the outputs they wrote. Given too small an `out`, a decimator stopped partway through its input and the caller could not tell which inputs to offer again. Every block that changes the rate now returns `io_count_t { consumed, produced }`, the same struct the resamplers, timing loops and pipes return. A test resumes each one from `consumed` with output buffers as small as one sample and matches a single large call.
 - **The block-gain AGC depended on how its input was split.** With `set_gain_interval(64)` it updated its gain at the end of every call, even partway through a block. The pipe used to call it in multiples of 64 and hid this; the new full-tile scheduler exposed it as a 4.5% pipe-vs-blocks mismatch. A gain block now carries across calls, and a test runs five chunkings against one call bit for bit.
 - **`agc_t` could not be default-constructed.** Two constructors both accepted no arguments, so `agc_t<...> a;` did not compile. The level is now a required argument of the second.
+
+## 4. Cortex-A53 (Arduino UNO Q)
+
+The ARM boards sigcpp is deployed on run quad Cortex-A53s at 1.2 GHz. The figures here come from an Arduino UNO Q (Qualcomm QRB2210, four Cortex-A53s at up to 2.016 GHz, Debian): the same core, in-order and dual-issue, issuing each 128-bit NEON operation as two 64-bit halves.
+
+**Method.** sigcpp and `sigcpp-bench-ref` are cross-built statically with `cmake/toolchains/aarch64-linux-gnu.cmake` and `-mcpu=cortex-a53`. The references are cross-built for the same core: FFTW 3.3.10 with NEON, liquid-dsp 1.7.0, and turbofec through sse2neon, since it has no ARM kernels of its own. The run is pinned to core 2 with the desktop, Arduino, docker, ModemManager and Bluetooth services stopped and the performance governor holding 2016 MHz; nothing throttled (40–44 °C). Times are at 2.016 GHz, so at 1.2 GHz expect both sides to take about 1.7× as long, a little less where memory is the limit. The ratios are reference time / sigcpp time, as above.
+
+### FFT (complex float, forward, µs per transform)
+
+On this core FFTW's `FFTW_MEASURE` plans ran slower than its `FFTW_ESTIMATE` ones at most lengths (16384: 1055 against 669 µs), so the estimate plans are the bar here.
+
+| N | class | sigcpp | FFTW estimate | ratio |
+|---|---|---:|---:|---:|
+| 64 | pow2 | 0.455 | 0.549 | 1.21× |
+| 256 | pow2 | 2.27 | 2.45 | 1.08× |
+| 512 | pow2 | 6.87 | 5.88 | **0.86×** |
+| 1024 | pow2 | 16.5 | 16.1 | 0.98× |
+| 4096 | pow2 | 91.3 | 118 | 1.29× |
+| 16384 | pow2 | 579 | 669 | 1.15× |
+| 65536 | pow2 | 6676 | 8431 | 1.26× |
+| 240 | 5-smooth | 2.72 | 2.40 | **0.88×** |
+| 1200 | 5-smooth | 25.2 | 26.0 | 1.03× |
+| 6144 | 5-smooth | 171 | 232 | 1.35× |
+| 1183 | 7-13-smooth | 39.9 | 34.8 | **0.87×** |
+| 1408 | 7-13-smooth | 26.3 | 34.2 | 1.30× |
+| 2016 | 7-13-smooth | 47.3 | 39.1 | **0.83×** |
+| 1009 | prime | 90.9 | 142 | 1.56× |
+| 4093 | prime | 606 | 636 | 1.05× |
+
+The power-of-two tables store each twiddle once on AArch64, half the x86 layout. With the full table, 16384 and 65536 points were behind FFTW (0.88× and 0.93×): perf counted 1718 L2 refills per 16384-point transform, against 599 now and FFTW's 242. FFTW's time at 65536 varies by about 15% from run to run (7283–8431 µs), so that ratio ranges from 1.10× to 1.26×. The lengths still behind it are short ones, where the in-order core exposes the codelets' instruction scheduling.
+
+### Blocks (µs per 65536 samples or symbols, liquid-dsp as reference)
+
+| block | sigcpp | liquid | ratio | before the NEON kernels |
+|---|---:|---:|---:|---:|
+| FIR, 16 taps | 1120 | 5822 | 5.20× | 1.88× |
+| FIR, 65 taps | 4257 | 10768 | 2.53× | 1.05× |
+| FIR, 129 taps | 8317 | 17215 | 2.07× | **0.92×** |
+| FIR decimator ×4, 65 taps | 1361 | 3814 | 2.80× | 1.48× |
+| FIR interpolator ×4, 65 taps | 7269 | 26800 | 3.69× | 1.77× |
+| rational resampler 3/2 | 6771 | 10329 | 1.53× | |
+| PFB channelizer, 16 / 64 ch | 3625 / 3512 | 7613 / 9966 | 2.10× / 2.84× | 1.59× / 2.13× |
+| IIR, 6th-order Butterworth | 1670 | 5756 | 3.45× | |
+| DC blocker | 566 | 4514 | 7.98× | |
+| NCO mix down | 854 | 3773 | 4.42× | |
+| AGC, block gain | 689 | 12124 | 17.6× | |
+| CMA equalizer, 11 taps | 18066 | 47108 | 2.61× | |
+| Welch PSD, 1024 | 3245 | 14234 | 4.39× | |
+| real FFT, 1024 / 65536 | 9.0 / 3369 | 17.6 / 3735 | 1.96× / 1.11× | |
+| QPSK / 16-QAM / 64-QAM soft demod (8-bit) | 370 / 1156 / 3618 | 2857 / 25081 / 32377 | 7.7× / 21.7× / 8.9× | |
+| FM modulator | 604 | 785 | 1.30× | **0.69×** |
+| FM demodulator | 1211 | 6566 | 5.42× | |
+| GMSK demodulate, 4 sps | 3050 | 8434 | 2.76× | |
+| CRC-32, 64 × 1500 bytes | 21.2 (4.5 GB/s) | 2053 | 97× | 4.8× |
+
+### Coding (Mb/s, 6 iterations, 0.5 dB, against turbofec through sse2neon)
+
+| decoder | K = 1408 | K = 6144 | BLER at K = 6144 |
+|---|---:|---:|---:|
+| sigcpp int16, 16 windows | 3.66 (was 2.16) | 3.41 (was 2.06) | 0.32 |
+| sigcpp int16, 16 frames | 2.70 (was 1.32) | 2.00 (was 1.04) | 0.25 |
+| sigcpp float, 1 frame | 1.29 (was 0.96) | 1.22 (was 0.91) | 0.25 |
+| sigcpp float, exact log-map | 0.04 | 0.04 | 0.017 |
+| turbofec int8, 1 frame | 1.54 | 1.55 | 0.98 |
+
+Every sigcpp decoder gives the same bit and block error rates as before its NEON kernel. Viterbi (K = 7, rate 1/2, 2048 bits) runs at 205 µs against turbofec's 200 µs, **0.97×**, with the same six bit errors at 4 dB.
+
+**Still behind on this core:** Viterbi; exact log-map turbo decoding, which runs in scalar code here (turbofec has no exact mode to compare with, but it is 30× slower than sigcpp's own max-log decoder); and the short FFT lengths in the first table.

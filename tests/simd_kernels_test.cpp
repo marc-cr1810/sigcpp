@@ -392,3 +392,120 @@ TEST_CASE("sincos_turns32 is accurate across every quadrant boundary", "[simd][f
   static_assert(sincos_turns32(0).cos == 1.0f && sincos_turns32(0).sin == 0.0f);
   static_assert(sincos_turns32(1U << 30).sin == 1.0f);
 }
+
+TEST_CASE("Block FIR kernels match a double-precision dot product on every architecture", "[simd][kernels][fir]")
+{
+  // Tap counts odd and even around the kernels' two-tap and four-float steps;
+  // counts leaving every remainder of the eight- and four-output blocks;
+  // strides 1 (plain FIR) to 5 (decimators), and an interleaving out_stride.
+  constexpr std::array<std::size_t, 9> TAPS = {1, 2, 3, 4, 5, 16, 17, 33, 65};
+  constexpr std::array<std::size_t, 9> COUNTS = {0, 1, 3, 4, 7, 8, 9, 15, 37};
+  constexpr std::size_t MAX_IN = 37 * 5 + 65;
+
+  std::mt19937 rng(31);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  std::vector<std::complex<float>> x(MAX_IN);
+  for (auto& s : x)
+  {
+    s = {dist(rng), dist(rng)};
+  }
+  std::vector<float> h(65);
+  for (auto& t : h)
+  {
+    t = dist(rng);
+  }
+  std::vector<float> h_dup(2 * h.size());
+  for (std::size_t i = 0; i < h.size(); ++i)
+  {
+    h_dup[2 * i] = h[i];
+    h_dup[2 * i + 1] = h[i];
+  }
+
+  // The products' magnitudes bound the rounding of any summation order.
+  const auto check = [](std::complex<float> got, std::complex<double> want, double bound)
+  {
+    const double tol = 1e-6 * bound + 1e-7;
+    REQUIRE_THAT(static_cast<double>(got.real()), WithinAbs(want.real(), tol));
+    REQUIRE_THAT(static_cast<double>(got.imag()), WithinAbs(want.imag(), tol));
+  };
+
+  for (const auto arch : simd::supported_archs())
+  {
+    simd::select_arch(arch);
+    INFO("arch=" << simd::to_string(arch));
+    for (const std::size_t n_taps : TAPS)
+    {
+      for (const std::size_t count : COUNTS)
+      {
+        for (const std::size_t in_stride : {1U, 2U, 4U, 5U})
+        {
+          for (const std::size_t out_stride : {1U, 3U})
+          {
+            INFO("taps=" << n_taps << " count=" << count << " in_stride=" << in_stride << " out_stride=" << out_stride);
+            const std::complex<float> sentinel{1234.5f, -6789.25f};
+            std::vector<std::complex<float>> y(count * out_stride + 1, sentinel);
+            {
+              test::alloc_guard_t guard;
+              simd::fir_block_cf32(x.data(), h_dup.data(), n_taps, count, in_stride, out_stride, y.data());
+              REQUIRE(guard.allocations() == 0u);
+            }
+            for (std::size_t j = 0; j < count; ++j)
+            {
+              std::complex<double> want{};
+              double bound = 0.0;
+              for (std::size_t i = 0; i < n_taps; ++i)
+              {
+                const auto s = std::complex<double>(x[j * in_stride + i]);
+                want += s * static_cast<double>(h[i]);
+                bound += std::abs(s) * std::abs(static_cast<double>(h[i]));
+              }
+              check(y[j * out_stride], want, bound);
+              for (std::size_t g = 1; g < out_stride; ++g) // the interleave's gaps stay untouched
+              {
+                REQUIRE(y[j * out_stride + g] == sentinel);
+              }
+            }
+            REQUIRE(y[count * out_stride] == sentinel);
+          }
+        }
+
+        // The channelizer's form: each output a window and a tap row of its own.
+        const std::size_t arm_stride = 2 * n_taps + 2;
+        std::vector<float> bank(count * arm_stride + 2 * n_taps);
+        for (auto& t : bank)
+        {
+          t = dist(rng);
+        }
+        for (std::size_t j = 0; j < count; ++j)
+        {
+          for (std::size_t i = 0; i < n_taps; ++i)
+          {
+            bank[j * arm_stride + 2 * i + 1] = bank[j * arm_stride + 2 * i];
+          }
+        }
+        std::vector<const std::complex<float>*> windows(count);
+        for (std::size_t j = 0; j < count; ++j)
+        {
+          windows[j] = x.data() + (j * 7) % (MAX_IN - n_taps);
+        }
+        std::vector<std::complex<float>> y(count);
+        simd::fir_block_gather_cf32(windows.data(), bank.data(), n_taps, count, arm_stride, y.data());
+        for (std::size_t j = 0; j < count; ++j)
+        {
+          std::complex<double> want{};
+          double bound = 0.0;
+          for (std::size_t i = 0; i < n_taps; ++i)
+          {
+            const auto s = std::complex<double>(windows[j][i]);
+            const auto t = static_cast<double>(bank[j * arm_stride + 2 * i]);
+            want += s * t;
+            bound += std::abs(s) * std::abs(t);
+          }
+          INFO("gather taps=" << n_taps << " count=" << count << " j=" << j);
+          check(y[j], want, bound);
+        }
+      }
+    }
+  }
+  simd::reset_arch();
+}

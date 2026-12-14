@@ -16,6 +16,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <random>
 #include <sstream>
@@ -29,9 +30,12 @@
 namespace
 {
 
+// The build tree's vectors, unless SIGCPP_VECTORS_DIR names another copy: a
+// cross-built binary runs on a board that has no source tree.
 auto vectors_path(const char* name) -> std::string
 {
-  return std::string(SIGCPP_VECTORS_DIR) + "/" + name;
+  const char* dir = std::getenv("SIGCPP_VECTORS_DIR");
+  return std::string(dir != nullptr && *dir != '\0' ? dir : SIGCPP_VECTORS_DIR) + "/" + name;
 }
 
 // Data lines of a vector file: '#' comments and blank lines skipped.

@@ -60,6 +60,22 @@ namespace sig::detail::fft_dit
 // Columns per twiddle group, and the values of one group's row pair.
 inline constexpr std::size_t TW_GROUP = 4;
 inline constexpr std::size_t TW_ROW = 8;
+// Twiddle row layout, one per architecture so every target in a binary reads
+// the same table. Full rows hold a row of cosines and a row of sines, each
+// value duplicated over its complex pair, so x86 multiplies by them straight
+// from memory. Compact rows hold each twiddle once as (cos, sin), half the
+// size; a kernel splits them with two permutes. On a Cortex-A53, where the
+// full table crowded the data out of L2, compact measured 1.18x faster at N = 16384
+// (L2 refills 1718 -> 599 per transform) and 1.29x at 65536, and was never
+// slower; on AVX2 it was 7% slower at 1024 and only 4% faster at 65536.
+#if defined(__aarch64__) || defined(_M_ARM64)
+inline constexpr bool TW_COMPACT = true;
+#else
+inline constexpr bool TW_COMPACT = false;
+#endif
+inline constexpr std::size_t TW_PER = TW_COMPACT ? 2 : 4;            // floats per twiddle
+inline constexpr std::size_t TW_RSTRIDE = TW_COMPACT ? TW_ROW : 2 * TW_ROW; // floats per leg in a group
+inline constexpr std::size_t TW_SIN = TW_COMPACT ? 1 : TW_ROW;       // sin's offset from cos
 
 // Enough for any length a 64-bit size can hold: 4 * 3^39 > 2^64.
 inline constexpr std::size_t MAX_STAGES = 42;
@@ -150,7 +166,7 @@ struct layout_t
 
 [[nodiscard]] constexpr auto stage_tw_size(std::size_t radix, std::size_t sub_len) noexcept -> std::size_t
 {
-  return (radix - 1) * 4 * sub_len + prime_const_size(radix);
+  return (radix - 1) * TW_PER * sub_len + prime_const_size(radix);
 }
 
 [[nodiscard]] constexpr auto log2_exact(std::size_t n) noexcept -> unsigned
@@ -288,20 +304,28 @@ constexpr auto fill_stage_twiddles(T* tw, std::size_t radix, std::size_t sub_len
   const std::size_t span = radix * sub_len;
   for (std::size_t j0 = 0; j0 < sub_len; j0 += TW_GROUP)
   {
-    T* group = tw + (j0 / TW_GROUP) * (radix - 1) * 2 * TW_ROW;
+    T* group = tw + (j0 / TW_GROUP) * (radix - 1) * TW_RSTRIDE;
     for (std::size_t r = 1; r < radix; ++r)
     {
-      T* row = group + (r - 1) * 2 * TW_ROW;
+      T* row = group + (r - 1) * TW_RSTRIDE;
       for (std::size_t jj = 0; jj < TW_GROUP; ++jj)
       {
         // Reduced modulo the span so the phase argument stays small.
         const uint64_t e = (static_cast<uint64_t>(r) * static_cast<uint64_t>(j0 + jj)) % static_cast<uint64_t>(span);
         const double angle = -2.0 * PI<double> * static_cast<double>(e) / static_cast<double>(span);
         const auto sc = cx::sincos_double(angle);
-        row[2 * jj] = static_cast<T>(sc.cos);
-        row[2 * jj + 1] = static_cast<T>(sc.cos);
-        row[TW_ROW + 2 * jj] = static_cast<T>(sc.sin);
-        row[TW_ROW + 2 * jj + 1] = static_cast<T>(sc.sin);
+        if constexpr (TW_COMPACT)
+        {
+          row[2 * jj] = static_cast<T>(sc.cos);
+          row[2 * jj + 1] = static_cast<T>(sc.sin);
+        }
+        else
+        {
+          row[2 * jj] = static_cast<T>(sc.cos);
+          row[2 * jj + 1] = static_cast<T>(sc.cos);
+          row[TW_ROW + 2 * jj] = static_cast<T>(sc.sin);
+          row[TW_ROW + 2 * jj + 1] = static_cast<T>(sc.sin);
+        }
       }
     }
   }
@@ -348,7 +372,7 @@ constexpr auto fill_twiddles(T* tw, const layout_t& lay) noexcept -> void
     fill_stage_twiddles(tw + st.tw_offset, st.radix, st.sub_len);
     if (is_prime_radix(st.radix))
     {
-      fill_prime_consts(tw + st.tw_offset + (st.radix - 1) * 4 * st.sub_len, st.radix);
+      fill_prime_consts(tw + st.tw_offset + (st.radix - 1) * TW_PER * st.sub_len, st.radix);
     }
   }
   if (lay.pow2 && lay.first_radix == 8)
@@ -383,8 +407,8 @@ template <typename T>
 [[nodiscard]] constexpr auto twiddle(const T* tw, std::size_t radix, std::size_t j, std::size_t r) noexcept
     -> std::complex<T>
 {
-  const T* row = tw + (j / TW_GROUP) * (radix - 1) * 2 * TW_ROW + (r - 1) * 2 * TW_ROW + 2 * (j % TW_GROUP);
-  return {row[0], row[TW_ROW]};
+  const T* row = tw + (j / TW_GROUP) * (radix - 1) * TW_RSTRIDE + (r - 1) * TW_RSTRIDE + 2 * (j % TW_GROUP);
+  return {row[0], row[TW_SIN]};
 }
 
 // x * w forward, x * conj(w) inverse.
@@ -718,7 +742,7 @@ constexpr auto dit_stage_prime(
     bool inverse,
     std::size_t j_begin = 0) noexcept -> void
 {
-  const T* c = tw + (radix - 1) * 4 * sub_len;
+  const T* c = tw + (radix - 1) * TW_PER * sub_len;
   std::array<std::complex<T>, MAX_PRIME_RADIX> x{};
   for (std::size_t base = 0; base < n; base += radix * sub_len)
   {

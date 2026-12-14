@@ -176,6 +176,42 @@ is a compile error at the old call site, not a silent change of meaning.
   (found with `perf`: one dependency chain, IPC 0.88). 2.4-2.8x faster from
   4 KB (0.375 to 0.136 cycles a byte), 1.7x on 1500-byte packets and 2.1x at
   384 bytes; shorter inputs are unchanged.
+- AArch64, measured on a Cortex-A53 at 2.016 GHz (an Arduino UNO Q, the
+  in-order core of the deployed ARM boards); [docs/benchmarks.md](docs/benchmarks.md#4-cortex-a53-arduino-uno-q)
+  has the whole comparison:
+  - Block FIR (`fir_block`, and through it the FIR filters, decimators,
+    interpolators and the PFB channelizer): eight outputs per pass for unit
+    stride, four otherwise, with four independent accumulators and `fmla` by
+    lane, where the generic loop ran one load-bound chain. 2.2-2.8x faster
+    (129 taps: 18.7 to 8.3 ms per 65536 samples, from 0.92x liquid-dsp to
+    2.07x); decimator x4 1.9x, interpolator x4 2.1x, channelizer 1.3x.
+  - CRC-32 and CRC-32C use the `crc32` instructions when the CPU has them
+    (`HWCAP_CRC32`), three streams interleaved and merged with the same shift
+    tables as x86 (now shared, `scalar::CRC32_SHIFT`). 20x faster: 4.5 GB/s,
+    97x liquid-dsp.
+  - int16 turbo decoding, 16 frames or 16 windows (`decode_batch`): a NEON
+    kernel holding the state metrics in registers and prefetching the alpha
+    rows ahead, bit-exact with the other targets. K = 6144: 16 frames 1.04 to
+    2.00 Mb/s, 16 windows 2.06 to 3.41 Mb/s, against turbofec's 1.55 Mb/s
+    (built through sse2neon), which was ahead of the 16-frame decoder before.
+  - Float max-log turbo decoding of one frame: the recursions in NEON, the
+    eight states as even and odd halves so a step is two max operations and
+    a pair of permutes. 1.34x faster (K = 6144: 0.91 to 1.22 Mb/s), with the
+    same error rates. Exact log-map still runs in scalar code there.
+  - FM modulator: a NEON phase accumulator and sine/cosine, two chains of
+    four samples interleaved, bit for bit the scalar output. 1.9x faster
+    (1134 to 604 us per 65536 samples), from 0.69x liquid-dsp to 1.30x.
+  - Power-of-two FFT tables: each twiddle stored once as (cos, sin) instead
+    of as duplicated cosine and sine rows, half the size
+    (`fft_dit::TW_COMPACT`, AArch64 only). The full table had crowded the
+    data out of L2: at 16384 points L2 refills fell from 1718 to 599 per
+    transform. 1.18x faster at 16384 and 1.29x at 65536, and no length
+    slower; both are now ahead of FFTW's `FFTW_ESTIMATE` plans, by 1.04-1.15x
+    and 1.10-1.26x across runs, where they were at 0.88x and 0.93x. x86
+    keeps the full rows, where the compact ones were 7% slower at 1024
+    points.
+- The reference-vector tests read `SIGCPP_VECTORS_DIR` when it is set, so a
+  cross-built test binary can run on a board that has no source tree.
 - [docs/stability.md](docs/stability.md): what is tested where, what is
   stable, and what each part guarantees.
 - Continuous integration (`.github/workflows/ci.yml`): the test suite on every
