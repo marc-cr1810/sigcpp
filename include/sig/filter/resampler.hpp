@@ -111,9 +111,40 @@ public:
 
     const std::size_t blocked = detail::fir_blocked_taps_size<SampleT, TapT>(m_taps_per_arm);
     if (!m_bank_rev.resize(m_interp * m_taps_per_arm, TapT{}) || !m_bank_dup.resize(m_interp * blocked, TapT{}) ||
-        !m_delay.configure(m_taps_per_arm))
+        !m_delay.configure(m_taps_per_arm) ||
+        !m_sched.resize(3 * m_interp + 2 * (m_interp <= SCHED_BLOCK ? SCHED_BLOCK / m_interp * m_interp : 0)))
     {
       return std::unexpected(error_e::out_of_memory);
+    }
+    // The schedule repeats every L outputs: from arm 0, output t of the period
+    // uses arm sched_arm[t], and sched_step[t] more inputs reach the next
+    // output's window. sched_at[a] is where arm a falls in the period.
+    {
+      uint32_t* sched_arm = m_sched.data();
+      uint32_t* sched_step = sched_arm + m_interp;
+      uint32_t* sched_at = sched_step + m_interp;
+      std::size_t a = 0;
+      for (std::size_t t = 0; t < m_interp; ++t)
+      {
+        sched_arm[t] = static_cast<uint32_t>(a);
+        sched_at[a] = static_cast<uint32_t>(t);
+        sched_step[t] = static_cast<uint32_t>((a + m_decim) / m_interp);
+        a = (a + m_decim) % m_interp;
+      }
+      // Whole periods to a block, from the start of a period: output k's
+      // window ends block_off[k] samples after the first's, with arm
+      // block_arm[k].
+      m_sched_block = m_interp <= SCHED_BLOCK ? SCHED_BLOCK / m_interp * m_interp : 0;
+      uint32_t* block_arm = sched_at + m_interp;
+      uint32_t* block_off = block_arm + m_sched_block;
+      uint32_t off = 0;
+      for (std::size_t k = 0; k < m_sched_block; ++k)
+      {
+        block_arm[k] = sched_arm[k % m_interp];
+        block_off[k] = off;
+        off += sched_step[k % m_interp];
+      }
+      m_sched_block_len = off;
     }
 
     // Scale unity-DC prototype by L so average DC power across L arms equals 1.0.
@@ -223,66 +254,84 @@ public:
     // arbitrary-ratio resampler uses with interpolation switched off.
     if constexpr (detail::resamp_block_available<SampleT, TapT>())
     {
-      constexpr std::size_t BLOCK = 256;
-      std::array<uint32_t, BLOCK> pos{};
-      std::array<uint32_t, BLOCK> arm{};
-      std::array<float, BLOCK> frc{};
-      const std::size_t decim_whole = m_decim / m_interp;
-      const std::size_t decim_rem = m_decim % m_interp;
-      while (out_idx < out.size() && in_idx >= taps)
+      constexpr std::size_t BLOCK = SCHED_BLOCK;
+      std::array<uint32_t, BLOCK> pos;
+      std::array<uint32_t, BLOCK> arm;
+      std::array<float, BLOCK> frc;
+      const uint32_t* sched_arm = m_sched.data();
+      const uint32_t* sched_step = sched_arm + m_interp;
+      const uint32_t* block_arm = sched_step + 2 * m_interp;
+      const uint32_t* block_off = block_arm + m_sched_block;
+      const std::size_t period = m_interp;
+      // `end` is one past the newest sample of the next output's window, and
+      // `t` that output's place in the period. Window positions come from the
+      // tables made at configure, with no division: measured on x86 (3/2, 16
+      // taps), working the schedule out output by output took 40% of the
+      // time, the kernel the rest. From the start of a period, a block of
+      // whole periods whose last window ends within `in` takes its arms from
+      // the table as they are and its positions from one add per output;
+      // otherwise outputs are taken one at a time while their windows end
+      // within `in`.
+      std::size_t end = in_idx + m_in_needed;
+      std::size_t t = m_sched.data()[2 * period + m_arm];
+      std::size_t last_end = 0;
+      bool produced = false;
+      const std::size_t limit = in.size();
+      // Complex samples take the duplicated bank, real ones the bank as is.
+      const TapT* bank = complex_sample_c<SampleT> ? m_bank_dup.data() : m_bank_rev.data();
+      if (in_idx >= taps && out_idx < out.size())
       {
-        std::size_t nb = 0;
-        std::size_t bi = in_idx;
-        std::size_t needed = m_in_needed;
-        std::size_t a = m_arm;
-        bool starved = false;
-
-        const std::size_t room = std::min(BLOCK, out.size() - out_idx);
-        while (nb < room)
+        while (out_idx < out.size() && end <= limit)
         {
-          // Take the samples this output still needs, or all there are.
-          const std::size_t take = std::min(needed, in.size() - bi);
-          bi += take;
-          needed -= take;
-          if (needed > 0)
+          const std::size_t room = std::min(BLOCK, out.size() - out_idx);
+          const std::size_t whole = m_sched_block;
+          if (t == 0 && whole != 0 && room >= whole && end + block_off[whole - 1] <= limit)
           {
-            starved = true;
-            break;
+            const std::size_t first = end - taps;
+            for (std::size_t k = 0; k < whole; ++k)
+            {
+              pos[k] = static_cast<uint32_t>(first + block_off[k]);
+            }
+            simd::resamp_arb_block(in.data(), bank, bank, pos.data(), block_arm, frc.data(), whole, taps, false,
+                                   out.data() + out_idx);
+            last_end = end + block_off[whole - 1];
+            end += m_sched_block_len;
+            out_idx += whole;
+            produced = true;
+            continue;
           }
-          // The newest sample of this window is in[bi - 1], so the oldest is
-          // in[bi - taps].
-          pos[nb] = static_cast<uint32_t>(bi - taps);
-          arm[nb] = static_cast<uint32_t>(a);
-          ++nb;
-
-          // a + decim = (a + rem) + whole * interp, with a + rem < 2 * interp:
-          // a compare instead of an integer divide (tens of cycles on small cores).
-          const std::size_t next = a + decim_rem;
-          const bool wraps = next >= m_interp;
-          needed = decim_whole + (wraps ? 1U : 0U);
-          a = wraps ? next - m_interp : next;
+          // Up to the start of the next period, or as far as room and input
+          // allow.
+          std::size_t nb = 0;
+          do
+          {
+            pos[nb] = static_cast<uint32_t>(end - taps);
+            arm[nb] = sched_arm[t];
+            last_end = end;
+            end += sched_step[t];
+            t = t + 1 == period ? 0 : t + 1;
+            ++nb;
+          } while (nb < room && end <= limit && (t != 0 || whole == 0));
+          simd::resamp_arb_block(in.data(), bank, bank, pos.data(), arm.data(), frc.data(), nb, taps, false,
+                                 out.data() + out_idx);
+          out_idx += nb;
+          produced = true;
         }
-
-        if (nb == 0)
+        // Stopped by output room: consumed up to the last output's window, as
+        // the prologue leaves it, whether or not the next window fits in `in`.
+        // Stopped by input: all of `in` consumed, the rest of the next window
+        // still needed.
+        if (produced && out_idx == out.size())
         {
-          in_idx = bi;
-          m_in_needed = needed;
-          m_arm = a;
-          break;
+          in_idx = last_end;
+          m_in_needed = end - last_end;
         }
-
-        // Complex samples take the duplicated bank, real ones the bank as is.
-        const TapT* bank = complex_sample_c<SampleT> ? m_bank_dup.data() : m_bank_rev.data();
-        simd::resamp_arb_block(in.data(), bank, bank, pos.data(), arm.data(), frc.data(), nb,
-                               taps, false, out.data() + out_idx);
-        out_idx += nb;
-        in_idx = bi;
-        m_in_needed = needed;
-        m_arm = a;
-        if (starved)
+        else
         {
-          break;
+          in_idx = limit;
+          m_in_needed = end - limit;
         }
+        m_arm = sched_arm[t];
       }
     }
 
@@ -298,6 +347,12 @@ private:
   // The bank in the layout the block kernel wants; fir.hpp's
   // fill_fir_blocked_taps is the one place that layout is produced.
   aligned_buffer_t<TapT> m_bank_dup;
+  // The output schedule over one period of L outputs: arms, input steps, and
+  // each arm's place in the period (see configure).
+  aligned_buffer_t<uint32_t> m_sched;
+  static constexpr std::size_t SCHED_BLOCK = 256;
+  std::size_t m_sched_block = 0;
+  std::size_t m_sched_block_len = 0;
   mirrored_delay_t<SampleT, std::dynamic_extent> m_delay;
   std::size_t m_interp = 1;
   std::size_t m_decim = 1;

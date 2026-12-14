@@ -3,6 +3,8 @@
 
 #include <cmath>
 #include <complex>
+#include <algorithm>
+#include <random>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
@@ -355,4 +357,81 @@ TEST_CASE("Resamplers run whole buffers for every sample type, not only complex 
   check([](auto s) { return polyphase_resampler_t<decltype(s)>(1, 5, 16, 60.0); }, "polyphase 1/5");
   check([](auto s) { return arbitrary_resampler_t<decltype(s)>(0.7183, 16, 64, 60.0); }, "arbitrary 0.7183");
   check([](auto s) { return arbitrary_resampler_t<decltype(s)>(1.37, 16, 64, 60.0); }, "arbitrary 1.37");
+}
+
+// The rational resampler takes whole periods of its output schedule as blocks
+// and the rest one output at a time, so where a call stops -- out of input or
+// out of output room, mid-period or on a period boundary -- is bookkeeping it
+// must get right. Any chunking, down to one sample in and one out, has to give
+// the outputs of one call over the whole buffer: the same number, and the same
+// values to float rounding. Not the same bits: outputs whose window reaches
+// back into the previous call take the scalar dot product, the rest the SIMD
+// kernel, and the two round differently. Includes periods longer than a block
+// (441, 300) and a period of one (1/5, 1/1).
+TEST_CASE("Rational resampling gives the same outputs for every chunking of input and output", "[filter][resampler]")
+{
+  constexpr std::size_t N = 6000;
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<float> u(-1.0F, 1.0F);
+  std::vector<std::complex<float>> xc(N);
+  std::vector<float> xr(N);
+  for (std::size_t i = 0; i < N; ++i)
+  {
+    xc[i] = {u(rng), u(rng)};
+    xr[i] = u(rng);
+  }
+
+  const auto check = [&](const auto& x, std::size_t l, std::size_t m, std::size_t taps)
+  {
+    using T = typename std::remove_cvref_t<decltype(x)>::value_type;
+    polyphase_resampler_t<T> whole(l, m, taps, 60.0);
+    std::vector<T> ref(N * l / m + 16);
+    const auto io = whole.process(std::span<const T>(x), std::span<T>(ref));
+    REQUIRE(io.consumed == N);
+    for (const std::size_t max_in : {std::size_t{1}, std::size_t{7}, std::size_t{4000}})
+    {
+      for (const std::size_t max_out : {std::size_t{1}, std::size_t{5}, std::size_t{3000}})
+      {
+        INFO(l << "/" << m << " taps " << taps << " in chunks to " << max_in << ", out room to " << max_out);
+        polyphase_resampler_t<T> r(l, m, taps, 60.0);
+        std::vector<T> got;
+        std::vector<T> buf(max_out);
+        std::size_t ip = 0;
+        while (ip < N)
+        {
+          const std::size_t ci = std::min<std::size_t>(N - ip, 1 + rng() % max_in);
+          const std::size_t room = 1 + rng() % max_out;
+          const auto step = r.process(std::span<const T>(x.data() + ip, ci), std::span<T>(buf.data(), room));
+          if (step.consumed == 0 && step.produced == 0)
+          {
+            break;
+          }
+          got.insert(got.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(step.produced));
+          ip += step.consumed;
+        }
+        // Outputs still owed for the samples already taken.
+        for (auto step = r.process({}, std::span<T>(buf)); step.produced > 0; step = r.process({}, std::span<T>(buf)))
+        {
+          got.insert(got.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(step.produced));
+        }
+        REQUIRE(got.size() == io.produced);
+        double worst = 0.0;
+        for (std::size_t i = 0; i < got.size(); ++i)
+        {
+          worst = std::max(worst, static_cast<double>(std::abs(got[i] - ref[i])));
+        }
+        REQUIRE(worst < 1e-5);
+      }
+    }
+  };
+
+  const std::size_t ratios[][2] = {{3, 2}, {2, 3}, {160, 147}, {1, 5}, {5, 1}, {1, 1}, {441, 160}, {300, 1}, {256, 255}};
+  for (const auto& q : ratios)
+  {
+    for (const std::size_t taps : {std::size_t{3}, std::size_t{16}, std::size_t{33}})
+    {
+      check(xc, q[0], q[1], taps);
+      check(xr, q[0], q[1], taps);
+    }
+  }
 }

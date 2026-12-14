@@ -332,6 +332,12 @@ is a compile error at the old call site, not a silent change of meaning.
     window energy as a running sum. It reports the same detections as calling
     `step()` on every sample, with scores equal to rounding, and leaves the
     same state. A53, 63-sample preamble: 2.7 to 15.5 MS/s; x86 5.8x.
+- Faster rational resampling: `polyphase_resampler_t` works its output
+  schedule out once at `configure` (which arm and how far the input moves,
+  over one period of L outputs) and fills its blocks from that table, a
+  whole number of periods at a time. Before, working the schedule out output
+  by output was 38-45% of the time on x86. Output is bit for bit the same.
+  x86, 16 taps: 3/2 1.42x, 2/3 1.32x, 160/147 1.30x; Cortex-A53 1.12-1.14x.
 - Long power-of-two FFTs on ARM (float, from 65536 points) run in four
   steps: column transforms a block of 16 columns at a time, the twiddles,
   then row transforms, so the data passes through memory twice instead of
