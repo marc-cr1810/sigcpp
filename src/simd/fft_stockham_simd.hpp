@@ -46,6 +46,7 @@
 #include <array>
 #include <complex>
 #include <cstddef>
+#include <utility>
 
 namespace sig::simd::detail
 {
@@ -156,14 +157,19 @@ struct fft_stockham_simd
       x[2] = Ops::sub(a0, b0);
       Ops::template pm_rot<Inv>(a1, b1, x[1], x[3]);
     }
+    else if constexpr (R == 9)
+    {
+      // Three by three, as the decimation-in-time stages: fewer operations
+      // than the symmetric butterfly below at R = 9.
+      fft_dit_simd<Ops>::template dft9<Inv>(x);
+    }
     else
     {
       // Symmetric butterfly (fft_dit::dft_odd): pairing z_j with z_{R-j}
       // leaves (R-1)/2 sums and differences scaled by reals. Holds for any
-      // odd R, prime or not, so radix 9 needs nothing of its own.
+      // odd R, prime or not.
       static_assert(R % 2 == 1, "radix must be 2, 4 or odd");
       constexpr unsigned H = (R - 1) / 2;
-      using c = sig::detail::fft_dit::odd_consts<T, R>;
       v sum[H + 1];
       v dif[H + 1];
       v total = x[0];
@@ -175,21 +181,26 @@ struct fft_stockham_simd
       }
       const v z0 = x[0];
       x[0] = total;
-      for (unsigned u = 1; u <= H; ++u)
-      {
-        v r = Ops::madd(z0, sum[1], c::COS[u - 1]);
-        v q = Ops::scale(dif[1], c::SIN[u - 1]);
-        for (unsigned j = 2; j <= H; ++j)
-        {
-          // For a composite R, j * u can be a multiple of R (3 * 3 for 9):
-          // cos 0 = 1 and sin 0 = 0 there.
-          const unsigned mm = (j * u) % R;
-          r = (mm == 0) ? Ops::add(r, sum[j]) : Ops::madd(r, sum[j], c::COS[mm - 1]);
-          q = (mm == 0) ? q : Ops::madd(q, dif[j], c::SIN[mm - 1]);
-        }
-        Ops::template pm_rot<Inv>(r, q, x[u], x[R - u]);
-      }
+      odd_pairs<Inv, R>(x, z0, sum, dif, std::make_index_sequence<H>{});
     }
+  }
+
+  // Outputs u and R - u of the symmetric butterfly, each u a constant
+  // (fft_dit_simd::odd_rq).
+  template <bool Inv, unsigned R, std::size_t... U>
+  SIG_ALWAYS_INLINE static auto odd_pairs(v* x, v z0, const v* sum, const v* dif, std::index_sequence<U...>) noexcept
+      -> void
+  {
+    (odd_pair<Inv, R, U + 1>(x, z0, sum, dif), ...);
+  }
+
+  template <bool Inv, unsigned R, unsigned U>
+  SIG_ALWAYS_INLINE static auto odd_pair(v* x, v z0, const v* sum, const v* dif) noexcept -> void
+  {
+    v r;
+    v q;
+    fft_dit_simd<Ops>::template odd_rq<R, U>(z0, sum, dif, r, q);
+    Ops::template pm_rot<Inv>(r, q, x[U], x[R - U]);
   }
 
   // Vectors a radix-R butterfly holds (R = 0: the largest prime radix).

@@ -532,6 +532,9 @@ struct neon64_fft_ops
   using T = float;
   using v = float32x4_t;
   static constexpr std::size_t K = 2;
+  // Two vectors of columns a pass in the radix-3 and radix-5 DIT stages: an
+  // in-order core cannot overlap one column's chain with the next on its own.
+  static constexpr bool ODD_TWO_COLUMNS = true;
 
   SIG_ALWAYS_INLINE static auto load(const std::complex<float>* p) noexcept -> v
   {
@@ -616,6 +619,7 @@ struct neon64_fft_ops_f64
   using T = double;
   using v = float64x2_t;
   static constexpr std::size_t K = 1;
+  static constexpr bool ODD_TWO_COLUMNS = true;
 
   SIG_ALWAYS_INLINE static auto load(const std::complex<double>* p) noexcept -> v
   {

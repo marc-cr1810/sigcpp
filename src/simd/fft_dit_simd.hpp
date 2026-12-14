@@ -27,6 +27,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace sig::simd::detail
 {
@@ -187,51 +188,241 @@ struct fft_dit_simd
     }
   }
 
+  // Whether the target asks for two vectors of columns a pass in the radix-3
+  // and radix-5 stages (Ops::ODD_TWO_COLUMNS): NEON, with 32 registers and an
+  // in-order core to feed. On AVX2, with 16, it spilled: 5-9% slower at 1200,
+  // 1400, 3840 and 7500 points in float.
+  static constexpr auto odd_two_columns() noexcept -> bool
+  {
+    if constexpr (requires { Ops::ODD_TWO_COLUMNS; })
+    {
+      return Ops::ODD_TWO_COLUMNS;
+    }
+    else
+    {
+      return false;
+    }
+  }
+
   // Odd radix P, legs in natural order, by the symmetric butterfly of
-  // fft_dit::dft_odd run lane-wise: K columns per vector.
+  // fft_dit::dft_odd run lane-wise: K columns per vector. Where the target
+  // asks, radices 3 and 5 take two vectors of columns a pass, every load before any arithmetic and
+  // every store after it: one column's butterfly is a single chain of
+  // dependent operations, and on an in-order core (Cortex-A53) the next
+  // column's could not start until it drained. The radix-3 stages took half
+  // the stage time of a 2016-point transform that way.
   template <bool Inv, unsigned P>
   static auto stage_odd(std::complex<T>* data, const T* tw, std::size_t n, std::size_t l) noexcept -> void
   {
-    constexpr unsigned H = (P - 1) / 2;
-    using c = sig::detail::fft_dit::odd_consts<T, P>;
+    constexpr std::size_t U = (P <= 5 && odd_two_columns()) ? 2 : 1;
     for (std::size_t base = 0; base < n; base += P * l)
+    {
+      std::complex<T>* p = data + base;
+      std::size_t j = 0;
+      for (; j + U * K <= l; j += U * K)
+      {
+        odd_columns<Inv, P, U>(p, tw, l, j);
+      }
+      for (; j < l; j += K)
+      {
+        odd_columns<Inv, P, 1>(p, tw, l, j);
+      }
+    }
+  }
+
+  // r += s cos(2 pi m / P), q += d sin(2 pi m / P), for a constant m; m = 0
+  // (a composite P) adds s alone.
+  template <unsigned P, unsigned M>
+  SIG_ALWAYS_INLINE static auto odd_term(v& r, v& q, v s, v d) noexcept -> void
+  {
+    using c = sig::detail::fft_dit::odd_consts<T, P>;
+    if constexpr (M == 0)
+    {
+      r = Ops::add(r, s);
+    }
+    else
+    {
+      r = Ops::madd(r, s, c::COS[M - 1]);
+      q = Ops::madd(q, d, c::SIN[M - 1]);
+    }
+  }
+
+  // Output pair U of the symmetric odd butterfly, before the rotation:
+  // r = z0 + sum_k cos(2 pi k U / P) sum[k], q = sum_k sin(2 pi k U / P) dif[k],
+  // k = 1 .. (P-1)/2 in that order. A fold over a compile-time k and U, so
+  // every constant is known where it is used: written as loops over u and k,
+  // GCC left them rolled at P = 11 and 13, computed (k u) mod P with a multiply
+  // and subtract and loaded each constant as a scalar, one long chain through
+  // all the outputs (radix 13 at 1183 points on a Cortex-A53).
+  template <unsigned P, unsigned U, std::size_t... J>
+  SIG_ALWAYS_INLINE static auto odd_rq(v z0, const v* sum, const v* dif, v& r, v& q, std::index_sequence<J...>) noexcept
+      -> void
+  {
+    using c = sig::detail::fft_dit::odd_consts<T, P>;
+    r = Ops::madd(z0, sum[1], c::COS[U - 1]);
+    q = Ops::scale(dif[1], c::SIN[U - 1]);
+    (odd_term<P, ((J + 2) * U) % P>(r, q, sum[J + 2], dif[J + 2]), ...);
+  }
+
+  template <unsigned P, unsigned U>
+  SIG_ALWAYS_INLINE static auto odd_rq(v z0, const v* sum, const v* dif, v& r, v& q) noexcept -> void
+  {
+    odd_rq<P, U>(z0, sum, dif, r, q, std::make_index_sequence<(P - 1) / 2 - 1>{});
+  }
+
+  // Output pair U for each of M vectors of columns.
+  template <bool Inv, unsigned P, std::size_t M, unsigned U>
+  SIG_ALWAYS_INLINE static auto odd_pair_cols(
+      const v* z0,
+      const v (*sum)[(P + 1) / 2],
+      const v (*dif)[(P + 1) / 2],
+      v (*lo)[(P + 1) / 2],
+      v (*hi)[(P + 1) / 2]) noexcept -> void
+  {
+    for (std::size_t m = 0; m < M; ++m)
+    {
+      v r;
+      v q;
+      odd_rq<P, U>(z0[m], sum[m], dif[m], r, q);
+      const v rq = Ops::template rot<Inv>(q);
+      lo[m][U] = Ops::add(r, rq);
+      hi[m][U] = Ops::sub(r, rq);
+    }
+  }
+
+  template <bool Inv, unsigned P, std::size_t M, std::size_t... U>
+  SIG_ALWAYS_INLINE static auto odd_pairs_cols(
+      const v* z0,
+      const v (*sum)[(P + 1) / 2],
+      const v (*dif)[(P + 1) / 2],
+      v (*lo)[(P + 1) / 2],
+      v (*hi)[(P + 1) / 2],
+      std::index_sequence<U...>) noexcept -> void
+  {
+    (odd_pair_cols<Inv, P, M, U + 1>(z0, sum, dif, lo, hi), ...);
+  }
+
+  // U vectors of columns from j of one radix-P group of a stage.
+  template <bool Inv, unsigned P, std::size_t U>
+  SIG_ALWAYS_INLINE static auto odd_columns(std::complex<T>* p, const T* tw, std::size_t l, std::size_t j0) noexcept
+      -> void
+  {
+    constexpr unsigned H = (P - 1) / 2;
+    v x[U][P];
+    for (std::size_t m = 0; m < U; ++m)
+    {
+      const std::size_t j = j0 + m * K;
+      const T* group = tw + (j / GROUP) * (P - 1) * RSTRIDE;
+      const std::size_t jj = j % GROUP;
+      x[m][0] = Ops::load(p + j);
+      for (unsigned r = 1; r < P; ++r)
+      {
+        x[m][r] = leg<Inv, P>(p + r * l + j, group, jj, r);
+      }
+    }
+    v sum[U][H + 1];
+    v dif[U][H + 1];
+    v total[U];
+    for (std::size_t m = 0; m < U; ++m)
+    {
+      total[m] = x[m][0];
+      for (unsigned k = 1; k <= H; ++k)
+      {
+        sum[m][k] = Ops::add(x[m][k], x[m][P - k]);
+        dif[m][k] = Ops::sub(x[m][k], x[m][P - k]);
+        total[m] = Ops::add(total[m], sum[m][k]);
+      }
+    }
+    // Fused multiply-adds, written out: the library builds with
+    // -ffp-contract=off, so nothing is fused that the code does not ask for.
+    v z0[U];
+    for (std::size_t m = 0; m < U; ++m)
+    {
+      z0[m] = x[m][0];
+    }
+    v lo[U][H + 1];
+    v hi[U][H + 1];
+    odd_pairs_cols<Inv, P, U>(z0, sum, dif, lo, hi, std::make_index_sequence<H>{});
+    for (std::size_t m = 0; m < U; ++m)
+    {
+      const std::size_t j = j0 + m * K;
+      Ops::store(p + j, total[m]);
+      for (unsigned u = 1; u <= H; ++u)
+      {
+        Ops::store(p + u * l + j, lo[m][u]);
+        Ops::store(p + (P - u) * l + j, hi[m][u]);
+      }
+    }
+  }
+
+  // Lane-wise DFT of three, (a, b, c) in place.
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto dft3(v& a, v& b, v& c) noexcept -> void
+  {
+    const v sum = Ops::add(b, c);
+    const v q = Ops::scale(Ops::sub(b, c), static_cast<T>(sig::detail::fft_dit::DFT3_S));
+    const v r = Ops::madd(a, sum, T{-0.5});
+    a = Ops::add(a, sum);
+    Ops::template pm_rot<Inv>(r, q, b, c);
+  }
+
+  // x * exp(-+ i theta) for a constant theta.
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto twiddle_const(v x, long double c, long double s) noexcept -> v
+  {
+    return Ops::madd(Ops::scale(x, static_cast<T>(c)), Ops::template rot<Inv>(x), static_cast<T>(s));
+  }
+
+  // Lane-wise natural-order DFT of nine as fft_dit::dft9: three DFTs of
+  // three down the columns x[a + 3b], the constant twiddles w_9^(a k1), three
+  // along the rows, then a 3 x 3 transpose of the registers (free: the
+  // compiler renames them). The Stockham radix-9 stages use it too.
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto dft9(v* x) noexcept -> void
+  {
+    namespace fd = sig::detail::fft_dit;
+    dft3<Inv>(x[0], x[3], x[6]);
+    dft3<Inv>(x[1], x[4], x[7]);
+    dft3<Inv>(x[2], x[5], x[8]);
+    x[4] = twiddle_const<Inv>(x[4], fd::DFT9_C1, fd::DFT9_S1);
+    x[5] = twiddle_const<Inv>(x[5], fd::DFT9_C2, fd::DFT9_S2);
+    x[7] = twiddle_const<Inv>(x[7], fd::DFT9_C2, fd::DFT9_S2);
+    x[8] = twiddle_const<Inv>(x[8], fd::DFT9_C4, fd::DFT9_S4);
+    dft3<Inv>(x[0], x[1], x[2]);
+    dft3<Inv>(x[3], x[4], x[5]);
+    dft3<Inv>(x[6], x[7], x[8]);
+    // x[3 k1 + k2] holds output k1 + 3 k2.
+    v t = x[1];
+    x[1] = x[3];
+    x[3] = t;
+    t = x[2];
+    x[2] = x[6];
+    x[6] = t;
+    t = x[5];
+    x[5] = x[7];
+    x[7] = t;
+  }
+
+  template <bool Inv>
+  static auto stage9(std::complex<T>* data, const T* tw, std::size_t n, std::size_t l) noexcept -> void
+  {
+    for (std::size_t base = 0; base < n; base += 9 * l)
     {
       std::complex<T>* p = data + base;
       for (std::size_t j = 0; j < l; j += K)
       {
-        const T* group = tw + (j / GROUP) * (P - 1) * RSTRIDE;
+        const T* group = tw + (j / GROUP) * 8 * RSTRIDE;
         const std::size_t jj = j % GROUP;
-        v x[P];
+        v x[9];
         x[0] = Ops::load(p + j);
-        for (unsigned r = 1; r < P; ++r)
+        for (unsigned r = 1; r < 9; ++r)
         {
-          x[r] = leg<Inv, P>(p + r * l + j, group, jj, r);
+          x[r] = leg<Inv, 9>(p + r * l + j, group, jj, r);
         }
-        v sum[H + 1];
-        v dif[H + 1];
-        v total = x[0];
-        for (unsigned k = 1; k <= H; ++k)
+        dft9<Inv>(x);
+        for (unsigned u = 0; u < 9; ++u)
         {
-          sum[k] = Ops::add(x[k], x[P - k]);
-          dif[k] = Ops::sub(x[k], x[P - k]);
-          total = Ops::add(total, sum[k]);
-        }
-        Ops::store(p + j, total);
-        for (unsigned u = 1; u <= H; ++u)
-        {
-          // Fused multiply-adds, written out: the library builds with
-          // -ffp-contract=off, so nothing is fused that the code does not ask for.
-          v r = Ops::madd(x[0], sum[1], c::COS[u - 1]);
-          v q = Ops::scale(dif[1], c::SIN[u - 1]);
-          for (unsigned k = 2; k <= H; ++k)
-          {
-            const unsigned m = (k * u) % P;
-            r = Ops::madd(r, sum[k], c::COS[m - 1]);
-            q = Ops::madd(q, dif[k], c::SIN[m - 1]);
-          }
-          const v rq = Ops::template rot<Inv>(q);
-          Ops::store(p + u * l + j, Ops::add(r, rq));
-          Ops::store(p + (P - u) * l + j, Ops::sub(r, rq));
+          Ops::store(p + u * l + j, x[u]);
         }
       }
     }
@@ -459,6 +650,9 @@ struct fft_dit_simd
       return;
     case 7:
       inverse ? stage_odd<true, 7>(data, tw, n, sub_len) : stage_odd<false, 7>(data, tw, n, sub_len);
+      return;
+    case 9:
+      inverse ? stage9<true>(data, tw, n, sub_len) : stage9<false>(data, tw, n, sub_len);
       return;
     case 11:
       inverse ? stage_odd<true, 11>(data, tw, n, sub_len) : stage_odd<false, 11>(data, tw, n, sub_len);

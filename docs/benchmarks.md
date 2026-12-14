@@ -268,23 +268,23 @@ On this core FFTW's `FFTW_MEASURE` plans ran slower than its `FFTW_ESTIMATE` one
 
 | N | class | sigcpp | FFTW estimate | ratio |
 |---|---|---:|---:|---:|
-| 64 | pow2 | 0.455 | 0.549 | 1.21× |
+| 64 | pow2 | 0.456 | 0.549 | 1.20× |
 | 256 | pow2 | 2.27 | 2.45 | 1.08× |
 | 512 | pow2 | 5.70 | 5.88 | 1.03× |
 | 1024 | pow2 | 16.5 | 16.1 | 0.98× |
-| 4096 | pow2 | 91.3 | 118 | 1.29× |
-| 16384 | pow2 | 579 | 669 | 1.15× |
-| 65536 | pow2 | 6676 | 8431 | 1.26× |
-| 240 | 5-smooth | 2.45 | 2.40 | 0.98× |
-| 1200 | 5-smooth | 25.2 | 26.0 | 1.03× |
-| 6144 | 5-smooth | 171 | 232 | 1.35× |
-| 1183 | 7-13-smooth | 39.9 | 34.8 | **0.87×** |
-| 1408 | 7-13-smooth | 26.3 | 34.2 | 1.30× |
-| 2016 | 7-13-smooth | 47.3 | 39.1 | **0.83×** |
-| 1009 | prime | 90.9 | 142 | 1.56× |
-| 4093 | prime | 606 | 636 | 1.05× |
+| 4096 | pow2 | 91.4 | 117 | 1.28× |
+| 16384 | pow2 | 582 | 666 | 1.14× |
+| 65536 | pow2 | 6691 | 7760 | 1.16× |
+| 240 | 5-smooth | 2.43 | 2.40 | 0.99× |
+| 1200 | 5-smooth | 23.6 | 26.0 | 1.10× |
+| 6144 | 5-smooth | 165 | 231 | 1.40× |
+| 1183 | 7-13-smooth | 24.8 | 35.2 | 1.42× |
+| 1408 | 7-13-smooth | 26.5 | 33.7 | 1.27× |
+| 2016 | 7-13-smooth | 40.0 | 39.1 | 0.98× |
+| 1009 | prime | 91.7 | 142 | 1.55× |
+| 4093 | prime | 605 | 639 | 1.06× |
 
-The power-of-two tables store each twiddle once on AArch64, half the x86 layout. With the full table, 16384 and 65536 points were behind FFTW (0.88× and 0.93×): perf counted 1718 L2 refills per 16384-point transform, against 599 now and FFTW's 242. FFTW's time at 65536 varies by about 15% from run to run (7283–8431 µs), so that ratio ranges from 1.10× to 1.26×. 512 points runs as two passes of 16 and 32 points, and 240 as 12 and 20: the 8 × 64 and 15 × 16 splits they had (tuned on AVX2) took 6.87 and 2.72 µs here, and the 64-point codelet spills on this core. The lengths still behind FFTW are 1183 and 2016, whose radix-3 and radix-13 stages each make a pass of their own.
+The power-of-two tables store each twiddle once on AArch64, half the x86 layout. With the full table, 16384 and 65536 points were behind FFTW (0.88× and 0.93×): perf counted 1718 L2 refills per 16384-point transform, against 599 now and FFTW's 242. FFTW's time at 65536 varies by about 15% from run to run (7283–8431 µs), so that ratio ranges from 1.10× to 1.26×. 512 points runs as two passes of 16 and 32 points, and 240 as 12 and 20: the 8 × 64 and 15 × 16 splits they had (tuned on AVX2) took 6.87 and 2.72 µs here, and the 64-point codelet spills on this core. 1183 and 2016 were the lengths behind FFTW (0.87× and 0.83×). 1183 = 7 · 13 · 13 had its radix-13 butterflies left as loops by GCC, computing each constant's index (k u mod 13) and loading the constant at run time in one chain through all the outputs; written as compile-time folds, 1183 went from 39.9 to 24.8 µs. 2016 = 4 · 9 · 7 · 8 now runs its two factors of 3 as one radix-9 stage, and the radix-3 and radix-5 stages take two vectors of columns a pass: 47.3 to 40.0 µs, level with FFTW, whose time at 2016 varies from run to run (39.1 and 53.4 µs in this run's two rows).
 
 ### Blocks (µs per 65536 samples or symbols, liquid-dsp as reference)
 
@@ -326,4 +326,4 @@ Every sigcpp decoder gives the same bit and block error rates as before its NEON
 
 **The modulators.** QPSK and QAM modulation looked each symbol up through a chain of byte loads, shifts and ors, then a table load waiting on it and a store waiting on that: 15 cycles a QPSK symbol and 22 a 64-QAM one, which an in-order core cannot overlap. A symbol's bits now come from one load and one multiply, four symbols a pass. GMSK modulation ran a FIR step, a phase wrap and a sine/cosine per sample, 200 cycles each; it now runs the Gaussian pulse through the block FIR and the phase through the FM modulator's NEON kernel. The real-valued block FIR under it was the generic one-output-at-a-time loop: now sixteen outputs a pass, 4.7× faster at 17 taps, 3.4× at 33, 2.7× at 65.
 
-**Still behind on this core:** exact log-map turbo decoding, which runs in scalar code here (turbofec has no exact mode to compare with, but it is 30× slower than sigcpp's own max-log decoder); and FFT lengths 1183 and 2016 in the first table.
+**Still behind on this core:** exact log-map turbo decoding, which runs in scalar code here (turbofec has no exact mode to compare with, but it is 30× slower than sigcpp's own max-log decoder).

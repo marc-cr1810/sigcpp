@@ -252,6 +252,18 @@ is a compile error at the old call site, not a silent change of meaning.
 - GMSK/GFSK modulation in float (`gfsk_modulator_t<float>`): a block at a
   time, the Gaussian pulse through the block FIR and the phase through the FM
   modulator's kernel on a 32-bit turn count, instead of a FIR step, a float
+- FFT odd-radix butterflies (radix 3 to 13, every target): written as folds
+  over compile-time indices instead of loops. GCC had left the radix-11 and
+  -13 loops rolled, computing each constant's index (k u mod P) and loading
+  the constant at run time, one chain through all the outputs. Cortex-A53:
+  1183 points 39.9 to 24.8 us (0.87x FFTW's `FFTW_ESTIMATE` plans to 1.42x),
+  2197 1.7x, other lengths with a factor of 11 or 13 1.2-1.3x. x86: 1183
+  1.6x and 2197 1.9x on SSE4.1, 1.1-1.4x in scalar code, level on AVX2.
+- FFT radix 9: two factors of 3 run as one stage (a 3 x 3 butterfly) in the
+  decimation-in-time and Stockham kernels. On NEON the radix-3 and radix-5
+  stages also take two vectors of columns a pass. Cortex-A53: 2016 points
+  47.3 to 40.0 us (0.83x FFTW to level), 900 to 6300 points with a factor of 9
+  1.15-1.25x; x86: 1.0-1.1x.
   phase wrap and a sine/cosine per sample. 4.3x faster on the A53 (1.24x
   liquid-dsp to 5.41x) and 2.4x on x86 (0.94x to 2.0x). The output moves by
   rounding: it stays within 3e-5 of the double-precision modulator, as
