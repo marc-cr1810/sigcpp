@@ -140,6 +140,9 @@ consteval auto all_stages_steppable() noexcept -> bool
 
 } // namespace detail
 
+template <typename InT, std::size_t TileN, typename... Stages>
+class buffered_pipe_t;
+
 // Compile-time L1-cache-tiled DSP pipeline (`Stage0 | Stage1 | ... | StageN`).
 //
 // Fuses an arbitrary sequence of 1:1, decimating, interpolating, and fractional
@@ -230,6 +233,19 @@ public:
   explicit constexpr pipe_chain_t(std::tuple<Stages...> stages) noexcept
       : m_stages(std::move(stages))
   {
+  }
+
+  // The same stages in a chain that keeps its tiles between process() calls,
+  // for input of type InT, so that every stage runs on full tiles however
+  // little each call brings; see buffered_pipe_t. Stages bound by reference
+  // stay bound. BufTileN fixes the tile size; by default the chain's own.
+  template <typename InT, std::size_t BufTileN = TileN>
+  [[nodiscard]] constexpr auto buffered() && noexcept -> buffered_pipe_t<InT, BufTileN, Stages...>
+  {
+    static_assert(!detail::IS_STAGE_FAILURE_V<pipe_output_for_t<InT>>,
+                  "pipe_chain_t::buffered<InT>: a stage of this chain cannot take what the stage before it "
+                  "produces from InT; pipe_output_for_t<InT> names the stage.");
+    return buffered_pipe_t<InT, BufTileN, Stages...>(pipe_chain_t<BufTileN, Stages...>(std::move(m_stages)));
   }
 
   [[nodiscard]] constexpr auto stages() noexcept -> std::tuple<Stages...>&
@@ -464,6 +480,9 @@ public:
   }
 
 private:
+  template <typename, std::size_t, typename...>
+  friend class buffered_pipe_t;
+
   static constexpr std::size_t NO_FLUSH = ~std::size_t{0};
 
   template <typename InT, std::size_t... Bs>
@@ -613,7 +632,51 @@ private:
     std::size_t admitted = 0;
     std::size_t produced = 0;
     bool progress = false;
+    // Run a stage on a part-filled tile once everything upstream has drained.
+    // Always so for process(); a buffered_pipe_t clears it, so its stages wait
+    // for full tiles, and sets it only to flush or preroll.
+    bool drain = true;
   };
+
+  // The tiles a buffered_pipe_t keeps between calls: one per boundary, as
+  // process_tiled() puts on the stack.
+  template <typename InT, std::size_t TILE, typename Seq>
+  struct held_tiles_impl_t;
+
+  template <typename InT, std::size_t TILE, std::size_t... Bs>
+  struct held_tiles_impl_t<InT, TILE, std::index_sequence<Bs...>>
+  {
+    using type = std::tuple<static_buffer_t<mid_type_at_t<InT, Bs>, TILE>...>;
+  };
+
+  template <typename InT, std::size_t TILE>
+  using held_tiles_t = typename held_tiles_impl_t<InT, TILE, std::make_index_sequence<NUM_STAGES - 1>>::type;
+
+  // One buffered_pipe_t call: the same sweeps as run_rounds(), over tiles
+  // that outlive it. Input is taken while tile 0 has room, with no bound from
+  // `out`: what `out` cannot take waits in the tiles for the next call.
+  template <typename InT, std::size_t TILE, typename TilesTuple, typename Prof>
+  constexpr auto run_held(
+      TilesTuple& tiles,
+      tile_state_t& st,
+      std::span<const InT> in,
+      std::span<pipe_output_for_t<InT>> out,
+      Prof* prof,
+      bool drain) noexcept -> io_count_t
+  {
+    st.consumed = 0;
+    st.admitted = in.size();
+    st.produced = 0;
+    st.drain = drain;
+    do
+    {
+      st.progress = false;
+      sweep<InT, 0, TILE>(tiles, st, in, out, prof);
+    } while (st.progress);
+    m_consumed += st.consumed;
+    m_produced += st.produced;
+    return {st.consumed, st.produced};
+  }
 
   // Each stage runs on a full tile, not on whatever the stage before it made
   // from one tile of input. The difference is a decimator: run once per input
@@ -722,7 +785,7 @@ private:
       {
         upstream_done = upstream_done && st.fill[j] == 0;
       }
-      if (n > 0 && (n == TILE || st.stalled[K - 1] || upstream_done))
+      if (n > 0 && (n == TILE || st.stalled[K - 1] || (st.drain && upstream_done)))
       {
         const std::span<const cur_in_t> cur_in = src.span().first(n);
         io_count_t io{};
@@ -755,6 +818,308 @@ private:
   std::tuple<Stages...> m_stages;
   uint64_t m_consumed = 0;
   uint64_t m_produced = 0;
+  std::size_t m_flush_left = NO_FLUSH;
+};
+
+// A pipe that keeps its tiles between process() calls: `(a | b | c).buffered<InT>()`.
+//
+// pipe_chain_t finishes every call: each sample a call admits is through the
+// chain by the return, which is what lets its tiles live on the stack. It also
+// means no stage runs on more than one call's worth of input. Fed 64 samples a
+// call, every stage is called with 64 (16 after a x4 decimator) and pays its
+// per-call setup that often, so the tiles only help calls larger than a tile.
+// Here every stage waits for a full tile instead, whatever size the calls
+// are: the input is gathered into a tile of its own before the first stage,
+// except whole tiles of a large call, which go straight from the caller's
+// span. The receiver of docs/benchmarks.md, ms per 1M in:
+//
+//   samples a call   64     256    1024   4096   all at once
+//   pipe_chain_t     23.7   12.5   9.53   8.70   8.85
+//   buffered         8.99   8.77   8.71   8.66   8.64
+//
+// What it costs:
+// * Latency. A stage runs when its input tile is full, so output trails input
+//   by up to a tile at every boundary and one at the input, each counted at
+//   its own rate: up to 22528 input samples for that receiver (2048-sample
+//   tiles; the two after its x4 decimator hold 8192 inputs' worth each).
+//   held() says how much is waiting; flush() drains it.
+// * Size. The tiles are members, not stack: sizeof grows by them (72 KB for
+//   that receiver). PIPE_TILE_AUTO sizes the tiles between stages by the same
+//   budget as pipe_chain_t's stack tiles; the input tile comes on top.
+// * Bursts. One call can write far more than its input implies, when it
+//   completes a tile. What does not fit in `out` waits in the chain, and
+//   process() takes only the input the tiles have room for, reporting the
+//   rest as not consumed. max_burst(n) is the room with which a call of n
+//   samples always takes them all.
+//
+// The input type is fixed because the tiles hold the samples between calls.
+// Positions, delay, profiling, flush() and preroll() work as on pipe_chain_t.
+template <typename InT, std::size_t TileN, typename... Stages>
+class buffered_pipe_t
+{
+  using chain_t = pipe_chain_t<TileN, Stages...>;
+
+public:
+  using input_t = InT;
+  using output_t = typename chain_t::template pipe_output_for_t<InT>;
+  using profile_t = typename chain_t::profile_t;
+  static constexpr std::size_t NUM_STAGES = chain_t::NUM_STAGES;
+
+  [[nodiscard]] static consteval auto tile_samples() noexcept -> std::size_t
+  {
+    return chain_t::template tile_samples<InT>();
+  }
+
+  explicit constexpr buffered_pipe_t(chain_t chain) noexcept
+      : m_chain(std::move(chain))
+  {
+  }
+
+  [[nodiscard]] constexpr auto stages() noexcept -> std::tuple<Stages...>&
+  {
+    return m_chain.stages();
+  }
+
+  [[nodiscard]] constexpr auto stages() const noexcept -> const std::tuple<Stages...>&
+  {
+    return m_chain.stages();
+  }
+
+  template <std::size_t Idx>
+  [[nodiscard]] constexpr auto stage() noexcept -> auto&
+  {
+    return m_chain.template stage<Idx>();
+  }
+
+  template <std::size_t Idx>
+  [[nodiscard]] constexpr auto stage() const noexcept -> const auto&
+  {
+    return m_chain.template stage<Idx>();
+  }
+
+  // Resets every stage and the counts, and empties the tiles.
+  constexpr auto reset() noexcept -> void
+  {
+    m_chain.reset();
+    m_state = {};
+    m_in_fill = 0;
+    m_flush_left = NO_FLUSH;
+  }
+
+  // Samples taken from the input, including those still in the tiles, and
+  // written to the output, since construction or reset().
+  [[nodiscard]] constexpr auto consumed() const noexcept -> uint64_t
+  {
+    return m_chain.consumed() + m_in_fill;
+  }
+
+  [[nodiscard]] constexpr auto produced() const noexcept -> uint64_t
+  {
+    return m_chain.produced();
+  }
+
+  // As pipe_chain_t: positions depend on the stages, not on what is held.
+  template <bool Enable = true>
+  [[nodiscard]] constexpr auto input_position(sample_pos_t out) const noexcept -> sample_pos_t
+  {
+    return m_chain.template input_position<Enable>(out);
+  }
+
+  [[nodiscard]] constexpr auto input_position(uint64_t out_index) const noexcept -> sample_pos_t
+  {
+    return m_chain.input_position(out_index);
+  }
+
+  template <bool Enable = true>
+  [[nodiscard]] constexpr auto output_position(sample_pos_t in) const noexcept -> sample_pos_t
+  {
+    return m_chain.template output_position<Enable>(in);
+  }
+
+  template <bool Enable = true>
+  [[nodiscard]] constexpr auto group_delay() const noexcept -> double
+  {
+    return m_chain.template group_delay<Enable>();
+  }
+
+  [[nodiscard]] constexpr auto flush_length() const noexcept -> std::size_t
+  {
+    return m_chain.flush_length();
+  }
+
+  // Input samples waiting in the tiles, counted at the input rate: how far
+  // the output trails the input beyond the stages' own delay.
+  template <bool Enable = true>
+  [[nodiscard]] constexpr auto held() const noexcept -> double
+  {
+    if constexpr (NUM_STAGES == 1)
+    {
+      return static_cast<double>(m_in_fill);
+    }
+    else
+    {
+      std::array<double, NUM_STAGES> slope{};
+      std::array<double, NUM_STAGES> delay{};
+      m_chain.template collect_rates<NUM_STAGES - 1, Enable>(
+          sample_pos_t{static_cast<int64_t>(m_chain.produced()), 0.0}, slope, delay);
+      double total = static_cast<double>(m_in_fill);
+      double in_per_sample = 1.0;
+      for (std::size_t k = 0; k + 1 < NUM_STAGES; ++k)
+      {
+        in_per_sample *= slope[k];
+        total += static_cast<double>(m_state.fill[k]) * in_per_sample;
+      }
+      return total;
+    }
+  }
+
+  // Room in `out` with which a call of `in_size` samples is sure to take them
+  // all: what they and the input tile can become, plus what every other tile
+  // can become. An upper bound; most calls write far less.
+  [[nodiscard]] constexpr auto max_burst(std::size_t in_size) const noexcept -> std::size_t
+  {
+    return (in_size + TILE) * m_chain.template downstream_expansion_from<0>() +
+           tiles_burst(std::make_index_sequence<NUM_STAGES - 1>{});
+  }
+
+  // Takes input while the tiles have room and runs every stage whose input
+  // tile is full. Returns the input taken and the output written; input not
+  // taken is for the next call. An empty `in` still moves along what was
+  // waiting for room in `out`.
+  constexpr auto process(std::span<const InT> in, std::span<output_t> out) noexcept -> io_count_t
+  {
+    m_flush_left = NO_FLUSH;
+    return run(in, out, static_cast<profile_t*>(nullptr), false);
+  }
+
+  // The same, recording each stage's calls, samples and time in `profile`.
+  constexpr auto process(std::span<const InT> in, std::span<output_t> out, profile_t& profile) noexcept
+      -> io_count_t
+  {
+    m_flush_left = NO_FLUSH;
+    return run(in, out, &profile, false);
+  }
+
+  // End of a burst: run what the tiles hold through to `out`, then feed zeros
+  // until the output representing the last real input has come out, as
+  // pipe_chain_t::flush(). With too little room it stops early; call it again
+  // and it continues. The next process() call ends the flush.
+  constexpr auto flush(std::span<output_t> out) noexcept -> io_count_t
+  {
+    if (m_flush_left == NO_FLUSH)
+    {
+      m_flush_left = flush_length();
+    }
+    constexpr std::size_t CHUNK = 256;
+    std::array<InT, CHUNK> zeros{};
+    io_count_t total{};
+    while (total.produced < out.size())
+    {
+      const std::size_t n = std::min<std::size_t>(CHUNK, m_flush_left);
+      const auto io = run(std::span<const InT>(zeros.data(), n), out.subspan(total.produced),
+                          static_cast<profile_t*>(nullptr), true);
+      total.consumed += io.consumed;
+      total.produced += io.produced;
+      m_flush_left -= io.consumed;
+      if (io.consumed == 0 && io.produced == 0)
+      {
+        break;
+      }
+    }
+    return total;
+  }
+
+  // Start of a burst: run `history` all the way through and discard what
+  // comes out, tiles included, so the first output of the next call is
+  // settled, as pipe_chain_t::preroll().
+  constexpr auto preroll(std::span<const InT> history) noexcept -> void
+  {
+    std::array<output_t, 256> sink{};
+    std::size_t done = 0;
+    while (true)
+    {
+      const auto io = run(history.subspan(done), std::span<output_t>(sink), static_cast<profile_t*>(nullptr), true);
+      done += io.consumed;
+      if (io.consumed == 0 && io.produced == 0)
+      {
+        break;
+      }
+    }
+  }
+
+private:
+  static constexpr std::size_t NO_FLUSH = ~std::size_t{0};
+  static constexpr std::size_t TILE = tile_samples();
+
+  using tiles_t = typename chain_t::template held_tiles_t<InT, TILE>;
+  using state_t = typename chain_t::tile_state_t;
+
+  template <std::size_t... Bs>
+  [[nodiscard]] constexpr auto tiles_burst(std::index_sequence<Bs...>) const noexcept -> std::size_t
+  {
+    return (std::size_t{0} + ... + (TILE * m_chain.template downstream_expansion_from<Bs + 1>()));
+  }
+
+  // The first stage waits for a full tile too: input is gathered in m_in
+  // until a tile's worth has come. Whole tiles of a large call go to it
+  // straight from the caller's span, so only the part of a call short of a
+  // tile is copied. Draining (flush, preroll) runs it on whatever is there.
+  template <typename Prof>
+  constexpr auto run(std::span<const InT> in, std::span<output_t> out, Prof* prof, bool drain) noexcept
+      -> io_count_t
+  {
+    std::size_t taken = 0;
+    std::size_t produced = 0;
+    while (true)
+    {
+      const std::size_t left = in.size() - taken;
+      io_count_t io{};
+      std::size_t copied = 0;
+      if (m_in_fill == 0 && (left >= TILE || (drain && left > 0)))
+      {
+        const std::size_t n = drain ? left : left / TILE * TILE;
+        io = feed(in.subspan(taken, n), out.subspan(produced), prof, drain);
+        taken += io.consumed;
+      }
+      else
+      {
+        copied = std::min(left, TILE - m_in_fill);
+        std::copy_n(in.data() + taken, copied, m_in.data() + m_in_fill);
+        m_in_fill += copied;
+        taken += copied;
+        const std::size_t ready = (m_in_fill == TILE || drain) ? m_in_fill : 0;
+        io = feed(std::span<const InT>(m_in.data(), ready), out.subspan(produced), prof, drain);
+        std::copy(m_in.data() + io.consumed, m_in.data() + m_in_fill, m_in.data());
+        m_in_fill -= io.consumed;
+      }
+      produced += io.produced;
+      if (copied == 0 && io.consumed == 0 && io.produced == 0)
+      {
+        break;
+      }
+    }
+    return {taken, produced};
+  }
+
+  template <typename Prof>
+  constexpr auto feed(std::span<const InT> in, std::span<output_t> out, Prof* prof, bool drain) noexcept
+      -> io_count_t
+  {
+    if constexpr (NUM_STAGES == 1)
+    {
+      return m_chain.template process_impl<InT>(in, out, prof);
+    }
+    else
+    {
+      return m_chain.template run_held<InT, TILE>(m_tiles, m_state, in, out, prof, drain);
+    }
+  }
+
+  chain_t m_chain;
+  static_buffer_t<InT, TILE> m_in{};
+  tiles_t m_tiles{};
+  state_t m_state{};
+  std::size_t m_in_fill = 0;
   std::size_t m_flush_left = NO_FLUSH;
 };
 

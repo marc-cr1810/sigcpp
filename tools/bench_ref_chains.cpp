@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
 // Whole chains rather than single blocks: the same receiver and transmitter
-// built four ways, on one megasample.
+// built five ways, on one megasample.
 //
 //   sig pipe        the blocks composed with operator|, run through the L1
-//                   tile (the chain's own 512-sample buffers between stages)
+//                   tiles (the chain's own buffers between stages)
+//   sig buffered    the same pipe with .buffered<In>(): its tiles are kept
+//                   between calls, so stages run on full tiles at any chunk
 //   sig blocks      the same block objects called one after another, each over
 //                   a whole chunk, with chunk-sized buffers between them
 //   liquid blocks   liquid-dsp's equivalent objects, called the same way
@@ -14,8 +16,9 @@
 // Every variant is handed the input one chunk at a time, and the chunk size is
 // the row. It is what an application controls -- the size of the reads from
 // the radio or file -- and it is what decides whether the buffers between
-// block-by-block stages fit in cache. The pipe does not care: it tiles each
-// chunk to 512 samples internally, which is the point of it.
+// block-by-block stages fit in cache. The plain pipe tiles each chunk but
+// finishes it within the call, so below a tile every stage still runs on one
+// chunk at a time; the buffered pipe does not care how large the chunks are.
 //
 // Both sigcpp variants run the identical objects and so must produce the same
 // output, to rounding; that is checked, not assumed. (It is how this benchmark
@@ -49,7 +52,7 @@ using sig::aligned_buffer_t;
 using sig::iq16_t;
 
 constexpr std::size_t TOTAL = std::size_t{1} << 20;
-constexpr std::size_t CHUNKS[] = {256, 1024, 4096, 16384, 65536, TOTAL};
+constexpr std::size_t CHUNKS[] = {64, 256, 1024, 4096, 16384, 65536, TOTAL};
 
 // Receiver: ci16 wire samples -> float -> mix to baseband -> FIR decimate by 4
 // (65 taps) -> AGC -> arbitrary resample by 0.7183 (16 taps x 64 arms, 60 dB).
@@ -113,13 +116,13 @@ struct cell_t
 auto print_header(const char* title, const char* note) -> void
 {
   std::printf("\n%s\n%s\n", title, note);
-  std::printf("%-9s %11s %11s %11s %11s   %9s %9s %9s\n", "chunk", "sig pipe", "sig blocks", "liquid blk",
-              "liquid fused", "blk/pipe", "liqB/pipe", "liqF/pipe");
-  std::printf("%s\n", std::string(102, '-').c_str());
+  std::printf("%-9s %11s %11s %11s %11s %11s   %9s %9s %9s %9s\n", "chunk", "sig pipe", "sig buffer",
+              "sig blocks", "liquid blk", "liquid fused", "blk/pipe", "blk/buf", "liqB/buf", "liqF/buf");
+  std::printf("%s\n", std::string(124, '-').c_str());
 }
 
-auto print_row(std::size_t chunk, const cell_t& pipe, const cell_t& blocks, const cell_t& lb, const cell_t& lf)
-    -> void
+auto print_row(std::size_t chunk, const cell_t& pipe, const cell_t& buf, const cell_t& blocks, const cell_t& lb,
+               const cell_t& lf) -> void
 {
   const auto ms = [](const cell_t& c) { return c.us / 1000.0; };
   char label[16];
@@ -131,8 +134,31 @@ auto print_row(std::size_t chunk, const cell_t& pipe, const cell_t& blocks, cons
   {
     std::snprintf(label, sizeof label, "%zu", chunk);
   }
-  std::printf("%-9s %8.2f ms %8.2f ms %8.2f ms %9.2f ms   %8.2fx %8.2fx %8.2fx\n", label, ms(pipe), ms(blocks),
-              ms(lb), ms(lf), blocks.us / pipe.us, lb.us / pipe.us, lf.us / pipe.us);
+  std::printf("%-9s %8.2f ms %8.2f ms %8.2f ms %8.2f ms %9.2f ms   %8.2fx %8.2fx %8.2fx %8.2fx\n", label, ms(pipe),
+              ms(buf), ms(blocks), ms(lb), ms(lf), blocks.us / pipe.us, blocks.us / buf.us, lb.us / buf.us,
+              lf.us / buf.us);
+}
+
+// A buffered pipe handed the input `chunk` samples at a time, then flushed of
+// what its tiles still hold, so it has done all the work the others have.
+template <typename Chain, typename In, typename Out>
+auto run_buffered(Chain& chain, std::span<const In> in, std::span<Out> out, std::size_t chunk) -> cell_t
+{
+  cell_t c;
+  c.us = best_us(
+      [&]
+      {
+        chain.reset();
+        std::size_t produced = 0;
+        for (std::size_t k = 0; k < in.size(); k += chunk)
+        {
+          produced += chain.process(in.subspan(k, std::min(chunk, in.size() - k)), out.subspan(produced)).produced;
+        }
+        produced += chain.flush(out.subspan(produced)).produced;
+        c.produced = produced;
+      },
+      in.size());
+  return c;
 }
 
 // ---------------------------------------------------------------- receiver
@@ -318,19 +344,27 @@ auto bench_rx(std::size_t agc_interval, const char* title, const char* note) -> 
   const auto in = wire_input();
   const std::size_t cap = static_cast<std::size_t>(static_cast<double>(TOTAL / RX_DECIM) * RX_RATE) + 1024;
   aligned_buffer_t<cf> out_pipe(cap);
+  aligned_buffer_t<cf> out_buf(cap);
   aligned_buffer_t<cf> out_blk(cap);
   aligned_buffer_t<cf> out_lq(cap);
   aligned_buffer_t<cf> out_lf(cap);
   sig_rx_t sr(agc_interval);
+  auto buffered = (sig::ci16_to_cf32_stage() | sig::mix_down_stage(sr.lo) | sr.dec | sr.agc | sr.rs).buffered<iq16_t>();
 
   print_header(title, note);
   double worst = 0.0;
   for (const std::size_t chunk : CHUNKS)
   {
     const cell_t p = rx_sig_pipe(sr, in, out_pipe.span(), chunk);
+    const cell_t f = run_buffered(buffered, std::span<const iq16_t>(in), out_buf.span(), chunk);
     const cell_t b = rx_sig_blocks(sr, in, out_blk.span(), chunk);
     worst = std::max(worst, p.produced == b.produced
                                 ? max_rel_error(out_blk.span().first(b.produced), out_pipe.span().first(p.produced))
+                                : 1.0);
+    // The buffered run is flushed, so it goes on past the others by the
+    // chain's delay; up to where they stop it must match them.
+    worst = std::max(worst, f.produced >= b.produced
+                                ? max_rel_error(out_blk.span().first(b.produced), out_buf.span().first(b.produced))
                                 : 1.0);
     cell_t lb;
     cell_t lf;
@@ -339,12 +373,12 @@ auto bench_rx(std::size_t agc_interval, const char* title, const char* note) -> 
     lb = rx_liquid_blocks(lr, in, out_lq.span(), chunk);
     lf = rx_liquid_fused(lr, in, out_lf.span(), chunk);
 #endif
-    print_row(chunk, p, b, lb, lf);
+    print_row(chunk, p, f, b, lb, lf);
   }
   // Not bit-identical, and not expected to be: where a call or tile boundary
   // falls decides whether a FIR output comes from the per-sample prologue or
   // the block kernel, which add the same products in a different order.
-  std::printf("sig pipe vs sig blocks, same objects: max rel difference %.1e (%s)\n", worst,
+  std::printf("sig pipe and buffered vs sig blocks, same objects: max rel difference %.1e (%s)\n", worst,
               worst < 1e-5 ? "rounding only" : "MISMATCH");
 }
 
@@ -370,6 +404,7 @@ auto bench_tx() -> void
   const std::span<const cf> in(syms);
   const auto h = tx_taps();
   aligned_buffer_t<iq16_t> out_pipe(TOTAL);
+  aligned_buffer_t<iq16_t> out_buf(TOTAL + 1024);
   aligned_buffer_t<iq16_t> out_blk(TOTAL);
   aligned_buffer_t<iq16_t> out_lq(TOTAL);
 
@@ -432,13 +467,22 @@ auto bench_tx() -> void
           },
           TOTAL);
     }
-    worst = std::max(worst, p.produced == b.produced ? 0.0 : 1.0);
+    cell_t f;
+    {
+      auto chain =
+          (itp | sig::mix_up_stage(lo) | sig::scale_stage(TX_GAIN) | sig::cf32_to_ci16_stage()).buffered<cf>();
+      f = run_buffered(chain, in, out_buf.span(), chunk);
+    }
+
+    worst = std::max(worst, p.produced == b.produced && f.produced >= b.produced ? 0.0 : 1.0);
     for (std::size_t i = 0; i < p.produced && i < b.produced; ++i)
     {
-      if (out_pipe[i].i != out_blk[i].i || out_pipe[i].q != out_blk[i].q)
+      for (const iq16_t x : {out_pipe[i], out_buf[i]})
       {
-        worst = std::max(worst, 1.0 / 32768.0 * std::max(std::abs(out_pipe[i].i - out_blk[i].i),
-                                                         std::abs(out_pipe[i].q - out_blk[i].q)));
+        if (x.i != out_blk[i].i || x.q != out_blk[i].q)
+        {
+          worst = std::max(worst, 1.0 / 32768.0 * std::max(std::abs(x.i - out_blk[i].i), std::abs(x.q - out_blk[i].q)));
+        }
       }
     }
 
@@ -512,9 +556,9 @@ auto bench_tx() -> void
       nco_crcf_destroy(ln);
     }
 #endif
-    print_row(chunk_out, p, b, lb, lf);
+    print_row(chunk_out, p, f, b, lb, lf);
   }
-  std::printf("sig pipe vs sig blocks, same objects: max difference %.1e of full scale%s\n", worst,
+  std::printf("sig pipe and buffered vs sig blocks, same objects: max difference %.1e of full scale%s\n", worst,
               worst == 0.0 ? " (bit-identical)" : "");
 }
 
@@ -578,9 +622,12 @@ auto bench_fm() -> void
   const std::span<const iq16_t> in(in_vec);
   const std::size_t cap = static_cast<std::size_t>(static_cast<double>(TOTAL / RX_DECIM) * FM_AUDIO_RATE) + 1024;
   aligned_buffer_t<float> out_pipe(cap);
+  aligned_buffer_t<float> out_buf(cap);
   aligned_buffer_t<float> out_blk(cap);
   aligned_buffer_t<float> out_lq(cap);
   sig_fm_t r;
+  auto buffered =
+      (sig::ci16_to_cf32_stage() | sig::mix_down_stage(r.lo) | r.dec | r.dem | r.deemph | r.rs).buffered<iq16_t>();
 
   print_header("FM broadcast receiver: ci16 1 MS/s -> mix -> decimate x4 (65 taps) -> FM demod -> 75 us de-emphasis "
                "-> resample to 48 kHz",
@@ -640,6 +687,19 @@ auto bench_fm() -> void
                                     for (std::size_t i = 0; i < p.produced; ++i)
                                     {
                                       w = std::max(w, static_cast<double>(std::abs(out_pipe[i] - out_blk[i])));
+                                    }
+                                    return w;
+                                  }()
+                                : 1.0);
+
+    const cell_t f = run_buffered(buffered, in, out_buf.span(), chunk);
+    worst = std::max(worst, f.produced >= b.produced
+                                ? [&]
+                                  {
+                                    double w = 0.0;
+                                    for (std::size_t i = 0; i < b.produced; ++i)
+                                    {
+                                      w = std::max(w, static_cast<double>(std::abs(out_buf[i] - out_blk[i])));
                                     }
                                     return w;
                                   }()
@@ -735,9 +795,10 @@ auto bench_fm() -> void
       resamp_rrrf_destroy(rs);
     }
 #endif
-    print_row(chunk, p, b, lb, lf);
+    print_row(chunk, p, f, b, lb, lf);
   }
-  std::printf("sig pipe vs sig blocks, same objects: max difference %.1e of audio full scale (%s)\n", worst,
+  std::printf("sig pipe and buffered vs sig blocks, same objects: max difference %.1e of audio full scale (%s)\n",
+              worst,
               worst < 1e-4 ? "rounding only" : "MISMATCH");
 }
 

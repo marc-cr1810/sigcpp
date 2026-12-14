@@ -1,7 +1,7 @@
 # Pipelines, Lock-Free Streaming Runtime & File I/O
 
 Modules covered:
-* `<sig/pipe.hpp>` — Layer 2 compile-time zero-allocation `operator|` pipeline fusion (`pipe_chain_t`, `make_pipeline`, `mix_down_stage`, `mix_up_stage`, `scale_stage`, `map_stage`, `tap_stage`, `ci16_to_cf32_stage`, `cf32_to_ci16_stage`, `cu8_to_cf32_stage`).
+* `<sig/pipe.hpp>` — Layer 2 compile-time zero-allocation `operator|` pipeline fusion (`pipe_chain_t`, `buffered_pipe_t`, `make_pipeline`, `mix_down_stage`, `mix_up_stage`, `scale_stage`, `map_stage`, `tap_stage`, `ci16_to_cf32_stage`, `cf32_to_ci16_stage`, `cu8_to_cf32_stage`).
 * `<sig/runtime.hpp>` — Layer 3 hosted streaming runtime (`vm_ring_buffer_t<T>`, `stream_tag_t`, `tag_ring_t`, `channel_t<T>`, `flowgraph_t`).
 * `<sig/io.hpp>` — Zero-dependency SDR & audio I/O (`iq_file_reader_t` / `iq_file_writer_t`, `wav_reader_t` / `wav_writer_t`, `sigmf_metadata_t` / `sigmf_reader_t` / `sigmf_writer_t`).
 
@@ -9,7 +9,7 @@ Modules covered:
 
 ## 1. Layer 2: Compile-Time Tiled `operator|` Pipelines
 
-Standard GNU Radio graphs copy samples into shared ring buffers between every tiny block, thrashing L1/L2 caches on every hop. Layer 2 in `sigcpp` (`<sig/pipe.hpp>`) fuses arbitrary chains of DSP stages directly via C++23 `operator|`:
+Layer 2 in `sigcpp` (`<sig/pipe.hpp>`) composes chains of DSP stages with C++23 `operator|` into one object that owns the buffers between them, tracks rate, position and delay through every stage, and resets, flushes and profiles as one. A chain made `.buffered<In>()` also decouples the DSP from the size of your reads: every stage runs on full tiles however few samples each call brings, which is where a chain beats calling its blocks yourself (see [Buffered pipes](#buffered-pipes-buffered)).
 
 * **Stack-resident tiles**: Intermediate buffers (`static_buffer_t<MidT, TileN>`), one per stage boundary, live on the stack inside `process()`. A chain sizes them itself: the largest power of two from 64 to 4096 samples whose tiles fit in `SIG_PIPE_TILE_STACK_BYTES` (64 KB hosted, 16 KB freestanding; define the macro to change it). A four-boundary `complex<float>` receiver gets 2048-sample tiles. Tiles are not cleared between calls, so small calls cost no more with large tiles. `make_pipeline<N>(...)` fixes the size instead.
 * **Full tiles at every stage**: a stage runs when its input tile is full (or everything upstream has drained), so the stages after a ×4 decimator get full tiles, not quarter tiles. A stage that takes only part of its tile keeps the rest for its next run, and every sample a call admits is through the chain by the time it returns, so nothing is held between calls.
@@ -41,7 +41,7 @@ auto ddc = sig::ci16_to_cf32_stage()
 const sig::io_count_t io = ddc.process(wire_iq16, baseband_out);
 ```
 
-**Measured cost.** On the benchmark chains a pipe runs level with calling the same blocks yourself: 2–4% behind at every chunk size from 256 samples up, and 2–7% ahead when the whole input goes in one call. Choose it for what it does rather than for speed: no buffers to size between stages, positions and delay tracked through the chain, and one object to reset, flush and profile. Against liquid-dsp the same chains are 3–6× faster either way. See [Benchmarks](benchmarks.md#2-chains-sigpipe-vs-block-by-block-vs-liquid).
+**Measured cost.** A plain pipe runs level with calling the same blocks yourself: a few percent either way at every chunk size. It finishes each call within the call, so below a tile its stages run on each call's samples, as yours would. A buffered pipe does not: fed 64 samples a call it is 2.5× faster than either on the benchmark receiver, and level from 1024 up. Against liquid-dsp the chains are 2–8× faster. See [Benchmarks](benchmarks.md#2-chains-sigpipe-vs-block-by-block-vs-liquid).
 
 When `out` is exactly full a pipe may stop a few inputs short -- it admits input only while it can prove room for everything that input may become -- and reports them as not consumed, for the next call.
 
@@ -57,6 +57,41 @@ ddc.preroll(std::span(capture).subspan(start - ddc.flush_length(), ddc.flush_len
 auto io = ddc.process(std::span(capture).subspan(start, burst_len), baseband);
 io.produced += ddc.flush<sig::iq16_t>(std::span(baseband).subspan(io.produced)).produced;
 ```
+
+### Buffered pipes: `.buffered<In>()`
+
+A plain pipe finishes every call: each sample a call admits is through the chain by the return, which is what lets its tiles live on the stack. It also means no stage ever runs on more than one call's worth of input. Fed 64 samples at a time, every stage is called with 64 samples (16 after a ×4 decimator) and pays its per-call setup that often. Radios, sound cards and sockets hand you small reads, and that is where a chain loses most of its speed.
+
+`.buffered<In>()` keeps the tiles in the chain between calls. A stage runs only when its input tile is full, and the input is gathered into a tile of its own before the first stage, so every stage runs on full tiles whatever size the calls are. Calls that bring whole tiles skip the input copy.
+
+```cpp
+auto rx = (sig::ci16_to_cf32_stage() | sig::mix_down_stage(lo) | decim | agc | resamp).buffered<sig::iq16_t>();
+
+std::vector<std::complex<float>> out(rx.max_burst(read_size));
+while (const auto chunk = radio.read(read_size))
+{
+  const auto io = rx.process(chunk, out);        // often produces 0, sometimes a burst
+  sink.write(std::span(out).first(io.produced));
+}
+(void)rx.flush(out);                             // end of stream: what the tiles hold, then the delay
+```
+
+The benchmark receiver, ms per 1M input samples, by samples per call:
+
+| per call | 64 | 256 | 1024 | 4096 | all at once |
+|---|---:|---:|---:|---:|---:|
+| plain pipe | 23.6 | 12.4 | 9.28 | 8.78 | 8.77 |
+| blocks by hand | 23.0 | 12.3 | 9.24 | 8.59 | 8.98 |
+| buffered pipe | **9.05** | **8.83** | 8.63 | 8.63 | 8.60 |
+
+What it costs, and why it is not the default:
+
+* **Latency.** Output trails input by up to a tile at every boundary and one at the input, each counted at its own rate; for that receiver, with 2048-sample tiles, up to 22528 input samples. `held()` says how many input samples' worth are waiting; `flush()` drains them.
+* **Size.** The tiles are members, not stack locals: the receiver's object holds 72 KB of them. The tiles between stages are sized by the same `SIG_PIPE_TILE_STACK_BYTES` budget as a plain pipe's, and `.buffered<In, N>()` fixes `N`.
+* **Bursts.** One call can write far more than its input implies, when it completes a tile. `max_burst(n)` is the room in `out` with which a call of `n` samples is sure to take them all. With less, what does not fit waits in the chain and `process()` reports the input it could not take, as any stage does.
+* **A fixed input type.** The tiles hold samples between calls, so the chain is built for one input type: `buffered<In>()`.
+
+Everything else works as on a plain pipe: positions (`input_position`, `output_position`, `group_delay`), `preroll()` (which also empties the tiles), `flush()`, `reset()` (which empties them) and profiling. Choose the plain pipe for offline work, where the whole input goes in at once anyway, and for loops that need every output by the end of the call; choose a buffered one for live streams read in small pieces.
 
 ### Fan-out: `tee_stage`
 

@@ -175,51 +175,68 @@ sigcpp works on unpacked bits and liquid on symbol indices; each is timed on its
 
 ## 2. Chains: `sig::pipe` vs block by block vs liquid
 
-The same three chains, run four ways on one megasample:
+The same three chains, run five ways on one megasample:
 
 - **sig pipe:** the blocks composed with `operator|`, with the tile size the chain picks (2048 samples for all three chains).
+- **sig buffered:** the same pipe made `.buffered<In>()`, so it keeps its tiles between calls ([Buffered pipes](pipelines_and_io.md#buffered-pipes-buffered)). Its run ends with `flush()`, so it does the work the others do on what its tiles still hold.
 - **sig blocks:** the same block objects, called one after another over each chunk, with chunk-sized buffers in between.
 - **liquid blocks:** liquid's equivalent objects, called the same way.
 - **liquid fused:** liquid's streaming idiom. Each sample goes through every object before the next sample starts.
 
-Every variant receives the input one chunk at a time, and the chunk size is the table's row. The two sigcpp variants run the identical objects, and their outputs agree to 2.5e-7.
+Every variant receives the input one chunk at a time, and the chunk size is the table's row. The three sigcpp variants run the identical objects, and their outputs agree to 4e-7 (the transmitter's 3.1e-5 is the ci16 quantization step). This run's absolute times are higher than earlier sections' on the same machine; compare within a table.
 
 **Receiver.** ci16 → cf32 → mix down → FIR decimate ×4 (65 taps) → AGC (gain updated every 64 samples) → arbitrary resample ×0.7183. Times are in ms per 1M samples in:
 
-| chunk | sig pipe | sig blocks | liquid blocks | liquid fused | pipe vs sig blocks | liquid vs pipe |
+| chunk | sig pipe | sig buffered | sig blocks | liquid blocks | liquid fused | buffered vs blocks |
 |---|---:|---:|---:|---:|---:|---:|
-| 256 | 12.4 | 12.0 | 43.1 | 49.9 | 4% slower | 3.5× / 4.0× slower |
-| 1024 | 9.16 | 8.96 | 44.0 | 50.1 | 2% slower | 4.8× / 5.5× slower |
-| 4096 | 8.45 | 8.25 | 44.1 | 49.7 | 2% slower | 5.2× / 5.9× slower |
-| 65536 | 8.40 | 8.17 | 44.4 | 49.7 | 3% slower | 5.3× / 5.9× slower |
-| all at once | 8.58 | 8.75 | 44.5 | 49.7 | 2% faster | 5.2× / 5.8× slower |
+| 64 | 23.6 | 9.05 | 23.0 | 57.9 | 73.9 | 2.54× |
+| 256 | 12.4 | 8.83 | 12.3 | 57.6 | 73.9 | 1.39× |
+| 1024 | 9.28 | 8.63 | 9.24 | 57.8 | 73.9 | 1.07× |
+| 4096 | 8.78 | 8.63 | 8.59 | 57.8 | 73.8 | 1.00× |
+| 16384 | 8.56 | 8.50 | 8.31 | 57.7 | 73.9 | 0.98× |
+| 65536 | 8.70 | 8.62 | 8.45 | 60.1 | 75.3 | 0.98× |
+| all at once | 8.77 | 8.60 | 8.98 | 60.1 | 73.8 | 1.04× |
 
-With the AGC updating its gain every sample, the same rate as liquid's, sigcpp takes 21.6–25.6 ms, pipe and blocks within 1% of each other, and is 1.7–2.3× faster than liquid.
+With the AGC updating its gain every sample, the same rate as liquid's:
+
+| chunk | sig pipe | sig buffered | sig blocks | liquid blocks | liquid fused | buffered vs blocks |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 | 37.0 | 23.1 | 36.7 | 57.9 | 73.8 | 1.58× |
+| 256 | 26.4 | 23.0 | 27.4 | 57.6 | 73.9 | 1.19× |
+| 1024 | 23.6 | 22.9 | 23.9 | 58.1 | 73.8 | 1.05× |
+| 4096 | 22.9 | 22.6 | 25.1 | 57.8 | 73.9 | 1.11× |
+| 16384 | 22.8 | 22.8 | 22.9 | 57.8 | 73.8 | 1.01× |
+| 65536 | 22.8 | 22.7 | 22.9 | 58.8 | 73.9 | 1.01× |
+| all at once | 22.8 | 22.6 | 23.6 | 60.0 | 73.8 | 1.04× |
 
 **Transmitter.** QPSK symbols → RRC interpolate ×4 (33 taps) → mix up → scale → ci16. Times are in ms per 1M samples out:
 
-| chunk (output samples) | sig pipe | sig blocks | liquid blocks | liquid fused |
-|---|---:|---:|---:|---:|
-| 256 | 9.12 | 8.90 | 29.4 | 29.8 |
-| 4096 | 6.60 | 6.40 | 29.4 | 29.7 |
-| 65536 | 6.58 | 6.31 | 30.4 | 29.8 |
-| all at once | 6.58 | 7.03 | 30.2 | 29.4 |
+| chunk (output samples) | sig pipe | sig buffered | sig blocks | liquid blocks | liquid fused | buffered vs blocks |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 | 17.0 | 6.98 | 16.1 | 35.1 | 37.5 | 2.31× |
+| 256 | 9.15 | 6.79 | 8.91 | 35.2 | 37.6 | 1.31× |
+| 1024 | 6.95 | 6.74 | 6.89 | 35.0 | 37.6 | 1.02× |
+| 4096 | 6.59 | 6.73 | 6.40 | 34.9 | 37.7 | 0.95× |
+| 16384 | 6.58 | 6.58 | 6.35 | 34.9 | 37.7 | 0.97× |
+| 65536 | 6.58 | 6.57 | 6.33 | 34.9 | 37.4 | 0.96× |
+| all at once | 6.57 | 6.58 | 7.07 | 35.2 | 37.8 | 1.07× |
 
 **FM broadcast receiver.** ci16 at 1 MS/s → mix down 200 kHz → FIR decimate ×4 (65 taps) → FM demodulate (75 kHz deviation) → 75 µs de-emphasis → arbitrary resample to 48 kHz. The last two stages run on real float audio, through the real-float resampler kernel. Times are in ms per 1M samples in:
 
-| chunk | sig pipe | sig blocks | liquid blocks | liquid fused |
-|---|---:|---:|---:|---:|
-| 256 | 10.7 | 10.3 | 32.2 | 35.9 |
-| 1024 | 8.49 | 8.33 | 32.3 | 35.8 |
-| 4096 | 8.14 | 7.91 | 32.5 | 35.7 |
-| 65536 | 8.40 | 8.09 | 33.0 | 35.9 |
-| all at once | 8.48 | 8.69 | 33.6 | 36.0 |
-
-In every chain the pipe and the block-by-block run agree to rounding (2.5e-7 relative for the receivers; the transmitter's 3.1e-5 is the ci16 quantization step).
+| chunk | sig pipe | sig buffered | sig blocks | liquid blocks | liquid fused | buffered vs blocks |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 | 17.2 | 8.53 | 16.5 | 46.4 | 60.8 | 1.94× |
+| 256 | 10.5 | 8.37 | 10.3 | 46.2 | 60.8 | 1.23× |
+| 1024 | 8.40 | 8.38 | 8.66 | 46.4 | 60.8 | 1.03× |
+| 4096 | 8.27 | 8.16 | 8.07 | 46.3 | 60.8 | 0.99× |
+| 16384 | 8.24 | 8.15 | 7.95 | 46.4 | 60.8 | 0.98× |
+| 65536 | 8.06 | 8.11 | 7.55 | 47.7 | 60.8 | 0.93× |
+| all at once | 8.30 | 8.93 | 8.65 | 48.5 | 60.8 | 0.97× |
 
 What this shows:
-- **sigcpp is 3–5× faster than liquid for a whole chain,** in either of liquid's styles. The gain comes from the blocks themselves.
-- **A pipe now runs level with calling the blocks yourself.** It is 2–4% behind at every chunk size, and 2–7% ahead when the whole input goes in one call, where block by block needs megabyte buffers between stages.
+- **sigcpp is 2–8× faster than liquid for a whole chain,** in either of liquid's styles. The gain comes from the blocks themselves.
+- **A plain pipe runs level with calling the blocks yourself,** a few percent either way at every chunk size. It finishes each call within the call, so below its 2048-sample tile every stage runs on each chunk as delivered, exactly as block by block does.
+- **A buffered pipe is flat.** Its stages run on full tiles whatever the chunk, so 64 samples a call costs what a megasample does: 2.5× faster than block by block on the receiver, 2.3× on the transmitter and 1.9× on the FM receiver at 64, 1.2–1.4× at 256, and level from 1024 up. No arrangement of block-by-block calls can do this, because it has nowhere to keep a partial tile.
 
 Until 0.2 the pipe was 8–20% behind. Two things closed the gap:
 
@@ -270,7 +287,7 @@ On this core FFTW's `FFTW_MEASURE` plans ran slower than its `FFTW_ESTIMATE` one
 |---|---|---:|---:|---:|
 | 64 | pow2 | 0.456 | 0.549 | 1.20× |
 | 256 | pow2 | 2.27 | 2.45 | 1.08× |
-| 512 | pow2 | 5.70 | 5.88 | 1.03× |
+| 512 | pow2 | 5.69 | 5.89 | 1.03× |
 | 1024 | pow2 | 16.5 | 16.1 | 0.98× |
 | 4096 | pow2 | 91.4 | 117 | 1.28× |
 | 16384 | pow2 | 582 | 666 | 1.14× |

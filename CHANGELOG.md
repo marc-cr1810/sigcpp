@@ -103,6 +103,15 @@ is a compile error at the old call site, not a silent change of meaning.
 - Pipe bursts: `chain.flush<InT>(out)` feeds zeros until the response to the
   last real input is out (`flush_length()` of them, resumable), and
   `chain.preroll(history)` settles a chain on samples it then discards.
+- Buffered pipes: `(a | b | c).buffered<InT>()` keeps the tiles between
+  `process()` calls, so every stage, the first included, runs on full tiles
+  whatever size the calls are. Fed 64 samples a call, the benchmark receiver
+  runs 2.5x faster than calling the blocks yourself (and than a plain pipe),
+  the transmitter 2.3x and the FM receiver 1.9x; at 1024 and up, all are level.
+  It costs latency (up to a tile per boundary, `held()` reports it), the tiles
+  in the object rather than on the stack, and bursty output (`max_burst(n)`
+  sizes `out`). Positions, `flush()`, `preroll()` and profiling work as on a
+  plain pipe.
 - Pipe fan-out: `tee_stage(branch, sink)` passes its input through and also
   feeds it to another stage or chain, whose output goes to `sink`.
 - Pipe profiling: `chain.process(in, out, profile)` counts each stage's calls,

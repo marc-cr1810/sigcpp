@@ -23,7 +23,7 @@ The version is in `include/sig/core/version.hpp` (`sig::VERSION`, `SIG_VERSION_M
 | FEC and framing | stable | |
 | file I/O (raw IQ, WAV, SigMF) | stable | |
 | SIMD primitives in `sig::simd` | evolving | kernels are added and their signatures follow the blocks that use them |
-| pipes (`sig/pipe`) | evolving | the stage contract is settled; tile sizing, flush/preroll, `tee_stage` and profiling are new in 0.2 |
+| pipes (`sig/pipe`) | evolving | the stage contract is settled; tile sizing, flush/preroll, `tee_stage`, profiling and buffered pipes are new in 0.2 |
 | runtime (`sig/runtime`: channels, tags, flowgraph) | evolving | scheduling, worker pools and the node API may change |
 
 "Stable" here means the API changes only when the changelog says so, with a migration note. It does not mean frozen: 0.2 renamed and retyped parts of every stable area to make them consistent with each other.

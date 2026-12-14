@@ -1069,3 +1069,237 @@ TEST_CASE("A pipe runs in constant evaluation", "[pipe]")
 {
   STATIC_REQUIRE(pipe_at_compile_time() == 100 + 4 * 99);
 }
+
+namespace
+{
+
+using bcf = std::complex<float>;
+
+// The receiver of docs/benchmarks.md, smaller: mix down, decimate by 4, AGC,
+// resample by 0.7183.
+struct buffered_rx_parts_t
+{
+  nco_t<float> lo{0.0731f};
+  fir_decimator_t<bcf, float, 33> dec{design_fir_lowpass<float, 33>(0.10, window_e::blackman_harris_4), 4};
+  agc_t<bcf> agc{1.0f, 0.01f};
+  arbitrary_resampler_t<bcf> rs;
+
+  buffered_rx_parts_t()
+  {
+    (void)rs.configure(0.7183, 16, 64, 60.0);
+  }
+
+  auto chain()
+  {
+    return mix_down_stage(lo) | dec | agc | rs;
+  }
+};
+
+auto buffered_test_input(std::size_t n) -> std::vector<bcf>
+{
+  std::vector<bcf> in(n);
+  for (std::size_t i = 0; i < n; ++i)
+  {
+    in[i] = bcf(std::sin(0.013f * static_cast<float>(i)), std::cos(0.007f * static_cast<float>(i * i % 1013)));
+  }
+  return in;
+}
+
+auto buffered_max_rel(std::span<const bcf> a, std::span<const bcf> b) -> float
+{
+  float worst = 0.0f;
+  float peak = 1e-30f;
+  for (std::size_t i = 0; i < a.size(); ++i)
+  {
+    worst = std::max(worst, std::abs(a[i] - b[i]));
+    peak = std::max(peak, std::abs(b[i]));
+  }
+  return worst / peak;
+}
+
+} // namespace
+
+TEST_CASE("A buffered pipe keeps its tiles between calls and writes what the pipe writes", "[pipe][buffered]")
+{
+  static constexpr std::size_t N = 20000;
+  const std::vector<bcf> in = buffered_test_input(N);
+
+  // The reference: the plain chain, the whole input in one call, then flushed.
+  buffered_rx_parts_t ref_parts;
+  auto ref = ref_parts.chain();
+  std::vector<bcf> want(N + 256);
+  const auto ref_io = ref.process(std::span<const bcf>(in), std::span<bcf>(want));
+  REQUIRE(ref_io.consumed == N);
+  std::size_t want_n = ref_io.produced;
+  want_n += ref.flush<bcf>(std::span<bcf>(want).subspan(want_n)).produced;
+  want.resize(want_n);
+
+  SECTION("Whatever size the calls, the output and positions are the plain chain's, with no allocation")
+  {
+    const std::size_t chunk = GENERATE(std::size_t{1}, std::size_t{7}, std::size_t{64}, std::size_t{333},
+                                       std::size_t{4096}, N);
+    buffered_rx_parts_t parts;
+    auto rx = parts.chain().buffered<bcf, 256>();
+    STATIC_REQUIRE(decltype(rx)::tile_samples() == 256);
+
+    std::vector<bcf> got(2 * N + 4096);
+    std::size_t n = 0;
+    std::size_t produced = 0;
+    bool took_all = true;
+    std::size_t allocations = 0;
+    {
+      sig::test::alloc_guard_t guard;
+      while (n < N)
+      {
+        const std::size_t c = std::min(chunk, N - n);
+        const auto io = rx.process(std::span<const bcf>(in).subspan(n, c),
+                                   std::span<bcf>(got).subspan(produced, rx.max_burst(c)));
+        took_all = took_all && io.consumed == c;
+        n += io.consumed;
+        produced += io.produced;
+      }
+      produced += rx.flush(std::span<bcf>(got).subspan(produced)).produced;
+      allocations = guard.allocations();
+    }
+    CHECK(took_all);
+    CHECK(allocations == 0);
+    CHECK(rx.flush(std::span<bcf>(got).subspan(produced)).produced == 0);
+    REQUIRE(produced == want_n);
+    CHECK(buffered_max_rel(std::span<const bcf>(got).first(produced), want) < 1e-6f);
+    CHECK(rx.consumed() == ref.consumed());
+    CHECK(rx.produced() == ref.produced());
+    const sample_pos_t a = rx.input_position(uint64_t{1000});
+    const sample_pos_t b = ref.input_position(uint64_t{1000});
+    CHECK(a.index == b.index);
+    CHECK_THAT(a.frac, WithinAbs(b.frac, 1e-9));
+  }
+
+  SECTION("Every stage runs on full tiles, not on each call's samples")
+  {
+    buffered_rx_parts_t parts;
+    auto rx = parts.chain().buffered<bcf, 256>();
+    decltype(rx)::profile_t profile;
+    std::vector<bcf> got(N + 4096);
+    std::size_t produced = 0;
+    for (std::size_t n = 0; n < N; n += 64)
+    {
+      produced += rx.process(std::span<const bcf>(in).subspan(n, std::min<std::size_t>(64, N - n)),
+                             std::span<bcf>(got).subspan(produced), profile).produced;
+    }
+    // The first stage too: the input is gathered into a tile before it.
+    CHECK(profile.stages[0].calls <= N / 256 + 1);
+    CHECK(profile.stages[1].calls <= N / 256 + 1);
+    CHECK(profile.stages[2].calls <= N / 4 / 256 + 1);
+    CHECK(profile.stages[3].calls <= N / 4 / 256 + 1);
+  }
+
+  SECTION("With little room in out, what does not fit waits and the input not taken is reported")
+  {
+    buffered_rx_parts_t parts;
+    auto rx = parts.chain().buffered<bcf, 256>();
+    std::vector<bcf> got(want_n + 16);
+    std::size_t n = 0;
+    std::size_t produced = 0;
+    std::size_t guard = 0;
+    while (n < N && guard++ < 10 * N)
+    {
+      const auto io = rx.process(std::span<const bcf>(in).subspan(n, std::min<std::size_t>(500, N - n)),
+                                 std::span<bcf>(got).subspan(produced, 3));
+      n += io.consumed;
+      produced += io.produced;
+    }
+    REQUIRE(n == N);
+    while (guard++ < 10 * N)
+    {
+      const auto io = rx.flush(std::span<bcf>(got).subspan(produced, 3));
+      produced += io.produced;
+      if (io.consumed == 0 && io.produced == 0)
+      {
+        break;
+      }
+    }
+    REQUIRE(produced == want_n);
+    CHECK(buffered_max_rel(std::span<const bcf>(got).first(produced), want) < 1e-6f);
+  }
+}
+
+TEST_CASE("A buffered pipe reports what it holds, resets empty, prerolls, and takes one stage", "[pipe][buffered]")
+{
+  constexpr auto LP = design_fir_lowpass<float, 33>(0.10, window_e::blackman_harris_4);
+  constexpr std::size_t N = 3000;
+  const std::vector<bcf> in = buffered_test_input(N);
+
+  SECTION("Samples short of a tile are held, counted at the input rate, and reset() drops them")
+  {
+    fir_t<bcf, float, 33> f(LP);
+    fir_decimator_t<bcf, float, 33> d(LP, 4);
+    auto rx = (f | d | scale_stage(2.0f)).buffered<bcf, 256>();
+    // Each of 100 inputs can become one output, and so can each sample of the
+    // input tile and the two between stages.
+    CHECK(rx.max_burst(100) == 100 + 3 * 256);
+
+    std::vector<bcf> out(rx.max_burst(100));
+    const auto io = rx.process(std::span<const bcf>(in).first(100), std::span<bcf>(out));
+    CHECK(io.consumed == 100);
+    CHECK(io.produced == 0);
+    CHECK_THAT(rx.held(), WithinAbs(100.0, 1e-9));
+
+    // A full tile through the decimator: 64 decimated samples, 256 inputs' worth.
+    const auto io2 = rx.process(std::span<const bcf>(in).subspan(100, 156), std::span<bcf>(out));
+    CHECK(io2.produced == 0);
+    CHECK_THAT(rx.held(), WithinAbs(256.0, 1e-9));
+
+    rx.reset();
+    CHECK(rx.held() == 0.0);
+    CHECK(rx.consumed() == 0);
+    CHECK(rx.produced() == 0);
+  }
+
+  SECTION("preroll() settles the chain and leaves nothing waiting")
+  {
+    constexpr std::size_t H = 500;
+    fir_t<bcf, float, 33> f(LP);
+    agc_t<bcf> agc(1.0f, 0.02f);
+    auto rx = (f | agc).buffered<bcf, 256>();
+    rx.preroll(std::span<const bcf>(in).first(H));
+    CHECK(rx.held() == 0.0);
+    std::vector<bcf> got(N);
+    std::size_t produced = 0;
+    for (std::size_t n = H; n < N; n += 50)
+    {
+      produced += rx.process(std::span<const bcf>(in).subspan(n, 50), std::span<bcf>(got).subspan(produced)).produced;
+    }
+    produced += rx.flush(std::span<bcf>(got).subspan(produced)).produced;
+
+    fir_t<bcf, float, 33> rf(LP);
+    agc_t<bcf> ragc(1.0f, 0.02f);
+    auto ref = rf | ragc;
+    ref.preroll(std::span<const bcf>(in).first(H));
+    std::vector<bcf> want(N);
+    std::size_t want_n = ref.process(std::span<const bcf>(in).subspan(H), std::span<bcf>(want)).produced;
+    want_n += ref.flush<bcf>(std::span<bcf>(want).subspan(want_n)).produced;
+    REQUIRE(produced == want_n);
+    CHECK(buffered_max_rel(std::span<const bcf>(got).first(produced), std::span<const bcf>(want).first(want_n)) <
+          1e-6f);
+  }
+
+  SECTION("A one-stage chain gathers its input into a tile too, and flush() writes it")
+  {
+    auto one = make_pipeline(scale_stage(2.0f)).buffered<bcf, 64>();
+    std::vector<bcf> out(64);
+    const auto io = one.process(std::span<const bcf>(in).first(10), std::span<bcf>(out));
+    CHECK(io.consumed == 10);
+    CHECK(io.produced == 0);
+    CHECK(one.held() == 10.0);
+    CHECK(one.consumed() == 10);
+    CHECK(one.flush(std::span<bcf>(out)).produced == 10);
+    CHECK(out[3] == 2.0f * in[3]);
+    CHECK(one.held() == 0.0);
+
+    // A call of whole tiles goes straight through, with nothing held.
+    const auto io2 = one.process(std::span<const bcf>(in).first(128), std::span<bcf>(out).first(64));
+    CHECK(io2.consumed == 64);
+    CHECK(io2.produced == 64);
+    CHECK(one.held() == 0.0);
+  }
+}
