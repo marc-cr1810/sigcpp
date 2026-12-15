@@ -44,7 +44,7 @@ struct world_t
   std::vector<float> msg = std::vector<float>(N);
   aligned_buffer_t<llr8_t> llr{N * 6};
   std::vector<std::uint8_t> bits = std::vector<std::uint8_t>(N * 6);
-  aligned_buffer_t<cf> big{65536}, bigo{65536};
+  aligned_buffer_t<cf> big{262144}, bigo{262144};
   float scalar_out[2]{};
 
   polyphase_resampler_t<cf> res34{3, 4, 16, 80.0};
@@ -61,6 +61,13 @@ struct world_t
   agc_t<cf> agc{1.0f, 0.01f};
   fm_modulator_t<float> fmm{0.3f};
   fft_plan_t<float> f4k, f64k;
+  // Added 2026-12-15, second round: modes the later changes touch.
+  fft_plan_t<float> f240, f1k, f256k;
+  polyphase_resampler_t<cf> res160;
+  qc_ldpc_code_t ldpc_code{wlan_ldpc_rate_e::r1_2};
+  ldpc_decoder_t ldpc{ldpc_code};
+  std::vector<float> ldpc_llr = std::vector<float>(648);
+  std::vector<std::uint8_t> ldpc_bits = std::vector<std::uint8_t>(324);
 
   world_t()
   {
@@ -73,9 +80,15 @@ struct world_t
       mag[i] = 0.5f + 0.5f * d(rng);
       msg[i] = 0.7f * std::sin(0.0628f * static_cast<float>(i));
     }
-    for (std::size_t i = 0; i < 65536; ++i)
+    for (std::size_t i = 0; i < 262144; ++i)
     {
       big[i] = {d(rng), d(rng)};
+    }
+    // Pure noise: the decoder never converges, so every call runs all its
+    // iterations.
+    for (auto& l : ldpc_llr)
+    {
+      l = 4.0f * d(rng);
     }
     (void)res32.configure(3, 2, 16, 60.0);
     (void)arb.configure(1.5, 16, 64, 60.0);
@@ -84,6 +97,10 @@ struct world_t
     corr = std::make_unique<frame_correlator_t<float>>(zc.span(), 0.75f);
     (void)f4k.configure(4096);
     (void)f64k.configure(65536);
+    (void)f240.configure(240);
+    (void)f1k.configure(1024);
+    (void)f256k.configure(262144);
+    (void)res160.configure(160, 147, 16, 60.0);
   }
 };
 
@@ -132,7 +149,13 @@ auto make_modes(world_t& w) -> std::map<std::string, ev_mode_t>
 
   // FFT (items = points).
   add("fft_4096", 4096, [&] { (void)w.f4k.forward(w.big.span().first(4096), w.bigo.span().first(4096)); }, {w.bigo.data(), 4096 * sizeof(cf)});
-  add("fft_65536", 65536, [&] { (void)w.f64k.forward(w.big.span(), w.bigo.span()); }, {w.bigo.data(), 65536 * sizeof(cf)});
+  add("fft_65536", 65536, [&] { (void)w.f64k.forward(w.big.span().first(65536), w.bigo.span().first(65536)); }, {w.bigo.data(), 65536 * sizeof(cf)});
+  add("fft_240", 240, [&] { (void)w.f240.forward(w.big.span().first(240), w.bigo.span().first(240)); }, {w.bigo.data(), 240 * sizeof(cf)});
+  add("fft_1024", 1024, [&] { (void)w.f1k.forward(w.big.span().first(1024), w.bigo.span().first(1024)); }, {w.bigo.data(), 1024 * sizeof(cf)});
+  add("fft_262144", 262144, [&] { (void)w.f256k.forward(w.big.span(), w.bigo.span()); }, {w.bigo.data(), 262144 * sizeof(cf)});
+  add("resamp_160_147", N, [&] { w.res160.reset(); (void)w.res160.process(w.a.span(), w.out.span()); }, outc(N * 160 / 147));
+  // Items = code bits times the 10 iterations every call runs.
+  add("ldpc_648_10it", 6480, [&] { (void)w.ldpc.decode(w.ldpc_code, w.ldpc_llr, w.ldpc_bits, 10); }, {w.ldpc_bits.data(), w.ldpc_bits.size()});
   return m;
 }
 } // namespace
