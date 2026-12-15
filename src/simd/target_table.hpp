@@ -40,6 +40,11 @@ namespace sig::simd::detail
 }
 inline constexpr std::size_t TWOPASS_MAX_M = 23;
 
+// Whether the NEON target runs its double-precision Stockham stages with real
+// and imaginary parts in separate registers rather than interleaved. Chosen
+// in dispatch.cpp (the f64 mode); one relaxed load.
+[[nodiscard]] auto fft_neon_f64_planar_stockham() noexcept -> bool;
+
 // Splits the vector targets also have with both lengths fixed at compile time.
 // The first eleven are those of 64, 72, 80, 96, 120, 128, 144, 160, 192, 240
 // and 256 points: with every stride a constant, the passes ran 4-16% faster on

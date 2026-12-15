@@ -15,9 +15,11 @@ for m in modes:
         md = max((abs(x - y) for x, y in zip(fa, fb)), default=0)
         print(f"{m:16s} {len(fa):8d}  {'yes' if a == b else 'no':>9s}  {nd:7d}  max |diff| {md} (integer units)")
         continue
-    n = len(a) // 4
-    fa = struct.unpack(f'{n}f', a[:4*n]); fb = struct.unpack(f'{n}f', b[:4*n])
-    nd = sum(1 for x, y in zip(fa, fb) if struct.pack('f', x) != struct.pack('f', y))
+    # The fftd_ modes write complex<double>; the rest write floats.
+    t, w = ('d', 8) if m.startswith('fftd_') else ('f', 4)
+    n = len(a) // w
+    fa = struct.unpack(f'{n}{t}', a[:w*n]); fb = struct.unpack(f'{n}{t}', b[:w*n])
+    nd = sum(1 for x, y in zip(fa, fb) if struct.pack(t, x) != struct.pack(t, y))
     rms = math.sqrt(sum(x*x for x in fa if math.isfinite(x)) / max(n, 1)) or 1.0
     md = max((abs(x - y) for x, y in zip(fa, fb) if math.isfinite(x) and math.isfinite(y)), default=0.0)
     print(f"{m:16s} {n:8d}  {'yes' if a == b else 'no':>9s}  {nd:7d}  {md/rms:.2e}")

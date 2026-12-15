@@ -275,6 +275,8 @@ struct x86_caps_t
 //   0 (vector)  every kernel in NEON;
 //   1 (dit)     decimation-in-time passes in the scalar target's code unless
 //               the layout has a prime stage of 11 or more, the rest in NEON;
+//               and the Stockham stages with real and imaginary parts in
+//               separate registers (fft_neon_f64_planar_stockham);
 //   2 (scalar)  every kernel but the Stockham stages scalar, planned as on
 //               the scalar target (for measurement).
 // The default is 1 on a narrow_neon_core(), else 0; SIGCPP_NEON_F64=
@@ -284,30 +286,50 @@ struct x86_caps_t
 // from 200 up (3840 1.28x, 11520 1.39x), but 0.77-0.94x where a radix-11 to
 // -19 stage runs (352, 1408, 2156, 6528, 9728); below 200 the NEON two-pass,
 // direct and short kernels ran 1.2-1.8x faster than any scalar route.
-[[nodiscard]] auto f64_mode() noexcept -> int
+[[nodiscard]] SIG_NOINLINE auto f64_mode_init() noexcept -> int
 {
-  static const int mode = []
+  int mode = narrow_neon_core() ? 1 : 0;
+  if (const char* e = std::getenv("SIGCPP_NEON_F64"); e != nullptr && e[0] != '\0')
   {
-    const char* e = std::getenv("SIGCPP_NEON_F64");
-    if (e != nullptr && e[0] != '\0')
-    {
-      const std::string_view v(e);
-      return v == "scalar" ? 2 : v == "dit" ? 1 : 0;
-    }
-    return narrow_neon_core() ? 1 : 0;
-  }();
+    const std::string_view v(e);
+    mode = v == "scalar" ? 2 : v == "dit" ? 1 : 0;
+  }
   return mode;
 }
 
-[[nodiscard]] auto f64_uses_scalar() noexcept -> bool
+// Read on every double-precision call, several times for a short transform
+// (32 points is about 1200 instructions on a Cortex-A53), so one relaxed load
+// and a compare rather than a function-local static's guarded call: the
+// guarded call cost 120 instructions a transform at 30 and 32 points, 10%.
+// Racing first calls compute the same value.
+inline std::atomic<int> g_f64_mode{-1};
+
+[[nodiscard]] SIG_ALWAYS_INLINE auto f64_mode() noexcept -> int
+{
+  int m = g_f64_mode.load(std::memory_order_relaxed);
+  if (m < 0) [[unlikely]]
+  {
+    m = f64_mode_init();
+    g_f64_mode.store(m, std::memory_order_relaxed);
+  }
+  return m;
+}
+
+[[nodiscard]] SIG_ALWAYS_INLINE auto f64_uses_scalar() noexcept -> bool
 {
   return f64_mode() == 2;
+}
+
+// Decimation in time scalar except at prime stages (mode 1).
+[[nodiscard]] SIG_ALWAYS_INLINE auto f64_scalar_dit() noexcept -> bool
+{
+  return f64_mode() == 1;
 }
 
 [[nodiscard]] SIG_ALWAYS_INLINE auto f64_table() noexcept -> const detail::target_table_t&
 {
   const auto& t = active_table();
-  if (t.arch == arch_e::neon64 && f64_uses_scalar())
+  if (f64_uses_scalar() && t.arch == arch_e::neon64) [[unlikely]]
   {
     if (const auto* s = table_for_arch(arch_e::scalar); s != nullptr)
     {
@@ -318,6 +340,21 @@ struct x86_caps_t
 }
 
 } // namespace
+
+namespace detail
+{
+// Measured on the UNO Q, double, every length to 600, three passes of each
+// mode in one binary: the split Stockham stages ran 1.07-1.19x faster than
+// the interleaved ones at 189, 225, 243, 250, 294, 350, 375, 378, 450, 486,
+// 490. Split decimation-in-time passes were also tried, and lost to the
+// scalar ones by 4-17% (288 0.83x, 324 0.92x, 500 0.89x) and to the
+// interleaved NEON prime stages (176, a radix-11 stage, 0.82x), so they
+// were not kept.
+auto fft_neon_f64_planar_stockham() noexcept -> bool
+{
+  return f64_mode() == 1;
+}
+} // namespace detail
 
 auto active_arch() noexcept -> arch_e
 {
@@ -611,7 +648,7 @@ auto fft_dit(
   if (in != nullptr && out != nullptr && layout.first_radix != 0 && tables_ok && scratch_ok)
   {
     const auto* tbl = &f64_table();
-    if (tbl->arch == arch_e::neon64 && f64_mode() == 1)
+    if (tbl->arch == arch_e::neon64 && f64_scalar_dit())
     {
       bool prime_stage = false;
       for (std::size_t i = 0; i < layout.stage_count; ++i)
@@ -736,7 +773,7 @@ auto fft_twopass_split(std::size_t n, double) noexcept -> std::array<std::size_t
   const arch_e arch = f64_table().arch;
   if (arch == arch_e::scalar ||
       (arch == arch_e::neon64 &&
-       (listed(TWOPASS_NEON_DOUBLE_SKIP, n) || (f64_mode() == 1 && listed(TWOPASS_NARROW_DOUBLE_SKIP, n)))))
+       (listed(TWOPASS_NEON_DOUBLE_SKIP, n) || (f64_scalar_dit() && listed(TWOPASS_NARROW_DOUBLE_SKIP, n)))))
   {
     return {0, 0};
   }
@@ -796,10 +833,11 @@ auto fft_direct_pays(std::size_t n, float) noexcept -> bool
 auto fft_direct_pays(std::size_t n, double) noexcept -> bool
 {
   // With scalar decimation in time on NEON, Bluestein (whose convolution runs
-  // it) beat the direct DFT from 79 up, by up to 1.24x (93, 94).
-  if (f64_table().arch == arch_e::neon64 && f64_mode() == 1)
+  // it) beat the direct DFT from 79 up, by up to 1.20x (93, 94), except at
+  // 97, where it ran 0.91x (best of seven passes, every length 67-100).
+  if (f64_table().arch == arch_e::neon64 && f64_scalar_dit())
   {
-    return n <= 78;
+    return n <= 78 || n == 97;
   }
   if (f64_table().arch != arch_e::scalar || n <= 66)
   {
@@ -853,7 +891,7 @@ auto fft_prefers_stockham(std::size_t n, double) noexcept -> bool
 {
   // With scalar decimation in time (f64_mode() 1) 500 ran 1.17x faster by
   // it; the rest of the lengths the rule picks were within 5% either way.
-  return active_arch() == arch_e::neon64 && neon_prefers_stockham(n, f64_mode() == 1 ? 496 : 500);
+  return active_arch() == arch_e::neon64 && neon_prefers_stockham(n, f64_scalar_dit() ? 496 : 500);
 }
 
 // Bytes of array from which four steps beat the whole-array passes, measured
@@ -871,10 +909,34 @@ auto fft_prefers_stockham(std::size_t n, double) noexcept -> bool
 //                     powers of two from 4096 (64 KB) 1.10, 8192 1.18
 //   double, Stockham: 6561 (103 KB) 1.00, 9375 (146 KB) 1.48, 12250 1.52,
 //                     13122 1.99, 54675 3.27
+// With scalar decimation in time and split Stockham stages (f64_mode() 1,
+// the Cortex-A53 default), double, every 7-smooth length from 4096 to 32768
+// and 46 to 1M: four steps over Stockham 0.71-0.98 below 6615 (103 KB), then
+// 1.13 at 7203, 1.75 at 7875, 1.5-3.1 beyond; over decimation in time
+// 0.6-0.99 to 28000 at most lengths (20000 0.73, 22500 0.69), mixed from
+// 28672 (448 KB, 0.80-1.44, most above 1.05), 1.0-2.3 from 32768 to 1M.
+// Multiples of 4096 lead from 8192 (1.15; 20480 1.22, 24576 1.37;
+// 16384 0.98).
 // Intel Core Ultra 7 155H (2 MB L2 a P-core), AVX2: none in float to 1M;
 // in double none to 430080, and from 917504 (14 MB) only some splits win
 // (1M: 512 x 2048 1.25, but 1024 x 1024, the planner's split, 0.85), so x86
 // keeps its whole-array passes.
+namespace
+{
+[[nodiscard]] auto largest_prime_factor(std::size_t n) noexcept -> std::size_t
+{
+  std::size_t largest = 1;
+  for (std::size_t p = 2; p * p <= n; ++p)
+  {
+    for (; n % p == 0; n /= p)
+    {
+      largest = p;
+    }
+  }
+  return std::max(largest, n);
+}
+} // namespace
+
 auto fft_prefers_fourstep(std::size_t n, bool via_stockham, float) noexcept -> bool
 {
   const std::size_t bytes = n * 8;
@@ -888,6 +950,20 @@ auto fft_prefers_fourstep(std::size_t n, bool via_stockham, float) noexcept -> b
 auto fft_prefers_fourstep(std::size_t n, bool via_stockham, double) noexcept -> bool
 {
   const std::size_t bytes = n * 16;
+  if (active_arch() == arch_e::neon64 && f64_scalar_dit())
+  {
+    if (via_stockham)
+    {
+      return bytes >= (std::size_t{112} << 10);
+    }
+    if (largest_prime_factor(n) < 11)
+    {
+      return bytes >= ((n % 4096 == 0) ? std::size_t{64} << 10 : std::size_t{448} << 10);
+    }
+    // A radix-11 or larger stage keeps its passes in NEON (fft_dit), so the
+    // all-NEON thresholds below hold: 26624 = 13 x 2048 (416 KB) ran 1.37x
+    // as fast as FFTW by four steps and 0.88x by the whole-array passes.
+  }
   if (active_arch() == arch_e::neon64)
   {
     if (via_stockham)

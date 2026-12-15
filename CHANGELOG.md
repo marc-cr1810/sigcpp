@@ -415,11 +415,26 @@ is a compile error at the old call site, not a silent change of meaning.
   1.05-1.39x faster from 200 points up. The two-pass, direct, short and
   Stockham kernels stay NEON, which won below 200 points; 16 two-pass splits
   that lost to the faster decimation in time are skipped, and lengths from 79
-  to 100 go to Bluestein instead of the direct DFT. Same binary, 286 double
+  to 100 except 97 go to Bluestein instead of the direct DFT. Same binary, 286 double
   lengths against FFTW's ESTIMATE plans: lengths more than 3% behind 74 to
   58; from 200 to 16383 points the median 1.04x to 1.14x FFTW (47 behind to
   34), from 16384 up 1.88x to 1.98x (1 to 0). `SIGCPP_NEON_F64=vector`
   restores all-NEON double FFTs; other ARM cores keep them by default.
+- On the same cores, Stockham stages of radix 2 to 9 in double transforms of
+  128 points or more hold real and imaginary parts in separate NEON
+  registers, two complex values a pair: 1.03-1.19x faster from 147 points
+  (243 1.12x, 378 1.18x, 486 1.19x). The double four-step thresholds there
+  now follow the faster passes (Stockham from 112 KB, decimation in time
+  from 448 KB, multiples of 4096 from 64 KB; layouts with a radix-11 or
+  larger stage keep the old ones), so 16384-32767 points no longer take
+  four steps where the whole-array passes were up to 1.56x faster, and odd
+  lengths from 7168 take them. Double lengths more than 3% behind FFTW 58 to
+  48.
+- Fixed: the earlier entry made 30- and 32-point double transforms 10-12%
+  slower on those cores (a guarded static read on every call) and 97 points
+  7% slower (sent to Bluestein); both are back to or ahead of where they
+  were. `fft_plan_t` no longer asks the dispatcher for a short kernel on
+  every call when configure found none.
 - 1280 points is a fixed two-pass split, 20 x 64: on x86 1.45x faster in
   float and 1.14x in double than decimation in time (AVX2), on SSE4.1 1.17x
   and 1.14x. A Cortex-A53 runs it 14% (float) and 37% (double) slower, so

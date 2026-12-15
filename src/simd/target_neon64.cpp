@@ -803,6 +803,101 @@ struct neon64_fft_ops_f64
   }
 };
 
+// complex<double> two values a register pair, real parts in one register and
+// imaginary parts in the other (ld2 / st2 split and join them), for the
+// Stockham stages. Multiplying by +-i is then a swap of the pair, and a
+// twiddle multiply needs no lane permutes: on a Cortex-A53, where a 128-bit
+// double operation costs two scalar ones, the permutes of the interleaved
+// form were the overhead (see fft_neon_f64_planar_stockham in dispatch.cpp).
+struct neon64_fft_ops_f64x2
+{
+  using T = double;
+  struct v
+  {
+    float64x2_t re;
+    float64x2_t im;
+  };
+  static constexpr std::size_t K = 2;
+
+  SIG_ALWAYS_INLINE static auto load(const std::complex<double>* p) noexcept -> v
+  {
+    const float64x2x2_t t = vld2q_f64(reinterpret_cast<const double*>(p));
+    return {t.val[0], t.val[1]};
+  }
+  SIG_ALWAYS_INLINE static auto store(std::complex<double>* p, v x) noexcept -> void
+  {
+    vst2q_f64(reinterpret_cast<double*>(p), float64x2x2_t{{x.re, x.im}});
+  }
+  SIG_ALWAYS_INLINE static auto add(v a, v b) noexcept -> v
+  {
+    return {vaddq_f64(a.re, b.re), vaddq_f64(a.im, b.im)};
+  }
+  SIG_ALWAYS_INLINE static auto sub(v a, v b) noexcept -> v
+  {
+    return {vsubq_f64(a.re, b.re), vsubq_f64(a.im, b.im)};
+  }
+  SIG_ALWAYS_INLINE static auto scale(v a, double s) noexcept -> v
+  {
+    return {vmulq_n_f64(a.re, s), vmulq_n_f64(a.im, s)};
+  }
+  SIG_ALWAYS_INLINE static auto madd(v acc, v x, double s) noexcept -> v
+  {
+    return {vfmaq_n_f64(acc.re, x.re, s), vfmaq_n_f64(acc.im, x.im, s)};
+  }
+  // Of two twiddles loaded as data: their cosines (re) or sines (im), which
+  // tw_mul reads from the re half.
+  SIG_ALWAYS_INLINE static auto dup_re(v x) noexcept -> v
+  {
+    return {x.re, x.re};
+  }
+  SIG_ALWAYS_INLINE static auto dup_im(v x) noexcept -> v
+  {
+    return {x.im, x.im};
+  }
+  // x (c + i s), or x (c - i s) when Inv; c = wr.re, s = wi.re.
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto tw_mul(v x, v wr, v wi) noexcept -> v
+  {
+    const float64x2_t c = wr.re;
+    const float64x2_t s = wi.re;
+    if constexpr (Inv)
+    {
+      return {vfmaq_f64(vmulq_f64(x.re, c), x.im, s), vfmsq_f64(vmulq_f64(x.im, c), x.re, s)};
+    }
+    else
+    {
+      return {vfmsq_f64(vmulq_f64(x.re, c), x.im, s), vfmaq_f64(vmulq_f64(x.im, c), x.re, s)};
+    }
+  }
+  // -i x, or +i x when Inv.
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto rot(v x) noexcept -> v
+  {
+    return Inv ? v{vnegq_f64(x.im), x.re} : v{x.im, vnegq_f64(x.re)};
+  }
+  // p = a + rot(b), m = a - rot(b), with no negation.
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto pm_rot(v a, v b, v& p, v& m) noexcept -> void
+  {
+    if constexpr (Inv)
+    {
+      p = {vsubq_f64(a.re, b.im), vaddq_f64(a.im, b.re)};
+      m = {vaddq_f64(a.re, b.im), vsubq_f64(a.im, b.re)};
+    }
+    else
+    {
+      p = {vaddq_f64(a.re, b.im), vsubq_f64(a.im, b.re)};
+      m = {vsubq_f64(a.re, b.im), vaddq_f64(a.im, b.re)};
+    }
+  }
+  // 2 x 2 complex transpose.
+  SIG_ALWAYS_INLINE static auto transpose(const v* in, v* out) noexcept -> void
+  {
+    out[0] = {vzip1q_f64(in[0].re, in[1].re), vzip1q_f64(in[0].im, in[1].im)};
+    out[1] = {vzip2q_f64(in[0].re, in[1].re), vzip2q_f64(in[0].im, in[1].im)};
+  }
+};
+
 // Decimation-in-time FFT: the shared kernels of fft_dit_simd.hpp on this target.
 using neon64_dit = fft_dit_simd<neon64_fft_ops>;
 
@@ -1778,6 +1873,20 @@ auto neon64_fft_dit_cf64(
   sig::detail::fft_dit::execute<fft_dit_simd<neon64_fft_ops_f64>>(in, out, layout, first_dest, tw, inverse, scratch);
 }
 
+// Whether a double Stockham stage of radix `radix` over n / radix columns
+// runs split. Each stage reads and writes interleaved memory, so the choice
+// is per stage. Measured on the UNO Q, both forms in one session, five
+// passes: split ran 1.03-1.19x faster from 147 points (radices 2-9), but
+// 0.87-0.94x below 64 (25, 35, 45, 49, 63) and 0.97x at 81, where the
+// transposes of the L == 1 stage outweigh the multiplies, and 0.72x at
+// 1183 = 7 x 13 x 13, whose radix-13 butterflies need more registers than a
+// split pair leaves. With this rule 1183 ran 1.04x and 3549 1.09x (their
+// radix-7 stages split), and nothing below 128 points changed.
+SIG_ALWAYS_INLINE auto neon64_planar_stage(std::size_t radix, std::size_t columns) noexcept -> bool
+{
+  return radix <= 9 && radix * columns >= 128 && fft_neon_f64_planar_stockham();
+}
+
 auto neon64_fft_stockham_stage_cf64(
     const std::complex<double>* src,
     std::complex<double>* dst,
@@ -1787,7 +1896,14 @@ auto neon64_fft_stockham_stage_cf64(
     std::size_t next_stride,
     bool inverse) noexcept -> void
 {
-  fft_stockham_simd<neon64_fft_ops_f64>::stage(src, dst, twiddles, radix, sub_len, next_stride, inverse);
+  if (neon64_planar_stage(radix, sub_len * next_stride))
+  {
+    fft_stockham_simd<neon64_fft_ops_f64x2>::stage(src, dst, twiddles, radix, sub_len, next_stride, inverse);
+  }
+  else
+  {
+    fft_stockham_simd<neon64_fft_ops_f64>::stage(src, dst, twiddles, radix, sub_len, next_stride, inverse);
+  }
 }
 
 auto neon64_fft_stockham_l1_cf64(
@@ -1797,7 +1913,14 @@ auto neon64_fft_stockham_l1_cf64(
     std::size_t next_stride,
     bool inverse) noexcept -> void
 {
-  fft_stockham_simd<neon64_fft_ops_f64>::stage(src, dst, nullptr, radix, 1, next_stride, inverse);
+  if (neon64_planar_stage(radix, next_stride))
+  {
+    fft_stockham_simd<neon64_fft_ops_f64x2>::stage(src, dst, nullptr, radix, 1, next_stride, inverse);
+  }
+  else
+  {
+    fft_stockham_simd<neon64_fft_ops_f64>::stage(src, dst, nullptr, radix, 1, next_stride, inverse);
+  }
 }
 
 // Its own type, so these kernels are this target's copies.

@@ -1,0 +1,43 @@
+mode               values  identical   differ  max |diff| / rms(base)
+agc                 32768        yes        0  0.00e+00
+cconjmul_1k          2048        yes        0  0.00e+00
+cma_11              32768        yes        0  0.00e+00
+cmagsq_1k            1024        yes        0  0.00e+00
+cmul_16k            32768        yes        0  0.00e+00
+cmul_1k              2048        yes        0  0.00e+00
+costas_qpsk         32768        yes        0  0.00e+00
+cscale_1k            2048        yes        0  0.00e+00
+dot_cc_1k               2        yes        0  0.00e+00
+dot_cf_1k               2        yes        0  0.00e+00
+dot_conj_1k             2        yes        0  0.00e+00
+fft_1024             2048        yes        0  0.00e+00
+fft_1280             2560        yes        0  0.00e+00
+fft_13122           26244        yes        0  0.00e+00
+fft_240               480        yes        0  0.00e+00
+fft_262144         524288        yes        0  0.00e+00
+fft_4096             8192        yes        0  0.00e+00
+fft_54675          109350         no    88963  1.00e-06
+fft_65536          131072        yes        0  0.00e+00
+fftd_1024            2048         no     1289  8.51e-16
+fftd_12250          24500         no    22620  3.34e-15
+fftd_30                60        yes        0  0.00e+00
+fftd_300              600         no      416  8.85e-16
+fftd_32                64        yes        0  0.00e+00
+fftd_3840            7680         no     5780  1.10e-15
+fftd_490              980         no      695  1.23e-15
+fftd_65536         131072         no   120914  4.69e-15
+fftd_97               194        yes        0  0.00e+00
+fm_modulate         32768        yes        0  0.00e+00
+gardner              8192        yes        0  0.00e+00
+iir_sos6            32768        yes        0  0.00e+00
+ldpc_648_10it          81        yes        0  0.00e+00
+qam16_hard          65536        yes        0  max |diff| 0 (integer units)
+qam16_llr8          65536        yes        0  max |diff| 0 (integer units)
+qam64_hard          98304        yes        0  max |diff| 0 (integer units)
+qam64_llr8          98304        yes        0  max |diff| 0 (integer units)
+resamp_160_147      35664        yes        0  0.00e+00
+resamp_3_2          49152        yes        0  0.00e+00
+resamp_3_4          24576        yes        0  0.00e+00
+resamp_arb_x1p5     49024        yes        0  0.00e+00
+window_1k            2048        yes        0  0.00e+00
+zc63_correlate          2        yes        0  0.00e+00

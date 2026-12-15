@@ -30,8 +30,11 @@ Linux sysfs), a 128-bit double operation costs as much as two scalar ones, so
 one complex double per register gains nothing and pays for the swaps and sign
 flips complex arithmetic needs. There the `neon64` target runs double-precision
 decimation-in-time FFT passes in scalar code, unless a stage has a prime
-radix of 11 or more, and keeps NEON for the two-pass, direct, short and
-Stockham kernels, which win there. `SIGCPP_NEON_F64` overrides the choice on
+radix of 11 or more. The Stockham stages (odd and twice-odd lengths) stay in
+NEON but hold two complex values in a register pair, real parts in one
+register and imaginary parts in the other, so a twiddle multiply needs no
+lane shuffles. The two-pass, direct and short kernels stay as they are,
+which win there. The planner's four-step thresholds follow the mode. `SIGCPP_NEON_F64` overrides the choice on
 any NEON machine:
 
 ```sh

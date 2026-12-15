@@ -1,0 +1,7 @@
+== Tue Dec 15 03:57:11 PM UTC 2026
+== gate   [before: core 2 at 1804 MHz; temps: 37C 36C 36C 40C 40C 35C 35C 35C 37C 35C]
+== tests-neon64   [before: core 2 at 1612 MHz; temps: 37C 36C 36C 38C 38C 35C 35C 35C 36C 35C]
+   All tests passed (4859894 assertions in 140 test cases)
+== tests-scalar   [before: core 2 at 1420 MHz; temps: 38C 38C 37C 38C 39C 37C 36C 36C 38C 36C]
+   All tests passed (4859894 assertions in 140 test cases)
+== bench   [before: core 2 at 2016 MHz; temps: 39C 38C 37C 40C 40C 38C 37C 37C 39C 37C]

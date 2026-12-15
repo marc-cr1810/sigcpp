@@ -68,6 +68,11 @@ struct world_t
   ldpc_decoder_t ldpc{ldpc_code};
   std::vector<float> ldpc_llr = std::vector<float>(648);
   std::vector<std::uint8_t> ldpc_bits = std::vector<std::uint8_t>(324);
+  // Added 2026-12-16: double-precision FFTs and mixed-radix lengths, for the
+  // four-step, scalar-double and split real/imaginary changes.
+  aligned_buffer_t<std::complex<double>> dbig{65536}, dbigo{65536};
+  std::map<std::size_t, std::unique_ptr<fft_plan_t<float>>> fplans;
+  std::map<std::size_t, std::unique_ptr<fft_plan_t<double>>> dplans;
 
   world_t()
   {
@@ -83,6 +88,10 @@ struct world_t
     for (std::size_t i = 0; i < 262144; ++i)
     {
       big[i] = {d(rng), d(rng)};
+    }
+    for (std::size_t i = 0; i < 65536; ++i)
+    {
+      dbig[i] = {static_cast<double>(big[i].real()), static_cast<double>(big[i].imag())};
     }
     // Pure noise: the decoder never converges, so every call runs all its
     // iterations.
@@ -154,6 +163,28 @@ auto make_modes(world_t& w) -> std::map<std::string, ev_mode_t>
   add("fft_1024", 1024, [&] { (void)w.f1k.forward(w.big.span().first(1024), w.bigo.span().first(1024)); }, {w.bigo.data(), 1024 * sizeof(cf)});
   add("fft_262144", 262144, [&] { (void)w.f256k.forward(w.big.span(), w.bigo.span()); }, {w.bigo.data(), 262144 * sizeof(cf)});
   add("resamp_160_147", N, [&] { w.res160.reset(); (void)w.res160.process(w.a.span(), w.out.span()); }, outc(N * 160 / 147));
+  // Float FFTs at mixed-radix lengths, and double FFTs (items = points).
+  for (const std::size_t n : {std::size_t{1280}, std::size_t{13122}, std::size_t{54675}})
+  {
+    auto& p = w.fplans[n];
+    p = std::make_unique<fft_plan_t<float>>();
+    (void)p->configure(n);
+    const std::string name = "fft_" + std::to_string(n);
+    fft_plan_t<float>* pp = p.get();
+    add(name.c_str(), n, [&w, pp, n] { (void)pp->forward(w.big.span().first(n), w.bigo.span().first(n)); },
+        {w.bigo.data(), n * sizeof(cf)});
+  }
+  for (const std::size_t n : {std::size_t{32}, std::size_t{30}, std::size_t{97}, std::size_t{300}, std::size_t{490},
+                              std::size_t{1024}, std::size_t{3840}, std::size_t{12250}, std::size_t{65536}})
+  {
+    auto& p = w.dplans[n];
+    p = std::make_unique<fft_plan_t<double>>();
+    (void)p->configure(n);
+    const std::string name = "fftd_" + std::to_string(n);
+    fft_plan_t<double>* pp = p.get();
+    add(name.c_str(), n, [&w, pp, n] { (void)pp->forward(w.dbig.span().first(n), w.dbigo.span().first(n)); },
+        {w.dbigo.data(), n * sizeof(std::complex<double>)});
+  }
   // Items = code bits times the 10 iterations every call runs.
   add("ldpc_648_10it", 6480, [&] { (void)w.ldpc.decode(w.ldpc_code, w.ldpc_llr, w.ldpc_bits, 10); }, {w.ldpc_bits.data(), w.ldpc_bits.size()});
   return m;

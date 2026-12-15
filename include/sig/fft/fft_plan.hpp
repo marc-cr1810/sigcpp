@@ -1067,8 +1067,16 @@ private:
   {
     if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>)
     {
-      if (m_small_kernel != nullptr && simd::arch_epoch() == m_small_epoch)
+      if (simd::arch_epoch() == m_small_epoch)
       {
+        // The lookup at configure is still current. A target without a
+        // kernel for n says so there, so ask the dispatcher only after a
+        // target switch: at 30 points in double on NEON, which has none,
+        // asking on every call (forward() and execute() each) cost 2-3%.
+        if (m_small_kernel == nullptr)
+        {
+          return false;
+        }
         m_small_kernel(in, out, is_inverse);
         return true;
       }

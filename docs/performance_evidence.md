@@ -603,6 +603,142 @@ Stockham path (294 0.76x, 490 0.78x, 686 0.77x, 12250 0.71x). Those
 kernels still use one complex per register. Separate real and imaginary
 registers, two complex values a pair, would remove the swaps there too.
 
+## Seventh round: regression check, split Stockham stages, four-step thresholds (2026-12-16)
+
+Data in `docs/evidence/2026-12-16b/`. The harness gained nine double FFT
+modes (`fftd_*`) and three mixed-length float ones, and was built against
+`7757972` (before the fifth round), `efba545` (fifth) and `4a39530` (sixth).
+
+### What the regression check found
+
+Seven interleaved rounds (`first-round-analysis-a53.txt`) showed the sixth
+round had made some short double transforms slower on the A53, with no doubt
+about it (round-to-round spread under 3%):
+
+| mode | `7757972` | `4a39530` | |
+|---|---:|---:|---|
+| `fftd_30` | 22.8 ns/pt | 26.0 | 0.88x |
+| `fftd_32` | 21.7 | 23.8 | 0.91x |
+| `fftd_97` | 113.3 | 121.9 | 0.93x |
+
+Two causes:
+
+- **The mode check cost 120 instructions a call.** `f64_mode()` held its
+  value in a function-local static, so each read was a call and a guard
+  check. A short transform reads it several times; 32 points went from 1094
+  to 1229 instructions (`perf stat`, A53 PMU). It is now an atomic read once
+  and inlined.
+- **97 points left the direct DFT.** The sixth round moved 79-100 to
+  Bluestein. Timed again, best of seven passes, every length 67-100
+  (`a53-double-direct-vs-bluestein-67-100.csv`): Bluestein won 1.04-1.20x at
+  79, 82, 83, 86, 87, 89, 91, 93, 94 and 99, and lost only at 97 (0.91x),
+  which goes back to the direct DFT.
+
+The fix also stopped `fft_plan_t` asking the dispatcher for a short kernel on
+every call when the lookup at configure had already found none (at 30
+points in double on NEON, twice per `forward()`).
+
+x86 showed nothing outside noise in any mode (`raw-x86.txt`).
+
+### Split real and imaginary registers for the Stockham stages
+
+A new set of NEON double operations holds two complex values in a register
+pair, real parts in one register and imaginary parts in the other (`ld2` /
+`st2` split and join them), so a twiddle multiply and a multiply by +-i need
+no lane shuffles. The four-way sweep to 600 points
+(`a53-double-modes-to600.csv`; its `split` and `dit+split` modes were
+experimental settings of that build, since removed) and a build with the split
+stages switched off, five passes each in one session
+(`a53-double-split-stockham-off-on.csv`), showed:
+
+- Stockham stages: split 1.03-1.19x faster from 147 points (243 1.12x,
+  294 1.15x, 378 1.18x, 450 1.18x, 486 1.19x, 750 1.15x, 1458 1.14x);
+- but 0.87-0.94x below 64 points (25, 35, 45, 49, 63), 0.97x at 81, and 0.72x
+  at 1183 = 7 x 13 x 13, whose radix-13 butterflies need more registers than
+  the split form leaves;
+- decimation-in-time passes: split lost to the scalar passes by 4-17% (288
+  0.83x, 324 0.92x, 500 0.89x) and to the interleaved NEON prime stages
+  (176 0.82x), so it is not used there.
+
+Each Stockham stage reads and writes interleaved memory, so the choice is
+per stage: split for radix 9 or less in a transform of at least 128 points,
+interleaved otherwise, on A53-class cores only. With that rule
+(`a53-double-split-stage-rule.csv`) 1183 ran 1.04x, 3549 1.09x, and 25-63
+1.00-1.02x.
+
+### Four-step thresholds
+
+Faster scalar passes and Stockham stages moved where four steps pay. Every
+route timed for every 7-smooth double length from 64 to 32768, the odd ones
+from 2000 to 40000, and 46 lengths to 1M
+(`a53-double-routes-*.csv`, gain of the best four-step split over the
+whole-array route):
+
+- Stockham: 0.71-0.98 below 6615 (103 KB); 1.13 at 7203, 1.75 at 7875, then
+  1.5-3.1. The threshold moved from 128 KB to 112 KB.
+- Decimation in time: 0.6-0.99 at most lengths to 28000 (20000 0.73, 22500
+  0.69, where the planner had been taking four steps from 256 KB); mixed from
+  28672 (448 KB); 1.0-2.3 from 32768 to 1M. The threshold moved from 256 KB
+  to 448 KB.
+- Multiples of 4096 lead from 8192 (1.15; 20480 1.22, 24576 1.37; 16384
+  0.98), so they keep 64 KB, as powers of two had it.
+- A layout with a radix-11 or larger stage keeps its passes in NEON, so it
+  keeps the all-NEON thresholds: 26624 = 13 x 2048 had fallen from 1.37x
+  FFTW to 0.88x under the 448 KB rule.
+
+### Result
+
+Harness, seven rounds against `7757972` (`analysis-a53.txt`): no mode
+slower. Double FFTs: 30 points 1.04x, 32 1.11x, 97 1.01x, 300 1.09x,
+490 1.09x, 1024 1.19x, 3840 1.27x, 12250 1.41x, 65536 1.71x. Against
+`4a39530`: 30 1.18x, 32 1.22x, 97 1.08x, 490 1.09x, the rest unchanged. On
+x86 (`analysis-x86.txt`) every mode is unchanged except 1280 points (1.06x,
+the fifth round's 20 x 64 split).
+
+Outputs (`cmp-*.txt`): the double FFTs differ from `7757972` by at most
+4.7e-15 of the signal's RMS, rounding only; 97 points is bit-identical to
+`7757972` again.
+
+FFTW sweep, 286 double lengths, best of two passes (`a53-double-{1,2}.csv`),
+against the sixth round's sweep:
+
+| lengths | median vs FFTW, sixth round | now | behind, sixth round | now |
+|---|---:|---:|---:|---:|
+| 2-199 | 1.06 | 1.08 | 24 | 20 |
+| 200-16383 | 1.14 | 1.18 | 34 | 28 |
+| 16384 up | 1.98 | 2.00 | 0 | 0 |
+| all | 1.22 | 1.24 | 58 | 48 |
+
+The two sweeps ran in different sessions, so some lengths that looked slower
+were retimed against a `4a39530` build, alternating, five passes each
+(`a53-retime-4a39530-vs-new.csv`, `x86-retime-4a39530-vs-new.csv`).
+Most were noise: 13312, 3072, 3584, 6561, 13122 and 65521 in double, and
+2048, 13122, 21504 and 23040 in float, all 0.99-1.07x by median, and all ten
+x86 lengths, which ran 0.99-1.02x. Three moved by a small, steady amount, with
+no change in the code they run:
+
+- 35-point float, 0.92x, spread 1.00. Fewer instructions than before, but
+  L1 instruction-cache refills rose from 0.3M to 18M over the run. In this
+  tool FFTW's code is hot in the same process, and the library's grown code
+  now maps onto the same cache sets.
+- 2-point double, 0.97x: the same instruction count, 1.5% more cycles.
+- 343-point double, 0.98x: 5% fewer instructions, the same cycles.
+
+The same effect shows in the harness as 1% at `fft_240` and
+`zc63_correlate`: identical instruction counts in every version, and more
+instruction-cache refills (240: 0.2 to 3.7 a call). Where functions land
+in a user's binary depends on that binary, so these were not tuned for.
+10000 and 10752 points in double (0.89-0.93x, but with 1.12-1.26x spread)
+take the same route, with the same scalar passes, in both builds.
+
+### Still behind in double on the A53
+
+20 lengths below 200 (27 0.74x, 32 0.73x, 30 0.80x, 36 0.79x; the primes 97
+and 101 0.58-0.62x) and 28 from 200 to 16383 (251 0.79x, 300 0.76x, 686
+0.82x, 6561 0.80x, 12250 0.77x, 13312 0.74x). The short ones run the NEON
+two-pass, direct and short kernels, which still hold one complex value per
+register.
+
 ## Method
 
 - **One harness, three libraries.** `tools/evidence/evidence.cpp` is compiled
