@@ -74,6 +74,15 @@ inline constexpr bool TW_COMPACT = true;
 #else
 inline constexpr bool TW_COMPACT = false;
 #endif
+// Power-of-two exponents of the form 3k + 1 (1024, 8192) take a radix-16
+// first pass, 16 x 8 x ... x 8, instead of a radix-4 pass and a radix-4
+// stage: one pass over the data fewer. It needs 16 vectors of data live, so
+// only where there are 32 registers.
+#if defined(__aarch64__) || defined(_M_ARM64)
+inline constexpr bool FIRST16 = true;
+#else
+inline constexpr bool FIRST16 = false;
+#endif
 inline constexpr std::size_t TW_PER = TW_COMPACT ? 2 : 4;            // floats per twiddle
 inline constexpr std::size_t TW_RSTRIDE = TW_COMPACT ? TW_ROW : 2 * TW_ROW; // floats per leg in a group
 inline constexpr std::size_t TW_SIN = TW_COMPACT ? 1 : TW_ROW;       // sin's offset from cos
@@ -163,7 +172,7 @@ struct stage_t
 struct layout_t
 {
   std::size_t n = 0;
-  // 1 for N = 1, 2 for N = 2, otherwise 4 or 8; 0 when this algorithm does
+  // 1 for N = 1, 2 for N = 2, otherwise 4, 8 or 16 (FIRST16); 0 when this algorithm does
   // not cover N.
   unsigned first_radix = 0;
   // N is a power of two: the first-pass permutation is an involution, and an
@@ -171,9 +180,9 @@ struct layout_t
   bool pow2 = false;
   std::size_t stage_count = 0;
   std::array<stage_t, MAX_STAGES> stages{};
-  // A radix-8 first pass has no in-place form here, so an in-place
-  // power-of-two transform runs the radix-4 one and finishes the third factor
-  // of two with a radix-2 stage at L = 4, whose table sits after the stage
+  // A radix-8 or radix-16 first pass has no in-place form here, so an
+  // in-place power-of-two transform runs the radix-4 one and finishes with a
+  // radix-2 or radix-4 stage at L = 4, whose table sits after the stage
   // tables.
   std::size_t inplace_tw_offset = 0;
   std::size_t tw_size = 0;
@@ -242,7 +251,8 @@ struct layout_t
   }
   lay.pow2 = odd_count == 0;
 
-  lay.first_radix = (bits % 3 == 0) ? 8U : 4U;
+  const bool first16 = FIRST16 && bits % 3 == 1 && bits >= 4;
+  lay.first_radix = first16 ? 16U : (bits % 3 == 0) ? 8U : 4U;
   std::size_t sub_len = lay.first_radix;
   std::size_t offset = 0;
   const auto push = [&](unsigned radix) noexcept
@@ -256,7 +266,7 @@ struct layout_t
   {
     push(odd_stages[k]);
   }
-  if (bits % 3 == 1)
+  if (bits % 3 == 1 && !first16)
   {
     push(4);
   }
@@ -268,6 +278,11 @@ struct layout_t
   {
     lay.inplace_tw_offset = offset;
     offset += stage_tw_size(2, 4);
+  }
+  else if (lay.pow2 && lay.first_radix == 16)
+  {
+    lay.inplace_tw_offset = offset;
+    offset += stage_tw_size(4, 4);
   }
   lay.tw_size = offset;
   return lay;
@@ -394,6 +409,10 @@ constexpr auto fill_twiddles(T* tw, const layout_t& lay) noexcept -> void
   {
     fill_stage_twiddles(tw + lay.inplace_tw_offset, 2, 4);
   }
+  else if (lay.pow2 && lay.first_radix == 16)
+  {
+    fill_stage_twiddles(tw + lay.inplace_tw_offset, 4, 4);
+  }
 }
 
 // cos and sin of 2 pi m / P for m = 1 .. P-1: the constants of an odd-radix
@@ -498,6 +517,42 @@ SIG_ALWAYS_INLINE constexpr auto dft8(std::complex<T>* x, bool inverse) noexcept
   {
     x[k] = add(e[k], o[k]);
     x[k + 4] = sub(e[k], o[k]);
+  }
+}
+
+// w_16^k o for k = 1 .. 7 from (cos, sin) of 2 pi k / 16: cos o + sin rot o.
+template <typename T>
+SIG_ALWAYS_INLINE constexpr auto tw16(std::complex<T> o, T c, T s, bool inverse) noexcept -> std::complex<T>
+{
+  return add(scale(o, c), scale(rot(o, inverse), s));
+}
+
+template <typename T>
+SIG_ALWAYS_INLINE constexpr auto dft16(std::complex<T>* x, bool inverse) noexcept -> void
+{
+  constexpr T C1 = static_cast<T>(0.92387953251128675613L);
+  constexpr T S1 = static_cast<T>(0.38268343236508977173L);
+  constexpr T H = static_cast<T>(0.70710678118654752440L);
+  std::array<std::complex<T>, 8> e{};
+  std::array<std::complex<T>, 8> o{};
+  for (std::size_t k = 0; k < 8; ++k)
+  {
+    e[k] = x[2 * k];
+    o[k] = x[2 * k + 1];
+  }
+  dft8(e.data(), inverse);
+  dft8(o.data(), inverse);
+  o[1] = tw16(o[1], C1, S1, inverse);
+  o[2] = tw16(o[2], H, H, inverse);
+  o[3] = tw16(o[3], S1, C1, inverse);
+  o[4] = rot(o[4], inverse);
+  o[5] = tw16(o[5], -S1, C1, inverse);
+  o[6] = tw16(o[6], -H, H, inverse);
+  o[7] = tw16(o[7], -C1, S1, inverse);
+  for (std::size_t k = 0; k < 8; ++k)
+  {
+    x[k] = add(e[k], o[k]);
+    x[k + 8] = sub(e[k], o[k]);
   }
 }
 
@@ -714,13 +769,17 @@ SIG_ALWAYS_INLINE constexpr auto dft(std::complex<T>* x, bool inverse) noexcept 
   {
     dft8(x, inverse);
   }
+  else if constexpr (R == 16)
+  {
+    dft16(x, inverse);
+  }
   else if constexpr (R == 9)
   {
     dft9(x, inverse);
   }
   else
   {
-    static_assert(R % 2 == 1, "radix must be 2, 4, 8 or odd");
+    static_assert(R % 2 == 1, "radix must be 2, 4, 8, 16 or odd");
     dft_odd<R>(x, inverse);
   }
 }
@@ -760,7 +819,7 @@ constexpr auto bitrev_permute(std::complex<T>* data, const Index* first_dest, st
     -> void
 {
   const std::size_t groups = n / radix;
-  std::array<std::size_t, 8> leg_offset{};
+  std::array<std::size_t, 16> leg_offset{};
   for (std::size_t k = 0; k < radix; ++k)
   {
     leg_offset[k] = leg_residue(k, radix) * groups;
@@ -999,6 +1058,13 @@ constexpr auto execute(
     {
       Kernels::template first<8>(in, data, first_dest, n, inverse);
     }
+    else if (FIRST16 && lay.first_radix == 16)
+    {
+      if constexpr (FIRST16)
+      {
+        Kernels::template first<16>(in, data, first_dest, n, inverse);
+      }
+    }
     else
     {
       Kernels::template first<4>(in, data, first_dest, n, inverse);
@@ -1014,6 +1080,10 @@ constexpr auto execute(
     if (lay.first_radix == 8)
     {
       Kernels::stage(data, tw + lay.inplace_tw_offset, n, 4, 2, inverse);
+    }
+    else if (lay.first_radix == 16)
+    {
+      Kernels::stage(data, tw + lay.inplace_tw_offset, n, 4, 4, inverse);
     }
   }
 

@@ -109,6 +109,44 @@ struct fft_dit_simd
     x[7] = Ops::sub(e3, o3);
   }
 
+  // w_16^k o from (cos, sin) of 2 pi k / 16: cos o + sin rot o.
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto tw16(v o, T c, T s) noexcept -> v
+  {
+    return Ops::add(Ops::scale(o, c), Ops::scale(Ops::template rot<Inv>(o), s));
+  }
+
+  // Lane-wise natural-order DFT of sixteen vectors: two of eight, even and
+  // odd inputs, then the w_16 twiddles on the odd half.
+  template <bool Inv>
+  SIG_ALWAYS_INLINE static auto dft16(v* x) noexcept -> void
+  {
+    constexpr T C1 = static_cast<T>(0.92387953251128675613L);
+    constexpr T S1 = static_cast<T>(0.38268343236508977173L);
+    constexpr T H = static_cast<T>(0.70710678118654752440L);
+    v e[8];
+    v o[8];
+    for (std::size_t k = 0; k < 8; ++k)
+    {
+      e[k] = x[2 * k];
+      o[k] = x[2 * k + 1];
+    }
+    dft8<Inv>(e);
+    dft8<Inv>(o);
+    o[1] = tw16<Inv>(o[1], C1, S1);
+    o[2] = Ops::scale(Ops::add(o[2], Ops::template rot<Inv>(o[2])), H);
+    o[3] = tw16<Inv>(o[3], S1, C1);
+    o[4] = Ops::template rot<Inv>(o[4]);
+    o[5] = tw16<Inv>(o[5], -S1, C1);
+    o[6] = Ops::scale(Ops::sub(Ops::template rot<Inv>(o[6]), o[6]), H);
+    o[7] = tw16<Inv>(o[7], -C1, S1);
+    for (std::size_t k = 0; k < 8; ++k)
+    {
+      x[k] = Ops::add(e[k], o[k]);
+      x[k + 8] = Ops::sub(e[k], o[k]);
+    }
+  }
+
   // Twiddle multiply of leg r at column j of a radix-R stage.
   template <bool Inv, unsigned R>
   SIG_ALWAYS_INLINE static auto leg(const std::complex<T>* p, const T* group, std::size_t jj, std::size_t r)
@@ -560,9 +598,14 @@ struct fft_dit_simd
       {
         dft4<Inv>(x[0], x[1], x[2], x[3]);
       }
-      else
+      else if constexpr (R == 8)
       {
         dft8<Inv>(x);
+      }
+      else
+      {
+        static_assert(R == 16);
+        dft16<Inv>(x);
       }
       // x[k] holds output k of K groups; transpose each run of K outputs so a
       // register holds K consecutive outputs of one group.

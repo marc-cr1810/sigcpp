@@ -375,6 +375,17 @@ is a compile error at the old call site, not a silent change of meaning.
   Output differs by rounding and is slightly more accurate: against a double
   transform, 240 points has 9.2e-8 of the RMS on AVX2, was 9.8e-8. Building
   with `-DSIG_FFT_SMALL_PFA=0` restores the twiddled codelets.
+- On ARM, decimation-in-time FFTs whose power of two is 2^(3k+1) (1024,
+  8192, 3072 = 3 x 1024, 1408 = 11 x 128 and so on) start with a radix-16
+  pass, 16 x 8 x 8 instead of 4 x 4 x 8 x 8: one pass over the data fewer.
+  x86, with 16 vector registers, keeps the radix-4 start. Cortex-A53, float:
+  1024 points 16.5-18.1 us to 13.1-13.4, 1.22x FFTW's ESTIMATE plan (was
+  0.98x); 1408 1.24x, 8192 1.05-1.29x, 3072 1.22x. Across the 114 lengths
+  affected up to 16384 the median ran 1.16x faster in float and 1.12x in
+  double. One is slower: 16016 in double, 5% (1.79 to 1.88 ms), where the
+  16 input streams 16 KB apart collide in the L1 cache; in float it is 1.10x
+  faster. Output differs by rounding: against a double transform, 1024
+  points has 1.12e-7 of the RMS, was 1.09e-7.
 - A faster CMA equalizer for float, up to 32 taps on ARM and at any length
   elsewhere. Each output is computed from weights one update old plus a
   correction from the input alone, so the weight update no longer sits

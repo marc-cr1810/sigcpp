@@ -823,7 +823,7 @@ TEST_CASE("Mixed-radix decimation-in-time plans match an independent reference",
 TEST_CASE("Power-of-two plans match an independent radix-2 reference at every size, in and out of place", "[fft][pow2]")
 {
   // Every layout the planner makes (first pass of radix 4 or 8, with and
-  // without the radix-4 stage), the block-major path past BLOCK_ELEMS, the
+  // without the radix-4 stage, or of radix 16 on ARM), the block-major path past BLOCK_ELEMS, the
   // in-place path, both precisions and every target. The reference is a
   // textbook radix-2 transform in double, sharing no code or tables with the
   // library.
