@@ -363,6 +363,18 @@ is a compile error at the old call site, not a silent change of meaning.
   `staged_scratch_size()` of scratch; a shared `const` plan given only
   `scratch_size()` (still 0) runs the DIT tables as before. x86 keeps the
   DIT path, which measured 2.1x faster there at 65536 and 3.1x at 262144.
+- Small FFT codelets whose length is a product of two coprime factors that
+  each have a butterfly (6, 10, 12, 14, 15, 20, 21, 28 and so on) use the
+  prime factor algorithm: the input and output are permuted instead of
+  multiplied by twiddles between the two stages. 240 points (12 x 20):
+  x86 AVX2 134-139 to 115-118 ns, SSE4.1 247 to 203-212; Cortex-A53 2.46 to
+  1.91-1.93 us, now 1.24x FFTW's ESTIMATE plan there (was 0.98x), and x86
+  1.09-1.12x FFTW's MEASURE plan (was 0.91-0.96x). 144 and 400 are 14-18%
+  faster. Swept against the old codelets at every length to 4096 whose
+  factors are all at most 23; no length is slower outside run-to-run noise.
+  Output differs by rounding and is slightly more accurate: against a double
+  transform, 240 points has 9.2e-8 of the RMS on AVX2, was 9.8e-8. Building
+  with `-DSIG_FFT_SMALL_PFA=0` restores the twiddled codelets.
 - A faster CMA equalizer for float, up to 32 taps on ARM and at any length
   elsewhere. Each output is computed from weights one update old plus a
   correction from the input alone, so the weight update no longer sits

@@ -115,6 +115,50 @@ static_assert(scalar_set_within_vector_set());
   return 0;
 }
 
+// Whether a composite n splits into coprime factors R = split_radix(n) and
+// M = n / R that both have a butterfly: then the codelet runs it by the prime
+// factor (Good-Thomas) algorithm, which needs no twiddles between the two
+// stages. Its index maps are constants in straight-line code, so they cost
+// nothing.
+#ifndef SIG_FFT_SMALL_PFA
+#define SIG_FFT_SMALL_PFA 1
+#endif
+[[nodiscard]] constexpr auto pfa_split(std::size_t n) noexcept -> bool
+{
+  if (SIG_FFT_SMALL_PFA == 0 || is_butterfly(n))
+  {
+    return false;
+  }
+  const std::size_t r = split_radix(n);
+  if (r == 0)
+  {
+    return false;
+  }
+  const std::size_t m = n / r;
+  std::size_t a = r;
+  std::size_t b = m;
+  while (b != 0)
+  {
+    const std::size_t t = a % b;
+    a = b;
+    b = t;
+  }
+  return a == 1 && is_butterfly(m) && is_butterfly(r);
+}
+
+// x with x * a = 1 (mod m), for coprime a and m > 1.
+[[nodiscard]] constexpr auto inverse_mod(std::size_t a, std::size_t m) noexcept -> std::size_t
+{
+  for (std::size_t x = 1; x < m; ++x)
+  {
+    if ((a * x) % m == 1)
+    {
+      return x;
+    }
+  }
+  return 1;
+}
+
 inline constexpr double TWO_PI = 6.28318530717958647692;
 
 // cos and sin of 2 pi m / P, in double, rounded once to T where used.
@@ -462,11 +506,58 @@ struct codelet
     ((x[I] = O::load(in + I * S)), ...);
   }
 
+  // Prime factor algorithm for N = R M, R and M coprime (pfa_split). With
+  // input n = (M n1 + R n2) mod N and output k = (A k1 + B k2) mod N, where
+  // A = 1 (mod R), 0 (mod M) and B = 0 (mod R), 1 (mod M), the kernel
+  // w_N^(n k) factors as w_R^(n1 k1) w_M^(n2 k2): an M-point DFT for each n1,
+  // then an R-point DFT for each k2, and no twiddles. `ld(i)` loads input i.
+  template <std::size_t N, std::size_t N1, class L, std::size_t... N2>
+  SIG_ALWAYS_INLINE static auto pfa_row(L& ld, c* y, std::index_sequence<N2...>) noexcept -> void
+  {
+    constexpr std::size_t R = split_radix(N);
+    constexpr std::size_t M = N / R;
+    c t[M] = {ld(std::integral_constant<std::size_t, (M * N1 + R * N2) % N>{})...};
+    butterfly<M>(t);
+    ((y[N1 * M + N2] = t[N2]), ...);
+  }
+  template <std::size_t N, std::size_t K2, std::size_t... N1>
+  SIG_ALWAYS_INLINE static auto pfa_col(const c* y, c* x, std::index_sequence<N1...>) noexcept -> void
+  {
+    constexpr std::size_t R = split_radix(N);
+    constexpr std::size_t M = N / R;
+    constexpr std::size_t A = M * inverse_mod(M % R, R);
+    constexpr std::size_t B = R * inverse_mod(R % M, M);
+    c u[R] = {y[N1 * M + K2]...};
+    butterfly<R>(u);
+    ((x[(A * N1 + B * K2) % N] = u[N1]), ...);
+  }
+  template <std::size_t N, class L, std::size_t... N1>
+  SIG_ALWAYS_INLINE static auto pfa_rows(L& ld, c* y, std::index_sequence<N1...>) noexcept -> void
+  {
+    (pfa_row<N, N1>(ld, y, std::make_index_sequence<N / split_radix(N)>{}), ...);
+  }
+  template <std::size_t N, std::size_t... K2>
+  SIG_ALWAYS_INLINE static auto pfa_cols(const c* y, c* x, std::index_sequence<K2...>) noexcept -> void
+  {
+    (pfa_col<N, K2>(y, x, std::make_index_sequence<split_radix(N)>{}), ...);
+  }
+  template <std::size_t N, class L>
+  SIG_ALWAYS_INLINE static auto pfa(L ld, c* x) noexcept -> void
+  {
+    c y[N];
+    pfa_rows<N>(ld, y, std::make_index_sequence<split_radix(N)>{});
+    pfa_cols<N>(y, x, std::make_index_sequence<N / split_radix(N)>{});
+  }
+
   // DFT of in[0], in[S], ..., in[(N - 1) S] into x[0 .. N - 1].
   template <std::size_t N, std::size_t S>
   SIG_ALWAYS_INLINE static auto run(const cpx* in, c* x) noexcept -> void
   {
-    if constexpr (is_butterfly(N))
+    if constexpr (pfa_split(N))
+    {
+      pfa<N>([in] SIG_ALWAYS_INLINE_LAMBDA(auto i) noexcept { return O::load(in + decltype(i)::value * S); }, x);
+    }
+    else if constexpr (is_butterfly(N))
     {
       gather<S>(in, x, std::make_index_sequence<N>{});
       if constexpr (N > 1)
@@ -500,7 +591,11 @@ struct codelet
   template <std::size_t N>
   SIG_ALWAYS_INLINE static auto run_s(const cpx* in, std::size_t s, c* x) noexcept -> void
   {
-    if constexpr (is_butterfly(N))
+    if constexpr (pfa_split(N))
+    {
+      pfa<N>([in, s] SIG_ALWAYS_INLINE_LAMBDA(auto i) noexcept { return O::load(in + decltype(i)::value * s); }, x);
+    }
+    else if constexpr (is_butterfly(N))
     {
       gather_s(in, s, x, std::make_index_sequence<N>{});
       if constexpr (N > 1)
