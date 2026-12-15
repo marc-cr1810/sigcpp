@@ -1,0 +1,35 @@
+sigcpp reference comparison
+references compiled in: fftw3 liquid turbofec
+active ISA: neon64
+sections: fft resampler blocks chains turbo (name any to run only those)
+
+FFT, forward, complex float, microseconds (lower is better)
++8B: input and output 8 bytes off a 64-byte boundary, as a sub-span of a
+larger capture or a std::vector gives (FFTW planned with FFTW_UNALIGNED)
+N        size class        sigcpp    sig +8B   fftw-est  fftw-meas   meas +8B   ratios vs sigcpp
+----------------------------------------------------------------------------------------------------------------------------------
+64       pow2               0.455      0.474      0.553      1.177      1.199   est 1.21x meas 2.59x +8B 2.53x 
+256      pow2               2.266      2.343      2.447      7.800      7.941   est 1.08x meas 3.44x +8B 3.39x 
+512      pow2               5.752      5.911      5.883     15.593     15.856   est 1.02x meas 2.71x +8B 2.68x 
+1024     pow2              13.352     14.916     16.405     33.115     32.845   est 1.23x meas 2.48x +8B 2.20x 
+4096     pow2              91.044     97.203    117.703    175.332    177.246   est 1.29x meas 1.93x +8B 1.82x 
+16384    pow2             581.856    605.322    672.553   1041.951   1108.644   est 1.16x meas 1.79x +8B 1.83x 
+65536    pow2            4166.044   5341.636   7826.437  12841.126  11730.020   est 1.88x meas 3.08x +8B 2.20x 
+240      5-smooth           1.908      1.979      2.395      4.039      4.096   est 1.26x meas 2.12x +8B 2.07x 
+1200     5-smooth          19.491     21.070     26.186     43.710     43.897   est 1.34x meas 2.24x +8B 2.08x 
+3840     5-smooth          89.660     93.919    113.193    155.809    158.481   est 1.26x meas 1.74x +8B 1.69x 
+7500     5-smooth         210.106    218.340    290.368    350.723    354.831   est 1.38x meas 1.67x +8B 1.63x 
+1400     7-13-smooth       24.229     26.072     31.982     54.006     53.641   est 1.32x meas 2.23x +8B 2.06x 
+3584     7-13-smooth       71.206     76.404     85.046    147.347    149.685   est 1.19x meas 2.07x +8B 1.96x 
+2016     7-13-smooth       39.750     43.242     39.429     54.677     56.110   est 0.99x meas 1.38x +8B 1.30x 
+6300     7-13-smooth      163.396    169.812    225.754    311.044    313.381   est 1.38x meas 1.90x +8B 1.85x 
+1408     7-13-smooth       21.245     23.680     33.724     44.145     45.407   est 1.59x meas 2.08x +8B 1.92x 
+2156     7-13-smooth       45.572     48.197     60.051     88.321     89.412   est 1.32x meas 1.94x +8B 1.86x 
+1183     7-13-smooth       25.276     25.165     35.376     56.847     56.853   est 1.40x meas 2.25x +8B 2.26x 
+2016     7-13-smooth       39.762     43.229     54.640     54.656     55.964   est 1.37x meas 1.37x +8B 1.29x 
+4032     7-13-smooth       90.487     96.025    106.844    129.420    134.015   est 1.18x meas 1.43x +8B 1.40x 
+1009     prime             87.874     88.592    142.325    231.475    229.888   est 1.62x meas 2.63x +8B 2.59x 
+2039     prime            205.941    207.715    289.250    326.835    327.365   est 1.40x meas 1.59x +8B 1.58x 
+4093     prime            510.762    513.123    638.733    939.249    947.832   est 1.25x meas 1.84x +8B 1.85x 
+1536     5-smooth          25.269     27.782     29.106     51.858     52.464   est 1.15x meas 2.05x +8B 1.89x 
+6144     5-smooth         165.410    175.376    232.960    269.320    274.455   est 1.41x meas 1.63x +8B 1.56x 
