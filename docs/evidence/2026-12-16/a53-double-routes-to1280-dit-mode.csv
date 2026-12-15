@@ -1,0 +1,1288 @@
+arch,prec,n,default,default_ns,best,best_ns,gap,routes,all_ns
+neon64,f64,2,small,16.9,small,16.9,1.0000,4,small=17 dit=107 stockham=76 bluestein=354
+neon64,f64,3,small,27.8,small,27.8,1.0000,4,small=28 direct=206 stockham=83 bluestein=449
+neon64,f64,4,small,27.3,small,27.3,1.0000,5,small=27 direct=213 dit=124 stockham=83 bluestein=462
+neon64,f64,5,small,41.2,small,41.2,1.0000,4,small=41 direct=276 stockham=101 bluestein=712
+neon64,f64,6,small,38.2,small,38.2,1.0000,4,small=38 direct=282 stockham=176 bluestein=721
+neon64,f64,7,small,61.5,small,61.5,1.0000,4,small=62 direct=342 stockham=121 bluestein=880
+neon64,f64,8,small,45.6,small,45.6,1.0000,5,small=46 direct=349 dit=146 stockham=191 bluestein=901
+neon64,f64,9,small,74.4,small,74.4,1.0000,4,small=74 direct=412 stockham=222 bluestein=1117
+neon64,f64,10,small,67.5,small,67.5,1.0000,4,small=67 direct=414 stockham=238 bluestein=1106
+neon64,f64,11,small,118.1,small,118.1,1.0000,4,small=118 direct=476 stockham=181 bluestein=1219
+neon64,f64,12,small,68.5,small,68.5,1.0000,5,small=68 direct=499 dit=269 stockham=246 bluestein=1239
+neon64,f64,13,small,176.1,small,176.1,1.0000,4,small=176 direct=544 stockham=228 bluestein=1478
+neon64,f64,14,small,109.6,small,109.6,1.0000,4,small=110 direct=550 stockham=307 bluestein=1504
+neon64,f64,15,small,117.6,small,117.6,1.0000,4,small=118 direct=625 stockham=314 bluestein=1513
+neon64,f64,16,small,113.1,small,113.1,1.0000,6,small=113 tp4x4=315 direct=648 dit=236 stockham=271 bluestein=1526
+neon64,f64,17,small,342.3,small,342.3,1.0000,3,small=342 direct=692 bluestein=1740
+neon64,f64,18,small,170.6,small,170.6,1.0000,4,small=171 direct=710 stockham=540 bluestein=1726
+neon64,f64,19,direct,771.9,direct,771.9,1.0000,2,direct=772 bluestein=1960
+neon64,f64,20,small,147.8,small,147.8,1.0000,7,small=148 tp4x5=395 tp5x4=393 direct=765 dit=352 stockham=344 bluestein=1987
+neon64,f64,21,small,235.1,small,235.1,1.0000,4,small=235 direct=822 stockham=419 bluestein=2163
+neon64,f64,22,small,351.7,small,351.7,1.0000,4,small=352 direct=827 stockham=509 bluestein=2190
+neon64,f64,23,direct,889.0,direct,889.0,1.0000,2,direct=889 bluestein=2169
+neon64,f64,24,small,191.0,small,191.0,1.0000,7,small=191 tp4x6=435 tp6x4=437 direct=913 dit=425 stockham=619 bluestein=2228
+neon64,f64,25,stockham,451.9,stockham,451.9,1.0000,4,tp5x5=500 direct=953 stockham=452 bluestein=2808
+neon64,f64,26,stockham,626.7,stockham,626.7,1.0000,3,direct=974 stockham=627 bluestein=2824
+neon64,f64,27,stockham,724.0,stockham,724.0,1.0000,3,direct=1021 stockham=724 bluestein=2809
+neon64,f64,28,tp4x7,523.4,stockham,469.8,1.1140,6,tp4x7=523 tp7x4=584 direct=1044 dit=525 stockham=470 bluestein=2844
+neon64,f64,29,direct,1084.7,direct,1084.7,1.0000,2,direct=1085 bluestein=2763
+neon64,f64,30,tp5x6,557.6,tp6x5,552.1,1.0100,5,tp5x6=558 tp6x5=552 direct=1105 stockham=815 bluestein=2778
+neon64,f64,31,direct,1168.0,direct,1168.0,1.0000,2,direct=1168 bluestein=2615
+neon64,f64,32,tp4x8,515.9,dit,497.6,1.0369,6,tp4x8=516 tp8x4=531 direct=1176 dit=498 stockham=740 bluestein=2639
+neon64,f64,33,stockham,698.5,stockham,698.5,1.0000,3,direct=1216 stockham=699 bluestein=3317
+neon64,f64,34,direct,1221.6,direct,1221.6,1.0000,2,direct=1222 bluestein=3319
+neon64,f64,35,tp5x7,663.7,stockham,621.6,1.0678,5,tp5x7=664 tp7x5=727 direct=2167 stockham=622 bluestein=3326
+neon64,f64,36,stockham,608.5,tp6x6,608.2,1.0006,7,tp4x9=706 tp6x6=608 tp9x4=704 direct=2170 dit=610 stockham=609 bluestein=3343
+neon64,f64,37,direct,2277.4,direct,2277.4,1.0000,2,direct=2277 bluestein=3385
+neon64,f64,38,direct,2280.9,direct,2280.9,1.0000,2,direct=2281 bluestein=3384
+neon64,f64,39,stockham,906.4,stockham,906.4,1.0000,3,direct=2390 stockham=906 bluestein=3408
+neon64,f64,40,tp5x8,690.5,dit,601.2,1.1485,8,tp4x10=664 tp5x8=691 tp8x5=702 tp10x4=695 direct=2403 dit=601 stockham=949 bluestein=3426
+neon64,f64,41,direct,2504.1,direct,2504.1,1.0000,2,direct=2504 bluestein=4151
+neon64,f64,42,tp6x7,736.7,tp6x7,736.7,1.0000,5,tp6x7=737 tp7x6=813 direct=2510 stockham=1127 bluestein=4228
+neon64,f64,43,direct,2736.5,direct,2736.5,1.0000,2,direct=2736 bluestein=3888
+neon64,f64,44,stockham,814.1,stockham,814.1,1.0000,6,tp4x11=884 tp11x4=1072 direct=2641 dit=962 stockham=814 bluestein=3915
+neon64,f64,45,tp5x9,895.1,stockham,814.6,1.0989,5,tp5x9=908 tp9x5=900 direct=2731 stockham=815 bluestein=3932
+neon64,f64,46,direct,2738.3,direct,2738.3,1.0000,2,direct=2738 bluestein=3917
+neon64,f64,47,direct,2845.9,direct,2845.9,1.0000,2,direct=2846 bluestein=3938
+neon64,f64,48,tp6x8,755.5,tp4x12,752.7,1.0037,8,tp4x12=753 tp6x8=756 tp8x6=776 tp12x4=795 direct=2858 dit=810 stockham=1096 bluestein=3947
+neon64,f64,49,stockham,874.1,stockham,874.1,1.0000,4,tp7x7=970 direct=2958 stockham=874 bluestein=4659
+neon64,f64,50,tp5x10,877.7,tp5x10,877.7,1.0000,5,tp5x10=878 tp10x5=928 direct=3017 stockham=1255 bluestein=4695
+neon64,f64,51,direct,3076.6,direct,3076.6,1.0000,2,direct=3077 bluestein=5228
+neon64,f64,52,tp4x13,1131.8,tp4x13,1131.8,1.0000,6,tp4x13=1132 tp13x4=1436 direct=3084 dit=1243 stockham=1220 bluestein=5256
+neon64,f64,53,direct,3218.7,direct,3218.7,1.0000,2,direct=3219 bluestein=5252
+neon64,f64,54,tp6x9,993.0,tp6x9,993.0,1.0000,5,tp6x9=993 tp9x6=1008 direct=3195 stockham=1463 bluestein=5266
+neon64,f64,55,tp5x11,1135.3,stockham,1071.1,1.0599,5,tp5x11=1135 tp11x5=1387 direct=3504 stockham=1074 bluestein=5228
+neon64,f64,56,tp7x8,1034.3,dit,928.1,1.1144,8,tp4x14=941 tp7x8=1034 tp8x7=959 tp14x4=1292 direct=3399 dit=928 stockham=1332 bluestein=5237
+neon64,f64,57,direct,3536.5,direct,3536.5,1.0000,2,direct=3536 bluestein=5210
+neon64,f64,58,direct,3544.1,direct,3544.1,1.0000,2,direct=3544 bluestein=5205
+neon64,f64,59,direct,3625.1,direct,3625.1,1.0000,2,direct=3625 bluestein=5264
+neon64,f64,60,tp6x10,975.9,tp6x10,975.9,1.0000,10,tp4x15=1027 tp5x12=1005 tp6x10=976 tp10x6=1022 tp12x5=1052 tp15x4=1324 direct=3540 dit=1250 stockham=1402 bluestein=5231
+neon64,f64,61,direct,3671.0,direct,3671.0,1.0000,2,direct=3671 bluestein=5373
+neon64,f64,62,direct,3645.1,direct,3645.1,1.0000,2,direct=3645 bluestein=5379
+neon64,f64,63,stockham,1172.4,stockham,1172.4,1.0000,5,tp7x9=1320 tp9x7=1232 direct=3773 stockham=1172 bluestein=5372
+neon64,f64,64,tp8x8,877.7,tp8x8,877.7,1.0000,7,tp4x16=1005 tp8x8=878 tp16x4=1303 direct=3925 dit=878 stockham=1327 bluestein=5384
+neon64,f64,65,tp5x13,1467.2,stockham,1401.3,1.0470,5,tp5x13=1467 tp13x5=1850 direct=4085 stockham=1401 bluestein=6668
+neon64,f64,66,tp6x11,1272.5,tp6x11,1272.5,1.0000,5,tp6x11=1272 tp11x6=1570 direct=4040 stockham=1849 bluestein=6680
+neon64,f64,67,direct,6129.1,direct,6129.1,1.0000,2,direct=6129 bluestein=6899
+neon64,f64,68,tp4x17,1914.8,tp4x17,1914.8,1.0000,6,tp4x17=1915 tp17x4=2301 direct=6606 dit=2708 stockham=2486 bluestein=6777
+neon64,f64,69,direct,6197.3,direct,6197.3,1.0000,2,direct=6197 bluestein=6924
+neon64,f64,70,tp7x10,1304.0,tp5x14,1251.4,1.0420,7,tp5x14=1251 tp7x10=1304 tp10x7=1260 tp14x5=1678 direct=6918 stockham=1757 bluestein=6812
+neon64,f64,71,direct,6467.2,bluestein,6192.0,1.0444,2,direct=6467 bluestein=6192
+neon64,f64,72,tp8x9,1160.2,tp6x12,1096.9,1.0577,10,tp4x18=1365 tp6x12=1100 tp8x9=1175 tp9x8=1285 tp12x6=1154 tp18x4=1767 direct=7265 dit=1105 stockham=1714 bluestein=6104
+neon64,f64,73,direct,6828.4,direct,6828.4,1.0000,2,direct=6828 bluestein=7262
+neon64,f64,74,direct,6831.8,direct,6831.8,1.0000,2,direct=6832 bluestein=7272
+neon64,f64,75,tp5x15,1358.9,tp5x15,1358.9,1.0000,5,tp5x15=1359 tp15x5=1728 direct=7754 stockham=1840 bluestein=7580
+neon64,f64,76,tp4x19,2439.9,tp4x19,2439.9,1.0000,6,tp4x19=2440 tp19x4=2841 direct=7783 dit=3490 stockham=3246 bluestein=7587
+neon64,f64,77,stockham,1510.7,stockham,1510.7,1.0000,5,tp7x11=1679 tp11x7=1900 direct=7939 stockham=1511 bluestein=7622
+neon64,f64,78,tp6x13,1671.4,tp6x13,1671.4,1.0000,5,tp6x13=1671 tp13x6=2122 direct=7959 stockham=2343 bluestein=7638
+neon64,f64,79,direct,7778.9,bluestein,7373.4,1.0550,2,direct=7779 bluestein=7387
+neon64,f64,80,tp8x10,1160.7,tp8x10,1160.7,1.0000,8,tp5x16=1356 tp8x10=1161 tp10x8=1302 tp16x5=1709 direct=8161 dit=1212 stockham=1690 bluestein=7638
+neon64,f64,81,stockham,1502.6,stockham,1502.6,1.0000,4,tp9x9=1656 direct=8322 stockham=1503 bluestein=8422
+neon64,f64,82,direct,8307.0,bluestein,8082.4,1.0278,2,direct=8307 bluestein=8082
+neon64,f64,83,direct,8463.1,bluestein,8086.6,1.0466,2,direct=8463 bluestein=8087
+neon64,f64,84,tp7x12,1492.3,tp6x14,1383.6,1.0786,8,tp6x14=1388 tp7x12=1504 tp12x7=1436 tp14x6=1894 direct=8531 dit=1890 stockham=1966 bluestein=8455
+neon64,f64,85,tp5x17,2487.6,tp5x17,2487.6,1.0000,5,tp5x17=2488 tp17x5=2963 direct=9032 stockham=3224 bluestein=8996
+neon64,f64,86,direct,9181.9,bluestein,8770.7,1.0469,2,direct=9182 bluestein=8771
+neon64,f64,87,direct,9323.6,bluestein,8791.1,1.0606,2,direct=9512 bluestein=8796
+neon64,f64,88,tp8x11,1680.7,tp8x11,1680.7,1.0000,6,tp8x11=1681 tp11x8=2038 direct=9342 dit=1783 stockham=2262 bluestein=9067
+neon64,f64,89,direct,9644.7,bluestein,8824.5,1.0929,2,direct=9866 bluestein=8826
+neon64,f64,90,tp9x10,1650.8,tp6x15,1514.1,1.0903,9,tp5x18=1811 tp6x15=1514 tp9x10=1653 tp10x9=1707 tp15x6=1960 tp18x5=2297 direct=9649 stockham=2331 bluestein=9118
+neon64,f64,91,tp7x13,2174.6,stockham,1981.5,1.0974,5,tp7x13=2176 tp13x7=2568 direct=10016 stockham=1982 bluestein=8973
+neon64,f64,92,tp4x23,3720.0,tp4x23,3720.0,1.0000,6,tp4x23=3720 tp23x4=4089 direct=10038 dit=4198 stockham=3896 bluestein=8992
+neon64,f64,93,direct,10345.6,bluestein,8514.7,1.2150,2,direct=10346 bluestein=8529
+neon64,f64,94,direct,10361.7,bluestein,8366.8,1.2384,2,direct=10362 bluestein=8367
+neon64,f64,95,tp5x19,3182.5,tp5x19,3182.5,1.0000,5,tp5x19=3182 tp19x5=3669 direct=10774 stockham=4194 bluestein=8995
+neon64,f64,96,tp8x12,1328.2,tp8x12,1328.2,1.0000,8,tp6x16=1504 tp8x12=1328 tp12x8=1485 tp16x6=1932 direct=10779 dit=1904 stockham=2865 bluestein=9006
+neon64,f64,97,direct,10886.8,direct,10886.8,1.0000,2,direct=10887 bluestein=11621
+neon64,f64,98,tp7x14,1865.3,tp7x14,1865.3,1.0000,5,tp7x14=1865 tp14x7=2313 direct=11093 stockham=2498 bluestein=12181
+neon64,f64,99,tp9x11,2131.2,stockham,1955.2,1.0900,5,tp9x11=2131 tp11x9=2564 direct=19112 stockham=1955 bluestein=10331
+neon64,f64,100,tp10x10,1658.3,tp10x10,1658.3,1.0000,5,tp10x10=1658 direct=19120 dit=1951 stockham=2216 bluestein=10341
+neon64,f64,101,bluestein,11592.7,bluestein,11592.7,1.0000,1,bluestein=11593
+neon64,f64,102,tp6x17,2862.0,tp6x17,2862.0,1.0000,4,tp6x17=2862 tp17x6=3432 stockham=4643 bluestein=12270
+neon64,f64,103,bluestein,11333.7,bluestein,11333.7,1.0000,1,bluestein=11334
+neon64,f64,104,tp8x13,2207.6,tp8x13,2207.6,1.0000,5,tp8x13=2208 tp13x8=2768 dit=2373 stockham=3185 bluestein=12294
+neon64,f64,105,tp7x15,2037.0,tp7x15,2037.0,1.0000,4,tp7x15=2037 tp15x7=2396 stockham=2616 bluestein=11854
+neon64,f64,106,bluestein,11428.2,bluestein,11428.2,1.0000,1,bluestein=11428
+neon64,f64,107,bluestein,11417.0,bluestein,11417.0,1.0000,1,bluestein=11417
+neon64,f64,108,tp9x12,1904.5,tp9x12,1904.5,1.0000,7,tp6x18=2035 tp9x12=1905 tp12x9=1954 tp18x6=2622 dit=2304 stockham=2545 bluestein=11872
+neon64,f64,109,bluestein,12460.3,bluestein,12460.3,1.0000,1,bluestein=12460
+neon64,f64,110,tp10x11,2189.4,tp10x11,2189.4,1.0000,4,tp10x11=2189 tp11x10=2597 stockham=2941 bluestein=12320
+neon64,f64,111,bluestein,12432.1,bluestein,12432.1,1.0000,1,bluestein=12432
+neon64,f64,112,tp8x14,1834.0,tp8x14,1834.0,1.0000,7,tp7x16=2033 tp8x14=1834 tp14x8=2455 tp16x7=2372 dit=1910 stockham=2429 bluestein=12365
+neon64,f64,113,bluestein,11067.7,bluestein,11067.7,1.0000,1,bluestein=11068
+neon64,f64,114,tp6x19,3667.8,tp6x19,3667.8,1.0000,4,tp6x19=3668 tp19x6=4266 stockham=5897 bluestein=11170
+neon64,f64,115,tp5x23,4786.2,tp5x23,4786.2,1.0000,4,tp5x23=4786 tp23x5=5244 stockham=5065 bluestein=11206
+neon64,f64,116,stockham,5569.3,stockham,5569.3,1.0000,3,dit=5945 stockham=5569 bluestein=11109
+neon64,f64,117,tp9x13,2761.9,stockham,2569.9,1.0747,4,tp9x13=2773 tp13x9=3434 stockham=2570 bluestein=10817
+neon64,f64,118,bluestein,11154.1,bluestein,11154.1,1.0000,1,bluestein=11154
+neon64,f64,119,tp7x17,3646.7,tp7x17,3646.7,1.0000,4,tp7x17=3647 tp17x7=4130 stockham=4557 bluestein=10823
+neon64,f64,120,tp10x12,1815.7,tp10x12,1815.7,1.0000,7,tp8x15=2001 tp10x12=1816 tp12x10=1919 tp15x8=2552 dit=2434 stockham=3655 bluestein=11478
+neon64,f64,121,stockham,2603.7,stockham,2603.7,1.0000,3,tp11x11=3232 stockham=2604 bluestein=15641
+neon64,f64,122,bluestein,15195.8,bluestein,15195.8,1.0000,1,bluestein=15196
+neon64,f64,123,bluestein,15236.0,bluestein,15236.0,1.0000,1,bluestein=15236
+neon64,f64,124,stockham,5935.9,stockham,5935.9,1.0000,3,dit=6332 stockham=5936 bluestein=15372
+neon64,f64,125,stockham,2938.2,stockham,2938.2,1.0000,2,stockham=2938 bluestein=15751
+neon64,f64,126,tp9x14,2393.1,tp9x14,2393.1,1.0000,6,tp7x18=2707 tp9x14=2393 tp14x9=3158 tp18x7=3225 stockham=3311 bluestein=15774
+neon64,f64,127,bluestein,13763.0,bluestein,13763.0,1.0000,1,bluestein=13763
+neon64,f64,128,tp8x16,1842.7,tp8x16,1842.7,1.0000,5,tp8x16=1843 tp16x8=2516 dit=1845 stockham=3602 bluestein=13317
+neon64,f64,129,bluestein,15991.0,bluestein,15991.0,1.0000,1,bluestein=15991
+neon64,f64,130,tp10x13,2869.5,tp10x13,2869.5,1.0000,4,tp10x13=2870 tp13x10=3522 stockham=3759 bluestein=15681
+neon64,f64,131,bluestein,15908.3,bluestein,15908.3,1.0000,1,bluestein=15908
+neon64,f64,132,tp11x12,3033.0,tp12x11,2526.9,1.2003,5,tp11x12=3033 tp12x11=2529 dit=3360 stockham=3346 bluestein=15637
+neon64,f64,133,tp7x19,4625.6,tp7x19,4625.6,1.0000,4,tp7x19=4626 tp19x7=5122 stockham=5938 bluestein=15689
+neon64,f64,134,bluestein,15976.0,bluestein,15976.0,1.0000,1,bluestein=15976
+neon64,f64,135,tp9x15,2587.1,tp9x15,2587.1,1.0000,4,tp9x15=2587 tp15x9=3228 stockham=3477 bluestein=15745
+neon64,f64,136,tp8x17,3803.2,tp8x17,3803.2,1.0000,5,tp8x17=3803 tp17x8=4509 dit=5294 stockham=5954 bluestein=15795
+neon64,f64,137,bluestein,16020.0,bluestein,16020.0,1.0000,1,bluestein=16020
+neon64,f64,138,tp6x23,5588.6,tp6x23,5588.6,1.0000,4,tp6x23=5589 tp23x6=6136 stockham=7110 bluestein=15881
+neon64,f64,139,bluestein,16032.8,bluestein,16032.8,1.0000,1,bluestein=16033
+neon64,f64,140,tp10x14,2412.0,tp10x14,2412.0,1.0000,5,tp10x14=2412 tp14x10=3145 dit=2959 stockham=3116 bluestein=15908
+neon64,f64,141,bluestein,20159.5,bluestein,20159.5,1.0000,1,bluestein=20159
+neon64,f64,142,bluestein,20001.8,bluestein,20001.8,1.0000,1,bluestein=20002
+neon64,f64,143,stockham,3408.5,stockham,3408.5,1.0000,4,tp11x13=4150 tp13x11=4325 stockham=3409 bluestein=19427
+neon64,f64,144,tp12x12,2075.7,tp12x12,2075.7,1.0000,8,tp8x18=2700 tp9x16=2592 tp12x12=2076 tp16x9=3217 tp18x8=3419 dit=2306 stockham=3161 bluestein=19069
+neon64,f64,145,stockham,7189.3,stockham,7189.3,1.0000,2,stockham=7189 bluestein=19420
+neon64,f64,146,bluestein,19953.5,bluestein,19953.5,1.0000,1,bluestein=19954
+neon64,f64,147,stockham,3710.4,stockham,3710.4,1.0000,2,stockham=3710 bluestein=19505
+neon64,f64,148,stockham,8079.6,stockham,8079.6,1.0000,3,dit=8567 stockham=8080 bluestein=19450
+neon64,f64,149,bluestein,19976.7,bluestein,19976.7,1.0000,1,bluestein=19977
+neon64,f64,150,tp10x15,2632.9,tp10x15,2632.9,1.0000,4,tp10x15=2633 tp15x10=3253 stockham=4777 bluestein=19581
+neon64,f64,151,bluestein,19226.3,bluestein,19226.3,1.0000,1,bluestein=19226
+neon64,f64,152,tp8x19,4896.4,tp8x19,4896.4,1.0000,5,tp8x19=4896 tp19x8=5628 dit=6863 stockham=7591 bluestein=18923
+neon64,f64,153,tp9x17,4661.9,tp9x17,4661.9,1.0000,4,tp9x17=4662 tp17x9=5480 stockham=5982 bluestein=18941
+neon64,f64,154,tp11x14,3723.1,tp11x14,3723.1,1.0000,4,tp11x14=3723 tp14x11=3949 stockham=4163 bluestein=18980
+neon64,f64,155,stockham,7934.7,stockham,7934.7,1.0000,2,stockham=7935 bluestein=18550
+neon64,f64,156,tp12x13,3340.9,tp12x13,3340.9,1.0000,5,tp12x13=3341 tp13x12=4142 dit=4393 stockham=4737 bluestein=18991
+neon64,f64,157,bluestein,19213.1,bluestein,19213.1,1.0000,1,bluestein=19213
+neon64,f64,158,bluestein,19228.3,bluestein,19228.3,1.0000,1,bluestein=19228
+neon64,f64,159,bluestein,19221.5,bluestein,19221.5,1.0000,1,bluestein=19222
+neon64,f64,160,tp10x16,2516.0,tp10x16,2516.0,1.0000,5,tp10x16=2516 tp16x10=3225 dit=2972 stockham=4594 bluestein=18860
+neon64,f64,161,tp7x23,6924.2,tp7x23,6924.2,1.0000,4,tp7x23=6924 tp23x7=7340 stockham=7135 bluestein=18371
+neon64,f64,162,tp9x18,3438.3,tp9x18,3438.3,1.0000,4,tp9x18=3438 tp18x9=4272 stockham=4272 bluestein=18393
+neon64,f64,163,bluestein,20279.8,bluestein,20279.8,1.0000,1,bluestein=20280
+neon64,f64,164,stockham,9319.7,stockham,9319.7,1.0000,3,dit=9343 stockham=9320 bluestein=20288
+neon64,f64,165,tp11x15,4046.4,tp11x15,4046.4,1.0000,4,tp11x15=4046 tp15x11=4120 stockham=4379 bluestein=20331
+neon64,f64,166,bluestein,20313.6,bluestein,20313.6,1.0000,1,bluestein=20314
+neon64,f64,167,bluestein,20293.3,bluestein,20293.3,1.0000,1,bluestein=20293
+neon64,f64,168,tp12x14,2785.9,tp12x14,2785.9,1.0000,5,tp12x14=2786 tp14x12=3669 dit=3724 stockham=5172 bluestein=20360
+neon64,f64,169,stockham,4866.2,stockham,4866.2,1.0000,3,tp13x13=5504 stockham=4866 bluestein=19912
+neon64,f64,170,tp10x17,4914.5,tp10x17,4914.5,1.0000,4,tp10x17=4914 tp17x10=5721 stockham=7712 bluestein=20142
+neon64,f64,171,tp9x19,5934.8,tp9x19,5934.8,1.0000,4,tp9x19=5935 tp19x9=6794 stockham=7759 bluestein=20170
+neon64,f64,172,stockham,10899.5,dit,10826.4,1.0068,3,dit=10826 stockham=10900 bluestein=19908
+neon64,f64,173,bluestein,20153.5,bluestein,20153.5,1.0000,1,bluestein=20154
+neon64,f64,174,stockham,10006.7,stockham,10006.7,1.0000,2,stockham=10007 bluestein=20499
+neon64,f64,175,stockham,4202.2,stockham,4202.2,1.0000,2,stockham=4202 bluestein=20025
+neon64,f64,176,tp11x16,4117.6,dit,3687.6,1.1166,5,tp11x16=4118 tp16x11=4113 dit=3688 stockham=4169 bluestein=20204
+neon64,f64,177,bluestein,20218.6,bluestein,20218.6,1.0000,1,bluestein=20219
+neon64,f64,178,bluestein,20208.8,bluestein,20208.8,1.0000,1,bluestein=20209
+neon64,f64,179,bluestein,20206.6,bluestein,20206.6,1.0000,1,bluestein=20207
+neon64,f64,180,tp12x15,3047.2,tp12x15,3047.2,1.0000,7,tp10x18=3545 tp12x15=3047 tp15x12=3830 tp18x10=4375 dit=3635 stockham=4072 bluestein=20290
+neon64,f64,181,bluestein,23093.1,bluestein,23093.1,1.0000,1,bluestein=23093
+neon64,f64,182,tp13x14,5049.1,tp13x14,5049.1,1.0000,4,tp13x14=5049 tp14x13=5067 stockham=5346 bluestein=23012
+neon64,f64,183,bluestein,23148.5,bluestein,23148.5,1.0000,1,bluestein=23148
+neon64,f64,184,tp8x23,7448.1,tp8x23,7448.1,1.0000,5,tp8x23=7448 tp23x8=8114 dit=8315 stockham=9171 bluestein=23024
+neon64,f64,185,stockham,10846.4,stockham,10846.4,1.0000,2,stockham=10846 bluestein=22985
+neon64,f64,186,stockham,10699.3,stockham,10699.3,1.0000,2,stockham=10699 bluestein=23009
+neon64,f64,187,tp11x17,6709.1,tp11x17,6709.1,1.0000,4,tp11x17=6709 tp17x11=6923 stockham=7491 bluestein=23075
+neon64,f64,188,stockham,11932.1,dit,11792.4,1.0118,3,dit=11792 stockham=11932 bluestein=22887
+neon64,f64,189,stockham,4937.0,stockham,4937.0,1.0000,2,stockham=4937 bluestein=23168
+neon64,f64,190,tp10x19,6303.9,tp10x19,6303.9,1.0000,4,tp10x19=6304 tp19x10=7142 stockham=9803 bluestein=23107
+neon64,f64,191,bluestein,23273.7,bluestein,23273.7,1.0000,1,bluestein=23274
+neon64,f64,192,tp12x16,2916.9,tp12x16,2916.9,1.0000,5,tp12x16=2917 tp16x12=3777 dit=3784 stockham=5367 bluestein=23117
+neon64,f64,193,bluestein,25040.8,bluestein,25040.8,1.0000,1,bluestein=25041
+neon64,f64,194,bluestein,25079.3,bluestein,25079.3,1.0000,1,bluestein=25079
+neon64,f64,195,tp13x15,5489.9,tp15x13,5340.6,1.0279,4,tp13x15=5490 tp15x13=5341 stockham=5628 bluestein=24273
+neon64,f64,196,stockham,4496.2,stockham,4496.2,1.0000,4,tp14x14=4508 dit=4537 stockham=4496 bluestein=24300
+neon64,f64,197,bluestein,24477.1,bluestein,24477.1,1.0000,1,bluestein=24477
+neon64,f64,198,tp11x18,5278.8,tp11x18,5278.8,1.0000,4,tp11x18=5279 tp18x11=5486 stockham=5408 bluestein=24438
+neon64,f64,199,bluestein,24519.8,bluestein,24519.8,1.0000,1,bluestein=24520
+neon64,f64,200,dit,3850.1,dit,3850.1,1.0000,3,dit=3850 stockham=5914 bluestein=25114
+neon64,f64,201,bluestein,30280.7,bluestein,30280.7,1.0000,1,bluestein=30281
+neon64,f64,202,bluestein,30343.4,bluestein,30343.4,1.0000,1,bluestein=30343
+neon64,f64,203,stockham,10200.2,stockham,10200.2,1.0000,2,stockham=10200 bluestein=29803
+neon64,f64,204,tp12x17,5796.2,tp12x17,5796.2,1.0000,5,tp12x17=5796 tp17x12=6801 dit=9034 stockham=8936 bluestein=29532
+neon64,f64,205,stockham,11910.9,stockham,11910.9,1.0000,2,stockham=11911 bluestein=29837
+neon64,f64,206,bluestein,30440.2,bluestein,30440.2,1.0000,1,bluestein=30440
+neon64,f64,207,tp9x23,8898.0,tp9x23,8898.0,1.0000,4,tp9x23=8898 tp23x9=9721 stockham=9366 bluestein=29559
+neon64,f64,208,tp13x16,5611.8,dit,4947.3,1.1343,5,tp13x16=5612 tp16x13=5365 dit=4947 stockham=5999 bluestein=29562
+neon64,f64,209,tp11x19,8395.6,tp11x19,8395.6,1.0000,4,tp11x19=8396 tp19x11=8543 stockham=9687 bluestein=29568
+neon64,f64,210,tp14x15,4934.7,tp15x14,4733.8,1.0425,4,tp14x15=4935 tp15x14=4734 stockham=6795 bluestein=29607
+neon64,f64,211,bluestein,27171.5,bluestein,27171.5,1.0000,1,bluestein=27172
+neon64,f64,212,stockham,14175.8,stockham,14175.8,1.0000,3,dit=15145 stockham=14176 bluestein=27585
+neon64,f64,213,bluestein,27219.3,bluestein,27219.3,1.0000,1,bluestein=27219
+neon64,f64,214,bluestein,27228.8,bluestein,27228.8,1.0000,1,bluestein=27229
+neon64,f64,215,stockham,13928.0,stockham,13928.0,1.0000,2,stockham=13928 bluestein=26489
+neon64,f64,216,tp12x18,4133.0,tp12x18,4133.0,1.0000,5,tp12x18=4133 tp18x12=5239 dit=4589 stockham=6711 bluestein=27021
+neon64,f64,217,stockham,11544.0,stockham,11544.0,1.0000,2,stockham=11544 bluestein=26008
+neon64,f64,218,bluestein,26378.4,bluestein,26378.4,1.0000,1,bluestein=26378
+neon64,f64,219,bluestein,26471.3,bluestein,26471.3,1.0000,1,bluestein=26471
+neon64,f64,220,stockham,5405.6,stockham,5405.6,1.0000,3,dit=5820 stockham=5406 bluestein=25760
+neon64,f64,221,tp13x17,9124.9,tp17x13,9059.9,1.0072,4,tp13x17=9125 tp17x13=9060 stockham=9491 bluestein=25885
+neon64,f64,222,stockham,14912.0,stockham,14912.0,1.0000,2,stockham=14912 bluestein=25835
+neon64,f64,223,bluestein,26539.8,bluestein,26539.8,1.0000,1,bluestein=26540
+neon64,f64,224,dit,4598.0,dit,4598.0,1.0000,5,tp14x16=5117 tp16x14=4803 dit=4598 stockham=6575 bluestein=26074
+neon64,f64,225,stockham,5657.7,stockham,5657.7,1.0000,3,tp15x15=5793 stockham=5658 bluestein=31718
+neon64,f64,226,bluestein,31938.4,bluestein,31938.4,1.0000,1,bluestein=31938
+neon64,f64,227,bluestein,32053.2,bluestein,32053.2,1.0000,1,bluestein=32053
+neon64,f64,228,tp12x19,7475.0,tp12x19,7475.0,1.0000,5,tp12x19=7475 tp19x12=8650 dit=11631 stockham=11879 bluestein=31736
+neon64,f64,229,bluestein,32020.7,bluestein,32020.7,1.0000,1,bluestein=32021
+neon64,f64,230,tp10x23,9631.7,tp10x23,9631.7,1.0000,4,tp10x23=9632 tp23x10=10585 stockham=12296 bluestein=31794
+neon64,f64,231,stockham,6270.2,stockham,6270.2,1.0000,2,stockham=6270 bluestein=31747
+neon64,f64,232,dit,11829.5,dit,11829.5,1.0000,3,dit=11830 stockham=13701 bluestein=31857
+neon64,f64,233,bluestein,32097.6,bluestein,32097.6,1.0000,1,bluestein=32098
+neon64,f64,234,tp13x18,7279.6,stockham,7136.9,1.0200,4,tp13x18=7280 tp18x13=7357 stockham=7137 bluestein=31716
+neon64,f64,235,stockham,15087.4,stockham,15087.4,1.0000,2,stockham=15087 bluestein=32057
+neon64,f64,236,stockham,19321.6,dit,19044.8,1.0145,3,dit=19045 stockham=19322 bluestein=32283
+neon64,f64,237,bluestein,32124.2,bluestein,32124.2,1.0000,1,bluestein=32124
+neon64,f64,238,tp14x17,8609.7,tp17x14,8490.8,1.0140,4,tp14x17=8610 tp17x14=8491 stockham=11288 bluestein=31782
+neon64,f64,239,bluestein,32140.0,bluestein,32140.0,1.0000,1,bluestein=32140
+neon64,f64,240,tp12x20,3871.7,tp12x20,3871.7,1.0000,6,tp12x20=3872 tp15x16=5435 tp16x15=5331 dit=5090 stockham=7362 bluestein=31830
+neon64,f64,241,bluestein,39495.3,bluestein,39495.3,1.0000,1,bluestein=39495
+neon64,f64,242,stockham,7066.3,stockham,7066.3,1.0000,2,stockham=7066 bluestein=40044
+neon64,f64,243,stockham,6425.3,stockham,6425.3,1.0000,2,stockham=6425 bluestein=40062
+neon64,f64,244,stockham,19861.4,dit,19408.3,1.0233,3,dit=19408 stockham=19861 bluestein=38949
+neon64,f64,245,stockham,6059.5,stockham,6059.5,1.0000,2,stockham=6059 bluestein=40035
+neon64,f64,246,stockham,16157.7,stockham,16157.7,1.0000,2,stockham=16158 bluestein=40149
+neon64,f64,247,tp13x19,11028.0,tp19x13,10927.7,1.0092,4,tp13x19=11028 tp19x13=10928 stockham=12612 bluestein=40020
+neon64,f64,248,dit,12593.3,dit,12593.3,1.0000,3,dit=12593 stockham=14612 bluestein=40165
+neon64,f64,249,bluestein,39529.3,bluestein,39529.3,1.0000,1,bluestein=39529
+neon64,f64,250,stockham,7881.7,stockham,7881.7,1.0000,2,stockham=7882 bluestein=40044
+neon64,f64,251,bluestein,31135.6,bluestein,31135.6,1.0000,1,bluestein=31136
+neon64,f64,252,stockham,5923.0,dit,5630.3,1.0520,5,tp14x18=7084 tp18x14=6943 dit=5630 stockham=5923 bluestein=31433
+neon64,f64,253,tp11x23,12533.6,stockham,12374.3,1.0129,4,tp11x23=12534 tp23x11=12653 stockham=12374 bluestein=27622
+neon64,f64,254,bluestein,28151.4,bluestein,28151.4,1.0000,1,bluestein=28151
+neon64,f64,255,tp15x17,8769.7,tp15x17,8769.7,1.0000,4,tp15x17=8770 tp17x15=8910 stockham=12030 bluestein=27647
+neon64,f64,256,tp16x16,4845.4,dit,4612.6,1.0505,4,tp16x16=5100 dit=4613 stockham=6870 bluestein=27270
+neon64,f64,257,bluestein,37600.3,bluestein,37600.3,1.0000,1,bluestein=37600
+neon64,f64,258,stockham,19990.2,stockham,19990.2,1.0000,2,stockham=19990 bluestein=38395
+neon64,f64,259,stockham,14616.7,stockham,14616.7,1.0000,2,stockham=14617 bluestein=37845
+neon64,f64,260,stockham,7690.2,dit,7548.8,1.0187,3,dit=7549 stockham=7690 bluestein=38261
+neon64,f64,261,stockham,13409.8,stockham,13409.8,1.0000,2,stockham=13410 bluestein=37929
+neon64,f64,262,bluestein,38151.2,bluestein,38151.2,1.0000,1,bluestein=38151
+neon64,f64,263,bluestein,38098.4,bluestein,38098.4,1.0000,1,bluestein=38098
+neon64,f64,264,dit,6621.5,dit,6621.5,1.0000,3,dit=6622 stockham=8724 bluestein=38233
+neon64,f64,265,stockham,19003.5,stockham,19003.5,1.0000,2,stockham=19004 bluestein=37946
+neon64,f64,266,tp14x19,10569.5,tp19x14,10381.6,1.0181,4,tp14x19=10569 tp19x14=10382 stockham=13900 bluestein=38465
+neon64,f64,267,bluestein,38430.9,bluestein,38430.9,1.0000,1,bluestein=38431
+neon64,f64,268,stockham,23735.9,dit,23540.5,1.0083,3,dit=23541 stockham=23736 bluestein=38201
+neon64,f64,269,bluestein,38469.7,bluestein,38469.7,1.0000,1,bluestein=38470
+neon64,f64,270,tp15x18,6750.7,tp15x18,6750.7,1.0000,4,tp15x18=6751 tp18x15=6895 stockham=9042 bluestein=37836
+neon64,f64,271,bluestein,34252.4,bluestein,34252.4,1.0000,1,bluestein=34252
+neon64,f64,272,tp16x17,9497.4,tp16x17,9497.4,1.0000,5,tp16x17=9497 tp17x16=9807 dit=10992 stockham=11687 bluestein=34769
+neon64,f64,273,stockham,8026.0,stockham,8026.0,1.0000,2,stockham=8026 bluestein=34451
+neon64,f64,274,bluestein,34744.6,bluestein,34744.6,1.0000,1,bluestein=34745
+neon64,f64,275,stockham,7118.6,stockham,7118.6,1.0000,2,stockham=7119 bluestein=34508
+neon64,f64,276,tp12x23,11265.4,tp12x23,11265.4,1.0000,5,tp12x23=11265 tp23x12=12234 dit=13963 stockham=13796 bluestein=34586
+neon64,f64,277,bluestein,34832.2,bluestein,34832.2,1.0000,1,bluestein=34832
+neon64,f64,278,bluestein,34805.1,bluestein,34805.1,1.0000,1,bluestein=34805
+neon64,f64,279,stockham,14298.1,stockham,14298.1,1.0000,2,stockham=14298 bluestein=34881
+neon64,f64,280,dit,5956.8,dit,5956.8,1.0000,3,dit=5957 stockham=8436 bluestein=34517
+neon64,f64,281,bluestein,33311.2,bluestein,33311.2,1.0000,1,bluestein=33311
+neon64,f64,282,stockham,19901.8,stockham,19901.8,1.0000,2,stockham=19902 bluestein=33112
+neon64,f64,283,bluestein,33273.3,bluestein,33273.3,1.0000,1,bluestein=33273
+neon64,f64,284,stockham,24961.6,dit,24784.9,1.0071,3,dit=24785 stockham=24962 bluestein=33214
+neon64,f64,285,tp15x19,11003.3,tp15x19,11003.3,1.0000,4,tp15x19=11003 tp19x15=11043 stockham=14822 bluestein=33152
+neon64,f64,286,stockham,8980.4,stockham,8980.4,1.0000,2,stockham=8980 bluestein=33374
+neon64,f64,287,stockham,16667.3,stockham,16667.3,1.0000,2,stockham=16667 bluestein=33028
+neon64,f64,288,tp16x18,6767.9,dit,5713.9,1.1845,5,tp16x18=6768 tp18x16=7242 dit=5714 stockham=8592 bluestein=33423
+neon64,f64,289,tp17x17,13356.1,tp17x17,13356.1,1.0000,2,tp17x17=13356 bluestein=45437
+neon64,f64,290,stockham,16671.4,stockham,16671.4,1.0000,2,stockham=16671 bluestein=45334
+neon64,f64,291,bluestein,45352.7,bluestein,45352.7,1.0000,1,bluestein=45353
+neon64,f64,292,stockham,25270.7,stockham,25270.7,1.0000,3,dit=25677 stockham=25271 bluestein=45076
+neon64,f64,293,bluestein,45433.6,bluestein,45433.6,1.0000,1,bluestein=45434
+neon64,f64,294,stockham,9674.9,stockham,9674.9,1.0000,2,stockham=9675 bluestein=45394
+neon64,f64,295,stockham,24831.7,stockham,24831.7,1.0000,2,stockham=24832 bluestein=41452
+neon64,f64,296,dit,16845.6,dit,16845.6,1.0000,3,dit=16846 stockham=18703 bluestein=41648
+neon64,f64,297,stockham,8141.2,stockham,8141.2,1.0000,2,stockham=8141 bluestein=41819
+neon64,f64,298,bluestein,41707.2,bluestein,41707.2,1.0000,1,bluestein=41707
+neon64,f64,299,tp13x23,15586.0,stockham,14584.4,1.0687,4,tp13x23=15586 tp23x13=15145 stockham=14584 bluestein=41456
+neon64,f64,300,dit,7662.4,dit,7662.4,1.0000,3,dit=7662 stockham=8953 bluestein=41527
+neon64,f64,301,stockham,19147.7,stockham,19147.7,1.0000,2,stockham=19148 bluestein=37300
+neon64,f64,302,bluestein,37440.2,bluestein,37440.2,1.0000,1,bluestein=37440
+neon64,f64,303,bluestein,37448.1,bluestein,37448.1,1.0000,1,bluestein=37448
+neon64,f64,304,tp16x19,11346.1,tp16x19,11346.1,1.0000,5,tp16x19=11346 tp19x16=11542 dit=14062 stockham=15262 bluestein=36913
+neon64,f64,305,stockham,24563.6,stockham,24563.6,1.0000,2,stockham=24564 bluestein=37472
+neon64,f64,306,tp17x18,11414.8,tp17x18,11414.8,1.0000,4,tp17x18=11415 tp18x17=11610 stockham=14612 bluestein=36863
+neon64,f64,307,bluestein,37563.3,bluestein,37563.3,1.0000,1,bluestein=37563
+neon64,f64,308,stockham,7726.8,stockham,7726.8,1.0000,3,dit=8378 stockham=7727 bluestein=36902
+neon64,f64,309,bluestein,37573.3,bluestein,37573.3,1.0000,1,bluestein=37573
+neon64,f64,310,stockham,18300.8,stockham,18300.8,1.0000,2,stockham=18301 bluestein=36852
+neon64,f64,311,bluestein,37583.9,bluestein,37583.9,1.0000,1,bluestein=37584
+neon64,f64,312,dit,8822.6,dit,8822.6,1.0000,3,dit=8823 stockham=11942 bluestein=37216
+neon64,f64,313,bluestein,37634.0,bluestein,37634.0,1.0000,1,bluestein=37634
+neon64,f64,314,bluestein,37678.1,bluestein,37678.1,1.0000,1,bluestein=37678
+neon64,f64,315,stockham,8074.6,stockham,8074.6,1.0000,2,stockham=8075 bluestein=37067
+neon64,f64,316,stockham,30526.3,stockham,30526.3,1.0000,3,dit=31171 stockham=30526 bluestein=37525
+neon64,f64,317,bluestein,37690.0,bluestein,37690.0,1.0000,1,bluestein=37690
+neon64,f64,318,stockham,25232.7,stockham,25232.7,1.0000,2,stockham=25233 bluestein=37534
+neon64,f64,319,stockham,17250.7,stockham,17250.7,1.0000,2,stockham=17251 bluestein=36963
+neon64,f64,320,tp16x20,6507.1,dit,6028.7,1.0794,4,tp16x20=6724 dit=6029 stockham=8801 bluestein=37045
+neon64,f64,321,bluestein,40208.5,bluestein,40208.5,1.0000,1,bluestein=40208
+neon64,f64,322,tp14x23,15431.2,tp23x14,14931.0,1.0335,4,tp14x23=15431 tp23x14=14931 stockham=16833 bluestein=40005
+neon64,f64,323,tp17x19,16500.1,tp19x17,16438.0,1.0038,3,tp17x19=16500 tp19x17=16438 bluestein=40025
+neon64,f64,324,dit,6926.6,dit,6926.6,1.0000,4,tp18x18=9559 dit=6927 stockham=7701 bluestein=40024
+neon64,f64,325,stockham,9604.4,stockham,9604.4,1.0000,2,stockham=9604 bluestein=48850
+neon64,f64,326,bluestein,48669.1,bluestein,48669.1,1.0000,1,bluestein=48669
+neon64,f64,327,bluestein,48698.1,bluestein,48698.1,1.0000,1,bluestein=48698
+neon64,f64,328,dit,18974.9,dit,18974.9,1.0000,3,dit=18975 stockham=21300 bluestein=49151
+neon64,f64,329,stockham,21485.0,stockham,21485.0,1.0000,2,stockham=21485 bluestein=49209
+neon64,f64,330,stockham,12343.2,stockham,12343.2,1.0000,2,stockham=12343 bluestein=48867
+neon64,f64,331,bluestein,48797.1,bluestein,48797.1,1.0000,1,bluestein=48797
+neon64,f64,332,stockham,34818.4,dit,34758.1,1.0017,3,dit=34758 stockham=34818 bluestein=48926
+neon64,f64,333,stockham,20084.0,stockham,20084.0,1.0000,2,stockham=20084 bluestein=48564
+neon64,f64,334,bluestein,48873.1,bluestein,48873.1,1.0000,1,bluestein=48873
+neon64,f64,335,stockham,30442.8,stockham,30442.8,1.0000,2,stockham=30443 bluestein=49063
+neon64,f64,336,dit,7858.4,dit,7858.4,1.0000,3,dit=7858 stockham=10591 bluestein=48591
+neon64,f64,337,bluestein,50051.4,bluestein,50051.4,1.0000,1,bluestein=50051
+neon64,f64,338,stockham,12998.0,stockham,12998.0,1.0000,2,stockham=12998 bluestein=50203
+neon64,f64,339,bluestein,50005.4,bluestein,50005.4,1.0000,1,bluestein=50005
+neon64,f64,340,stockham,15469.6,dit,15427.0,1.0028,3,dit=15427 stockham=15470 bluestein=50330
+neon64,f64,341,stockham,18795.3,stockham,18795.3,1.0000,2,stockham=18795 bluestein=50334
+neon64,f64,342,tp18x19,15843.6,tp19x18,15474.7,1.0238,4,tp18x19=15844 tp19x18=15475 stockham=18499 bluestein=50425
+neon64,f64,343,stockham,9135.3,stockham,9135.3,1.0000,2,stockham=9135 bluestein=50346
+neon64,f64,344,dit,21875.8,dit,21875.8,1.0000,3,dit=21876 stockham=24083 bluestein=49815
+neon64,f64,345,tp15x23,17940.7,tp15x23,17940.7,1.0000,4,tp15x23=17941 tp23x15=18003 stockham=18137 bluestein=50449
+neon64,f64,346,bluestein,49952.5,bluestein,49952.5,1.0000,1,bluestein=49953
+neon64,f64,347,bluestein,49956.3,bluestein,49956.3,1.0000,1,bluestein=49956
+neon64,f64,348,stockham,20813.9,dit,20281.7,1.0262,3,dit=20282 stockham=20814 bluestein=50570
+neon64,f64,349,bluestein,50178.5,bluestein,50178.5,1.0000,1,bluestein=50178
+neon64,f64,350,stockham,11657.9,stockham,11657.9,1.0000,2,stockham=11658 bluestein=50608
+neon64,f64,351,stockham,10548.0,stockham,10548.0,1.0000,2,stockham=10548 bluestein=45154
+neon64,f64,352,dit,9075.4,dit,9075.4,1.0000,3,dit=9075 stockham=11474 bluestein=45045
+neon64,f64,353,bluestein,44947.3,bluestein,44947.3,1.0000,1,bluestein=44947
+neon64,f64,354,stockham,31908.2,stockham,31908.2,1.0000,2,stockham=31908 bluestein=44909
+neon64,f64,355,stockham,32701.0,stockham,32701.0,1.0000,2,stockham=32701 bluestein=44789
+neon64,f64,356,stockham,37008.9,dit,36785.1,1.0061,3,dit=36785 stockham=37009 bluestein=45231
+neon64,f64,357,stockham,16531.8,stockham,16531.8,1.0000,2,stockham=16532 bluestein=45331
+neon64,f64,358,bluestein,44988.3,bluestein,44988.3,1.0000,1,bluestein=44988
+neon64,f64,359,bluestein,45098.0,bluestein,45098.0,1.0000,1,bluestein=45098
+neon64,f64,360,dit,7370.8,dit,7370.8,1.0000,3,dit=7371 stockham=11358 bluestein=45149
+neon64,f64,361,tp19x19,20702.8,tp19x19,20702.8,1.0000,2,tp19x19=20703 bluestein=57733
+neon64,f64,362,bluestein,57473.2,bluestein,57473.2,1.0000,1,bluestein=57473
+neon64,f64,363,stockham,10643.6,stockham,10643.6,1.0000,2,stockham=10644 bluestein=57761
+neon64,f64,364,stockham,11314.8,dit,10955.3,1.0328,3,dit=10955 stockham=11315 bluestein=57671
+neon64,f64,365,stockham,33432.3,stockham,33432.3,1.0000,2,stockham=33432 bluestein=57656
+neon64,f64,366,stockham,33287.2,stockham,33287.2,1.0000,2,stockham=33287 bluestein=58084
+neon64,f64,367,bluestein,57547.3,bluestein,57547.3,1.0000,1,bluestein=57547
+neon64,f64,368,tp16x23,17779.3,dit,17239.0,1.0313,5,tp16x23=17779 tp23x16=18327 dit=17239 stockham=18476 bluestein=57806
+neon64,f64,369,stockham,21666.7,stockham,21666.7,1.0000,2,stockham=21667 bluestein=58675
+neon64,f64,370,stockham,23823.0,stockham,23823.0,1.0000,2,stockham=23823 bluestein=58351
+neon64,f64,371,stockham,27386.4,stockham,27386.4,1.0000,2,stockham=27386 bluestein=57512
+neon64,f64,372,stockham,21094.9,stockham,21094.9,1.0000,3,dit=21375 stockham=21095 bluestein=57975
+neon64,f64,373,bluestein,57458.1,bluestein,57458.1,1.0000,1,bluestein=57458
+neon64,f64,374,stockham,18073.6,stockham,18073.6,1.0000,2,stockham=18074 bluestein=58863
+neon64,f64,375,stockham,11935.0,stockham,11935.0,1.0000,2,stockham=11935 bluestein=58918
+neon64,f64,376,dit,25457.3,dit,25457.3,1.0000,3,dit=25457 stockham=26977 bluestein=58083
+neon64,f64,377,stockham,20749.5,stockham,20749.5,1.0000,2,stockham=20750 bluestein=58709
+neon64,f64,378,stockham,13240.5,stockham,13240.5,1.0000,2,stockham=13241 bluestein=58754
+neon64,f64,379,bluestein,53124.3,bluestein,53124.3,1.0000,1,bluestein=53124
+neon64,f64,380,stockham,19148.7,stockham,19148.7,1.0000,3,dit=19723 stockham=19149 bluestein=52815
+neon64,f64,381,bluestein,53127.1,bluestein,53127.1,1.0000,1,bluestein=53127
+neon64,f64,382,bluestein,53179.1,bluestein,53179.1,1.0000,1,bluestein=53179
+neon64,f64,383,bluestein,53217.2,bluestein,53217.2,1.0000,1,bluestein=53217
+neon64,f64,384,tp12x32,8130.0,dit,8047.2,1.0103,4,tp12x32=8130 dit=8047 stockham=14284 bluestein=52855
+neon64,f64,385,stockham,10478.0,stockham,10478.0,1.0000,2,stockham=10478 bluestein=54221
+neon64,f64,386,bluestein,54077.9,bluestein,54077.9,1.0000,1,bluestein=54078
+neon64,f64,387,stockham,26321.1,stockham,26321.1,1.0000,2,stockham=26321 bluestein=53379
+neon64,f64,388,stockham,42592.4,stockham,42592.4,1.0000,3,dit=42901 stockham=42592 bluestein=53227
+neon64,f64,389,bluestein,54141.3,bluestein,54141.3,1.0000,1,bluestein=54141
+neon64,f64,390,stockham,14797.6,stockham,14797.6,1.0000,2,stockham=14798 bluestein=54260
+neon64,f64,391,tp17x23,23925.8,tp23x17,23448.7,1.0203,3,tp17x23=23926 tp23x17=23449 bluestein=54596
+neon64,f64,392,dit,9208.5,dit,9208.5,1.0000,3,dit=9209 stockham=12334 bluestein=53974
+neon64,f64,393,bluestein,53783.3,bluestein,53783.3,1.0000,1,bluestein=53783
+neon64,f64,394,bluestein,53857.2,bluestein,53857.2,1.0000,1,bluestein=53857
+neon64,f64,395,stockham,39402.2,stockham,39402.2,1.0000,2,stockham=39402 bluestein=54255
+neon64,f64,396,stockham,10304.3,stockham,10304.3,1.0000,3,dit=11071 stockham=10304 bluestein=53444
+neon64,f64,397,bluestein,53944.3,bluestein,53944.3,1.0000,1,bluestein=53944
+neon64,f64,398,bluestein,53809.0,bluestein,53809.0,1.0000,1,bluestein=53809
+neon64,f64,399,stockham,21167.7,stockham,21167.7,1.0000,2,stockham=21168 bluestein=53529
+neon64,f64,400,tp20x20,9239.3,dit,8247.1,1.1203,4,tp20x20=9401 dit=8247 stockham=12043 bluestein=53494
+neon64,f64,401,bluestein,62485.0,bluestein,62485.0,1.0000,1,bluestein=62485
+neon64,f64,402,stockham,40411.2,stockham,40411.2,1.0000,2,stockham=40411 bluestein=63235
+neon64,f64,403,stockham,22327.5,stockham,22327.5,1.0000,2,stockham=22328 bluestein=62291
+neon64,f64,404,bluestein,62476.4,bluestein,62476.4,1.0000,1,bluestein=62476
+neon64,f64,405,stockham,10779.8,stockham,10779.8,1.0000,2,stockham=10780 bluestein=62318
+neon64,f64,406,stockham,24101.2,stockham,24101.2,1.0000,2,stockham=24101 bluestein=62320
+neon64,f64,407,stockham,25048.2,stockham,25048.2,1.0000,2,stockham=25048 bluestein=62178
+neon64,f64,408,dit,18197.5,dit,18197.5,1.0000,3,dit=18197 stockham=21870 bluestein=62826
+neon64,f64,409,bluestein,62321.2,bluestein,62321.2,1.0000,1,bluestein=62321
+neon64,f64,410,stockham,30068.5,stockham,30068.5,1.0000,2,stockham=30069 bluestein=63066
+neon64,f64,411,bluestein,62264.8,bluestein,62264.8,1.0000,1,bluestein=62265
+neon64,f64,412,bluestein,62297.3,bluestein,62297.3,1.0000,1,bluestein=62297
+neon64,f64,413,stockham,36762.0,stockham,36762.0,1.0000,2,stockham=36762 bluestein=63346
+neon64,f64,414,tp18x23,22534.9,tp23x18,21990.1,1.0248,4,tp18x23=22535 tp23x18=21990 stockham=22775 bluestein=62122
+neon64,f64,415,stockham,45435.2,stockham,45435.2,1.0000,2,stockham=45435 bluestein=62171
+neon64,f64,416,dit,11924.8,dit,11924.8,1.0000,3,dit=11925 stockham=16106 bluestein=63436
+neon64,f64,417,bluestein,62276.8,bluestein,62276.8,1.0000,1,bluestein=62277
+neon64,f64,418,stockham,23302.5,stockham,23302.5,1.0000,2,stockham=23302 bluestein=62868
+neon64,f64,419,bluestein,62433.0,bluestein,62433.0,1.0000,1,bluestein=62433
+neon64,f64,420,dit,11605.5,dit,11605.5,1.0000,3,dit=11606 stockham=13531 bluestein=63492
+neon64,f64,421,bluestein,62353.8,bluestein,62353.8,1.0000,1,bluestein=62354
+neon64,f64,422,bluestein,62322.9,bluestein,62322.9,1.0000,1,bluestein=62323
+neon64,f64,423,stockham,29033.5,stockham,29033.5,1.0000,2,stockham=29034 bluestein=62326
+neon64,f64,424,dit,30516.6,dit,30516.6,1.0000,3,dit=30517 stockham=33926 bluestein=62524
+neon64,f64,425,stockham,19661.2,stockham,19661.2,1.0000,2,stockham=19661 bluestein=62632
+neon64,f64,426,stockham,42691.1,stockham,42691.1,1.0000,2,stockham=42691 bluestein=62218
+neon64,f64,427,stockham,36895.1,stockham,36895.1,1.0000,2,stockham=36895 bluestein=61788
+neon64,f64,428,bluestein,62082.5,bluestein,62082.5,1.0000,1,bluestein=62082
+neon64,f64,429,stockham,13868.9,stockham,13868.9,1.0000,2,stockham=13869 bluestein=62123
+neon64,f64,430,stockham,31683.4,stockham,31683.4,1.0000,2,stockham=31683 bluestein=62215
+neon64,f64,431,bluestein,62070.5,bluestein,62070.5,1.0000,1,bluestein=62071
+neon64,f64,432,dit,9796.5,dit,9796.5,1.0000,3,dit=9796 stockham=13997 bluestein=62593
+neon64,f64,433,bluestein,57256.8,bluestein,57256.8,1.0000,1,bluestein=57257
+neon64,f64,434,stockham,26649.6,stockham,26649.6,1.0000,2,stockham=26650 bluestein=57758
+neon64,f64,435,stockham,26442.8,stockham,26442.8,1.0000,2,stockham=26443 bluestein=58669
+neon64,f64,436,bluestein,57653.5,bluestein,57653.5,1.0000,1,bluestein=57653
+neon64,f64,437,tp19x23,29850.1,tp23x19,29309.1,1.0185,3,tp19x23=29850 tp23x19=29309 bluestein=58329
+neon64,f64,438,stockham,43601.6,stockham,43601.6,1.0000,2,stockham=43602 bluestein=58240
+neon64,f64,439,bluestein,57591.3,bluestein,57591.3,1.0000,1,bluestein=57591
+neon64,f64,440,dit,11520.1,dit,11520.1,1.0000,3,dit=11520 stockham=14998 bluestein=58358
+neon64,f64,441,stockham,12140.7,stockham,12140.7,1.0000,2,stockham=12141 bluestein=57972
+neon64,f64,442,stockham,22939.6,stockham,22939.6,1.0000,2,stockham=22940 bluestein=57945
+neon64,f64,443,bluestein,57661.5,bluestein,57661.5,1.0000,1,bluestein=57661
+neon64,f64,444,stockham,29006.4,dit,28371.1,1.0224,3,dit=28371 stockham=29006 bluestein=57758
+neon64,f64,445,stockham,47261.2,stockham,47261.2,1.0000,2,stockham=47261 bluestein=57386
+neon64,f64,446,bluestein,57612.5,bluestein,57612.5,1.0000,1,bluestein=57613
+neon64,f64,447,bluestein,57603.4,bluestein,57603.4,1.0000,1,bluestein=57603
+neon64,f64,448,dit,9384.5,dit,9384.5,1.0000,3,dit=9385 stockham=13559 bluestein=57727
+neon64,f64,449,bluestein,63565.1,bluestein,63565.1,1.0000,1,bluestein=63565
+neon64,f64,450,stockham,15410.8,stockham,15410.8,1.0000,2,stockham=15411 bluestein=64260
+neon64,f64,451,stockham,28948.3,stockham,28948.3,1.0000,2,stockham=28948 bluestein=67015
+neon64,f64,452,bluestein,66891.8,bluestein,66891.8,1.0000,1,bluestein=66892
+neon64,f64,453,bluestein,67117.9,bluestein,67117.9,1.0000,1,bluestein=67118
+neon64,f64,454,bluestein,66929.7,bluestein,66929.7,1.0000,1,bluestein=66930
+neon64,f64,455,stockham,13819.9,stockham,13819.9,1.0000,2,stockham=13820 bluestein=67095
+neon64,f64,456,dit,23451.1,dit,23451.1,1.0000,3,dit=23451 stockham=27955 bluestein=67866
+neon64,f64,457,bluestein,66818.4,bluestein,66818.4,1.0000,1,bluestein=66818
+neon64,f64,458,bluestein,66980.6,bluestein,66980.6,1.0000,1,bluestein=66981
+neon64,f64,459,stockham,22188.4,stockham,22188.4,1.0000,2,stockham=22188 bluestein=66553
+neon64,f64,460,stockham,23773.8,stockham,23773.8,1.0000,3,dit=23950 stockham=23774 bluestein=67058
+neon64,f64,461,bluestein,66822.0,bluestein,66822.0,1.0000,1,bluestein=66822
+neon64,f64,462,stockham,16940.8,stockham,16940.8,1.0000,2,stockham=16941 bluestein=66924
+neon64,f64,463,bluestein,66694.1,bluestein,66694.1,1.0000,1,bluestein=66694
+neon64,f64,464,dit,24829.5,dit,24829.5,1.0000,3,dit=24830 stockham=26674 bluestein=67179
+neon64,f64,465,stockham,29038.4,stockham,29038.4,1.0000,2,stockham=29038 bluestein=67307
+neon64,f64,466,bluestein,67054.0,bluestein,67054.0,1.0000,1,bluestein=67054
+neon64,f64,467,bluestein,67110.8,bluestein,67110.8,1.0000,1,bluestein=67111
+neon64,f64,468,stockham,14743.6,dit,14648.1,1.0065,3,dit=14648 stockham=14744 bluestein=67221
+neon64,f64,469,stockham,45089.3,stockham,45089.3,1.0000,2,stockham=45089 bluestein=67547
+neon64,f64,470,stockham,36285.1,stockham,36285.1,1.0000,2,stockham=36285 bluestein=67490
+neon64,f64,471,bluestein,67026.8,bluestein,67026.8,1.0000,1,bluestein=67027
+neon64,f64,472,dit,38809.6,dit,38809.6,1.0000,3,dit=38810 stockham=41709 bluestein=67428
+neon64,f64,473,stockham,34011.7,stockham,34011.7,1.0000,2,stockham=34012 bluestein=67339
+neon64,f64,474,stockham,51707.1,stockham,51707.1,1.0000,2,stockham=51707 bluestein=67556
+neon64,f64,475,stockham,25703.0,stockham,25703.0,1.0000,2,stockham=25703 bluestein=67411
+neon64,f64,476,stockham,21677.3,stockham,21677.3,1.0000,3,dit=22166 stockham=21677 bluestein=67374
+neon64,f64,477,stockham,38268.5,stockham,38268.5,1.0000,2,stockham=38269 bluestein=67295
+neon64,f64,478,bluestein,67127.4,bluestein,67127.4,1.0000,1,bluestein=67127
+neon64,f64,479,bluestein,67264.7,bluestein,67264.7,1.0000,1,bluestein=67265
+neon64,f64,480,dit,12280.3,dit,12280.3,1.0000,3,dit=12280 stockham=18705 bluestein=67445
+neon64,f64,481,stockham,31355.4,stockham,31355.4,1.0000,2,stockham=31355 bluestein=73543
+neon64,f64,482,bluestein,73336.2,bluestein,73336.2,1.0000,1,bluestein=73336
+neon64,f64,483,stockham,26122.9,stockham,26122.9,1.0000,2,stockham=26123 bluestein=73459
+neon64,f64,484,stockham,14695.8,dit,14574.2,1.0083,3,dit=14574 stockham=14696 bluestein=73417
+neon64,f64,485,stockham,56549.7,stockham,56549.7,1.0000,2,stockham=56550 bluestein=73582
+neon64,f64,486,stockham,17958.1,stockham,17958.1,1.0000,2,stockham=17958 bluestein=73311
+neon64,f64,487,bluestein,75075.6,bluestein,75075.6,1.0000,1,bluestein=75076
+neon64,f64,488,dit,40715.0,dit,40715.0,1.0000,3,dit=40715 stockham=42708 bluestein=74912
+neon64,f64,489,bluestein,75104.4,bluestein,75104.4,1.0000,1,bluestein=75104
+neon64,f64,490,stockham,17015.9,stockham,17015.9,1.0000,2,stockham=17016 bluestein=75226
+neon64,f64,491,bluestein,68945.3,bluestein,68945.3,1.0000,1,bluestein=68945
+neon64,f64,492,stockham,31893.0,dit,30996.7,1.0289,3,dit=30997 stockham=31893 bluestein=69076
+neon64,f64,493,bluestein,69401.3,bluestein,69401.3,1.0000,1,bluestein=69401
+neon64,f64,494,stockham,29917.0,stockham,29917.0,1.0000,2,stockham=29917 bluestein=69240
+neon64,f64,495,stockham,13887.2,stockham,13887.2,1.0000,2,stockham=13887 bluestein=69117
+neon64,f64,496,dit,26841.0,dit,26841.0,1.0000,3,dit=26841 stockham=28653 bluestein=69029
+neon64,f64,497,stockham,47184.3,stockham,47184.3,1.0000,2,stockham=47184 bluestein=68899
+neon64,f64,498,stockham,57494.1,stockham,57494.1,1.0000,2,stockham=57494 bluestein=68520
+neon64,f64,499,bluestein,68745.4,bluestein,68745.4,1.0000,1,bluestein=68745
+neon64,f64,500,stockham,15611.5,dit,13353.4,1.1691,3,dit=13381 stockham=15644 bluestein=68961
+neon64,f64,501,bluestein,69181.8,bluestein,69181.8,1.0000,1,bluestein=69182
+neon64,f64,502,bluestein,68926.3,bluestein,68926.3,1.0000,1,bluestein=68926
+neon64,f64,503,bluestein,69214.1,bluestein,69214.1,1.0000,1,bluestein=69214
+neon64,f64,504,dit,11654.7,dit,11654.7,1.0000,3,dit=11655 stockham=16787 bluestein=68943
+neon64,f64,505,bluestein,61929.5,bluestein,61929.5,1.0000,1,bluestein=61930
+neon64,f64,506,stockham,30030.1,stockham,30030.1,1.0000,2,stockham=30030 bluestein=62362
+neon64,f64,507,stockham,19778.3,stockham,19778.3,1.0000,2,stockham=19778 bluestein=62302
+neon64,f64,508,bluestein,62457.0,bluestein,62457.0,1.0000,1,bluestein=62457
+neon64,f64,509,bluestein,62451.5,bluestein,62451.5,1.0000,1,bluestein=62451
+neon64,f64,510,stockham,29473.6,stockham,29473.6,1.0000,2,stockham=29474 bluestein=63119
+neon64,f64,511,stockham,49841.3,stockham,49841.3,1.0000,2,stockham=49841 bluestein=62372
+neon64,f64,512,dit,9574.4,dit,9574.4,1.0000,4,tp16x32=14180 dit=9574 stockham=18665 bluestein=62456
+neon64,f64,513,stockham,29119.8,stockham,29119.8,1.0000,2,stockham=29120 bluestein=80068
+neon64,f64,514,bluestein,79784.9,bluestein,79784.9,1.0000,1,bluestein=79785
+neon64,f64,515,bluestein,79694.8,bluestein,79694.8,1.0000,1,bluestein=79695
+neon64,f64,516,dit,37282.0,dit,37282.0,1.0000,3,dit=37282 stockham=37487 bluestein=80927
+neon64,f64,517,stockham,38817.1,stockham,38817.1,1.0000,2,stockham=38817 bluestein=80661
+neon64,f64,518,stockham,35312.6,stockham,35312.6,1.0000,2,stockham=35313 bluestein=80942
+neon64,f64,519,bluestein,80010.4,bluestein,80010.4,1.0000,1,bluestein=80010
+neon64,f64,520,dit,15342.5,dit,15342.5,1.0000,3,dit=15342 stockham=21204 bluestein=81103
+neon64,f64,521,bluestein,79945.4,bluestein,79945.4,1.0000,1,bluestein=79945
+neon64,f64,522,stockham,33554.7,stockham,33554.7,1.0000,2,stockham=33555 bluestein=80946
+neon64,f64,523,bluestein,80127.0,bluestein,80127.0,1.0000,1,bluestein=80127
+neon64,f64,524,bluestein,80017.2,bluestein,80017.2,1.0000,1,bluestein=80017
+neon64,f64,525,stockham,18811.6,stockham,18811.6,1.0000,2,stockham=18812 bluestein=81242
+neon64,f64,526,bluestein,79910.2,bluestein,79910.2,1.0000,1,bluestein=79910
+neon64,f64,527,bluestein,79901.8,bluestein,79901.8,1.0000,1,bluestein=79902
+neon64,f64,528,dit,14000.3,dit,14000.3,1.0000,3,dit=14000 stockham=18258 bluestein=80397
+neon64,f64,529,tp23x23,39990.3,tp23x23,39990.3,1.0000,2,tp23x23=39990 bluestein=81003
+neon64,f64,530,stockham,45329.2,stockham,45329.2,1.0000,2,stockham=45329 bluestein=81719
+neon64,f64,531,stockham,47099.2,stockham,47099.2,1.0000,2,stockham=47099 bluestein=80828
+neon64,f64,532,dit,28611.0,stockham,28513.5,1.0034,3,dit=28611 stockham=28513 bluestein=81155
+neon64,f64,533,stockham,34832.8,stockham,34832.8,1.0000,2,stockham=34833 bluestein=81164
+neon64,f64,534,stockham,61306.6,stockham,61306.6,1.0000,2,stockham=61307 bluestein=80237
+neon64,f64,535,bluestein,80166.4,bluestein,80166.4,1.0000,1,bluestein=80166
+neon64,f64,536,dit,49216.3,dit,49216.3,1.0000,3,dit=49216 stockham=52456 bluestein=81794
+neon64,f64,537,bluestein,80186.1,bluestein,80186.1,1.0000,1,bluestein=80186
+neon64,f64,538,bluestein,80027.0,bluestein,80027.0,1.0000,1,bluestein=80027
+neon64,f64,539,stockham,15487.3,stockham,15487.3,1.0000,2,stockham=15487 bluestein=81273
+neon64,f64,540,dit,14607.0,dit,14607.0,1.0000,3,dit=14607 stockham=18350 bluestein=81139
+neon64,f64,541,bluestein,80972.5,bluestein,80972.5,1.0000,1,bluestein=80973
+neon64,f64,542,bluestein,81033.5,bluestein,81033.5,1.0000,1,bluestein=81034
+neon64,f64,543,bluestein,81006.8,bluestein,81006.8,1.0000,1,bluestein=81007
+neon64,f64,544,dit,24648.0,dit,24648.0,1.0000,3,dit=24648 stockham=30428 bluestein=82198
+neon64,f64,545,bluestein,80933.4,bluestein,80933.4,1.0000,1,bluestein=80933
+neon64,f64,546,stockham,22399.4,stockham,22399.4,1.0000,2,stockham=22399 bluestein=82382
+neon64,f64,547,bluestein,80920.9,bluestein,80920.9,1.0000,1,bluestein=80921
+neon64,f64,548,bluestein,81001.4,bluestein,81001.4,1.0000,1,bluestein=81001
+neon64,f64,549,stockham,49616.2,stockham,49616.2,1.0000,2,stockham=49616 bluestein=82298
+neon64,f64,550,stockham,20764.7,stockham,20764.7,1.0000,2,stockham=20765 bluestein=82444
+neon64,f64,551,bluestein,80903.1,bluestein,80903.1,1.0000,1,bluestein=80903
+neon64,f64,552,dit,28231.2,dit,28231.2,1.0000,3,dit=28231 stockham=34502 bluestein=81071
+neon64,f64,553,stockham,57041.5,stockham,57041.5,1.0000,2,stockham=57041 bluestein=80618
+neon64,f64,554,bluestein,81005.4,bluestein,81005.4,1.0000,1,bluestein=81005
+neon64,f64,555,stockham,38200.6,stockham,38200.6,1.0000,2,stockham=38201 bluestein=82387
+neon64,f64,556,bluestein,80992.9,bluestein,80992.9,1.0000,1,bluestein=80993
+neon64,f64,557,bluestein,80991.3,bluestein,80991.3,1.0000,1,bluestein=80991
+neon64,f64,558,stockham,35287.2,stockham,35287.2,1.0000,2,stockham=35287 bluestein=82654
+neon64,f64,559,stockham,40573.8,stockham,40573.8,1.0000,2,stockham=40574 bluestein=82325
+neon64,f64,560,dit,12845.4,dit,12845.4,1.0000,3,dit=12845 stockham=18157 bluestein=82554
+neon64,f64,561,stockham,28983.7,stockham,28983.7,1.0000,2,stockham=28984 bluestein=74800
+neon64,f64,562,bluestein,75017.2,bluestein,75017.2,1.0000,1,bluestein=75017
+neon64,f64,563,bluestein,74980.2,bluestein,74980.2,1.0000,1,bluestein=74980
+neon64,f64,564,dit,42905.5,stockham,41292.8,1.0391,3,dit=42905 stockham=41293 bluestein=75036
+neon64,f64,565,bluestein,74969.6,bluestein,74969.6,1.0000,1,bluestein=74970
+neon64,f64,566,bluestein,74950.8,bluestein,74950.8,1.0000,1,bluestein=74951
+neon64,f64,567,stockham,16666.4,stockham,16666.4,1.0000,2,stockham=16666 bluestein=75927
+neon64,f64,568,dit,51686.9,dit,51686.9,1.0000,3,dit=51687 stockham=55626 bluestein=75202
+neon64,f64,569,bluestein,74763.9,bluestein,74763.9,1.0000,1,bluestein=74764
+neon64,f64,570,stockham,36665.5,stockham,36665.5,1.0000,2,stockham=36666 bluestein=75448
+neon64,f64,571,bluestein,75043.0,bluestein,75043.0,1.0000,1,bluestein=75043
+neon64,f64,572,dit,19989.0,dit,19989.0,1.0000,3,dit=19989 stockham=21075 bluestein=74805
+neon64,f64,573,bluestein,75111.1,bluestein,75111.1,1.0000,1,bluestein=75111
+neon64,f64,574,stockham,40254.9,stockham,40254.9,1.0000,2,stockham=40255 bluestein=74619
+neon64,f64,575,stockham,33107.2,stockham,33107.2,1.0000,2,stockham=33107 bluestein=74692
+neon64,f64,576,dit,11976.3,dit,11976.3,1.0000,3,dit=11976 stockham=18665 bluestein=74761
+neon64,f64,577,bluestein,94785.3,bluestein,94785.3,1.0000,1,bluestein=94785
+neon64,f64,578,bluestein,94810.5,bluestein,94810.5,1.0000,1,bluestein=94810
+neon64,f64,579,bluestein,94701.3,bluestein,94701.3,1.0000,1,bluestein=94701
+neon64,f64,580,dit,34052.4,dit,34052.4,1.0000,3,dit=34052 stockham=34299 bluestein=95246
+neon64,f64,581,stockham,64119.3,stockham,64119.3,1.0000,2,stockham=64119 bluestein=94485
+neon64,f64,582,stockham,71404.0,stockham,71404.0,1.0000,2,stockham=71404 bluestein=94542
+neon64,f64,583,stockham,46959.5,stockham,46959.5,1.0000,2,stockham=46959 bluestein=95101
+neon64,f64,584,dit,53101.9,dit,53101.9,1.0000,3,dit=53102 stockham=57229 bluestein=95496
+neon64,f64,585,stockham,18761.5,stockham,18761.5,1.0000,2,stockham=18761 bluestein=96301
+neon64,f64,586,bluestein,94506.4,bluestein,94506.4,1.0000,1,bluestein=94506
+neon64,f64,587,bluestein,94677.8,bluestein,94677.8,1.0000,1,bluestein=94678
+neon64,f64,588,dit,17834.3,dit,17834.3,1.0000,3,dit=17834 stockham=19594 bluestein=95197
+neon64,f64,589,bluestein,90592.8,bluestein,90592.8,1.0000,1,bluestein=90593
+neon64,f64,590,stockham,54622.1,stockham,54622.1,1.0000,2,stockham=54622 bluestein=90621
+neon64,f64,591,bluestein,90692.1,bluestein,90692.1,1.0000,1,bluestein=90692
+neon64,f64,592,dit,35637.5,dit,35637.5,1.0000,3,dit=35638 stockham=38752 bluestein=90513
+neon64,f64,593,bluestein,90612.7,bluestein,90612.7,1.0000,1,bluestein=90613
+neon64,f64,594,stockham,23040.1,stockham,23040.1,1.0000,2,stockham=23040 bluestein=90692
+neon64,f64,595,stockham,29803.2,stockham,29803.2,1.0000,2,stockham=29803 bluestein=90949
+neon64,f64,596,bluestein,90434.3,bluestein,90434.3,1.0000,1,bluestein=90434
+neon64,f64,597,bluestein,90555.3,bluestein,90555.3,1.0000,1,bluestein=90555
+neon64,f64,598,stockham,36721.5,stockham,36721.5,1.0000,2,stockham=36721 bluestein=91049
+neon64,f64,599,bluestein,90265.5,bluestein,90265.5,1.0000,1,bluestein=90265
+neon64,f64,600,dit,15846.3,dit,15846.3,1.0000,3,dit=15846 stockham=24491 bluestein=90890
+neon64,f64,601,bluestein,96168.7,bluestein,96168.7,1.0000,1,bluestein=96169
+neon64,f64,602,stockham,47487.8,stockham,47487.8,1.0000,2,stockham=47488 bluestein=97092
+neon64,f64,603,stockham,59611.7,stockham,59611.7,1.0000,2,stockham=59612 bluestein=96657
+neon64,f64,604,bluestein,96297.2,bluestein,96297.2,1.0000,1,bluestein=96297
+neon64,f64,605,stockham,19295.9,stockham,19295.9,1.0000,2,stockham=19296 bluestein=97330
+neon64,f64,606,bluestein,96342.4,bluestein,96342.4,1.0000,1,bluestein=96342
+neon64,f64,607,bluestein,96346.1,bluestein,96346.1,1.0000,1,bluestein=96346
+neon64,f64,608,dit,31743.2,dit,31743.2,1.0000,3,dit=31743 stockham=37828 bluestein=97415
+neon64,f64,609,stockham,38362.6,stockham,38362.6,1.0000,2,stockham=38363 bluestein=97561
+neon64,f64,610,stockham,57095.6,stockham,57095.6,1.0000,2,stockham=57096 bluestein=98096
+neon64,f64,611,stockham,45420.0,stockham,45420.0,1.0000,2,stockham=45420 bluestein=97070
+neon64,f64,612,dit,30324.8,stockham,29766.8,1.0187,3,dit=30325 stockham=29767 bluestein=97709
+neon64,f64,613,bluestein,96552.8,bluestein,96552.8,1.0000,1,bluestein=96553
+neon64,f64,614,bluestein,96602.8,bluestein,96602.8,1.0000,1,bluestein=96603
+neon64,f64,615,stockham,42939.5,stockham,42939.5,1.0000,2,stockham=42939 bluestein=97730
+neon64,f64,616,dit,17395.9,dit,17395.9,1.0000,3,dit=17396 stockham=22225 bluestein=98115
+neon64,f64,617,bluestein,96448.2,bluestein,96448.2,1.0000,1,bluestein=96448
+neon64,f64,618,bluestein,96541.0,bluestein,96541.0,1.0000,1,bluestein=96541
+neon64,f64,619,bluestein,96571.2,bluestein,96571.2,1.0000,1,bluestein=96571
+neon64,f64,620,dit,36488.0,dit,36488.0,1.0000,3,dit=36488 stockham=37311 bluestein=97256
+neon64,f64,621,stockham,36282.5,stockham,36282.5,1.0000,2,stockham=36283 bluestein=97271
+neon64,f64,622,bluestein,96576.3,bluestein,96576.3,1.0000,1,bluestein=96576
+neon64,f64,623,stockham,69691.4,stockham,69691.4,1.0000,2,stockham=69691 bluestein=96852
+neon64,f64,624,dit,19086.1,dit,19086.1,1.0000,3,dit=19086 stockham=25046 bluestein=97971
+neon64,f64,625,stockham,21745.6,stockham,21745.6,1.0000,2,stockham=21746 bluestein=96460
+neon64,f64,626,bluestein,96708.7,bluestein,96708.7,1.0000,1,bluestein=96709
+neon64,f64,627,stockham,36987.8,stockham,36987.8,1.0000,2,stockham=36988 bluestein=96497
+neon64,f64,628,bluestein,96767.7,bluestein,96767.7,1.0000,1,bluestein=96768
+neon64,f64,629,bluestein,96842.4,bluestein,96842.4,1.0000,1,bluestein=96842
+neon64,f64,630,stockham,23424.0,stockham,23424.0,1.0000,2,stockham=23424 bluestein=96664
+neon64,f64,631,bluestein,88024.3,bluestein,88024.3,1.0000,1,bluestein=88024
+neon64,f64,632,dit,63307.0,dit,63307.0,1.0000,3,dit=63307 stockham=66880 bluestein=88173
+neon64,f64,633,bluestein,87907.5,bluestein,87907.5,1.0000,1,bluestein=87908
+neon64,f64,634,bluestein,88149.8,bluestein,88149.8,1.0000,1,bluestein=88150
+neon64,f64,635,bluestein,87999.7,bluestein,87999.7,1.0000,1,bluestein=88000
+neon64,f64,636,dit,49616.2,dit,49616.2,1.0000,3,dit=49616 stockham=51877 bluestein=88050
+neon64,f64,637,stockham,20826.2,stockham,20826.2,1.0000,2,stockham=20826 bluestein=87942
+neon64,f64,638,stockham,42570.8,stockham,42570.8,1.0000,2,stockham=42571 bluestein=87951
+neon64,f64,639,stockham,62252.0,stockham,62252.0,1.0000,2,stockham=62252 bluestein=88026
+neon64,f64,640,dit,13909.7,dit,13909.7,1.0000,4,tp20x32=19960 dit=13910 stockham=25244 bluestein=88173
+neon64,f64,641,bluestein,88960.2,bluestein,88960.2,1.0000,1,bluestein=88960
+neon64,f64,642,bluestein,89219.1,bluestein,89219.1,1.0000,1,bluestein=89219
+neon64,f64,643,bluestein,89080.2,bluestein,89080.2,1.0000,1,bluestein=89080
+neon64,f64,644,dit,34813.0,dit,34813.0,1.0000,3,dit=34813 stockham=35563 bluestein=89426
+neon64,f64,645,stockham,49590.4,stockham,49590.4,1.0000,2,stockham=49590 bluestein=89419
+neon64,f64,646,bluestein,89201.7,bluestein,89201.7,1.0000,1,bluestein=89202
+neon64,f64,647,bluestein,89233.3,bluestein,89233.3,1.0000,1,bluestein=89233
+neon64,f64,648,dit,14579.5,dit,14579.5,1.0000,3,dit=14580 stockham=22238 bluestein=89206
+neon64,f64,649,stockham,57906.7,stockham,57906.7,1.0000,2,stockham=57907 bluestein=102667
+neon64,f64,650,stockham,26027.6,stockham,26027.6,1.0000,2,stockham=26028 bluestein=102693
+neon64,f64,651,stockham,41605.1,stockham,41605.1,1.0000,2,stockham=41605 bluestein=102852
+neon64,f64,652,bluestein,102753.6,bluestein,102753.6,1.0000,1,bluestein=102754
+neon64,f64,653,bluestein,102678.2,bluestein,102678.2,1.0000,1,bluestein=102678
+neon64,f64,654,bluestein,102649.4,bluestein,102649.4,1.0000,1,bluestein=102649
+neon64,f64,655,bluestein,102798.5,bluestein,102798.5,1.0000,1,bluestein=102799
+neon64,f64,656,dit,40015.6,dit,40015.6,1.0000,3,dit=40016 stockham=43810 bluestein=103084
+neon64,f64,657,stockham,66036.1,stockham,66036.1,1.0000,2,stockham=66036 bluestein=102818
+neon64,f64,658,stockham,51320.2,stockham,51320.2,1.0000,2,stockham=51320 bluestein=103086
+neon64,f64,659,bluestein,102753.6,bluestein,102753.6,1.0000,1,bluestein=102754
+neon64,f64,660,dit,21543.6,dit,21543.6,1.0000,3,dit=21544 stockham=23840 bluestein=103041
+neon64,f64,661,bluestein,102742.8,bluestein,102742.8,1.0000,1,bluestein=102743
+neon64,f64,662,bluestein,102769.8,bluestein,102769.8,1.0000,1,bluestein=102770
+neon64,f64,663,stockham,37030.1,stockham,37030.1,1.0000,2,stockham=37030 bluestein=103029
+neon64,f64,664,dit,69166.9,dit,69166.9,1.0000,3,dit=69167 stockham=75671 bluestein=102910
+neon64,f64,665,stockham,37943.5,stockham,37943.5,1.0000,2,stockham=37944 bluestein=103064
+neon64,f64,666,stockham,47368.7,stockham,47368.7,1.0000,2,stockham=47369 bluestein=103089
+neon64,f64,667,bluestein,102915.2,bluestein,102915.2,1.0000,1,bluestein=102915
+neon64,f64,668,bluestein,102974.5,bluestein,102974.5,1.0000,1,bluestein=102975
+neon64,f64,669,bluestein,103053.5,bluestein,103053.5,1.0000,1,bluestein=103054
+neon64,f64,670,stockham,68770.8,stockham,68770.8,1.0000,2,stockham=68771 bluestein=102761
+neon64,f64,671,stockham,60257.4,stockham,60257.4,1.0000,2,stockham=60257 bluestein=102933
+neon64,f64,672,dit,19056.3,dit,19056.3,1.0000,3,dit=19056 stockham=27682 bluestein=103247
+neon64,f64,673,bluestein,113908.7,bluestein,113908.7,1.0000,1,bluestein=113909
+neon64,f64,674,bluestein,114056.9,bluestein,114056.9,1.0000,1,bluestein=114057
+neon64,f64,675,stockham,24893.7,stockham,24893.7,1.0000,2,stockham=24894 bluestein=114305
+neon64,f64,676,dit,26254.2,dit,26254.2,1.0000,3,dit=26254 stockham=28792 bluestein=113997
+neon64,f64,677,bluestein,113982.8,bluestein,113982.8,1.0000,1,bluestein=113983
+neon64,f64,678,bluestein,113908.7,bluestein,113908.7,1.0000,1,bluestein=113909
+neon64,f64,679,stockham,83061.3,stockham,83061.3,1.0000,2,stockham=83061 bluestein=113873
+neon64,f64,680,dit,32897.3,dit,32897.3,1.0000,3,dit=32897 stockham=38653 bluestein=114219
+neon64,f64,681,bluestein,114092.1,bluestein,114092.1,1.0000,1,bluestein=114092
+neon64,f64,682,stockham,44832.9,stockham,44832.9,1.0000,2,stockham=44833 bluestein=114111
+neon64,f64,683,bluestein,114295.3,bluestein,114295.3,1.0000,1,bluestein=114295
+neon64,f64,684,dit,37916.1,dit,37916.1,1.0000,3,dit=37916 stockham=38211 bluestein=114299
+neon64,f64,685,bluestein,113946.7,bluestein,113946.7,1.0000,1,bluestein=113947
+neon64,f64,686,stockham,25592.6,stockham,25592.6,1.0000,2,stockham=25593 bluestein=114215
+neon64,f64,687,bluestein,106140.6,bluestein,106140.6,1.0000,1,bluestein=106141
+neon64,f64,688,dit,46944.3,dit,46944.3,1.0000,3,dit=46944 stockham=50302 bluestein=105754
+neon64,f64,689,stockham,58578.3,stockham,58578.3,1.0000,2,stockham=58578 bluestein=105233
+neon64,f64,690,stockham,45184.0,stockham,45184.0,1.0000,2,stockham=45184 bluestein=105988
+neon64,f64,691,bluestein,105934.2,bluestein,105934.2,1.0000,1,bluestein=105934
+neon64,f64,692,bluestein,105947.2,bluestein,105947.2,1.0000,1,bluestein=105947
+neon64,f64,693,stockham,21927.5,stockham,21927.5,1.0000,2,stockham=21928 bluestein=106068
+neon64,f64,694,bluestein,106138.8,bluestein,106138.8,1.0000,1,bluestein=106139
+neon64,f64,695,bluestein,106140.6,bluestein,106140.6,1.0000,1,bluestein=106141
+neon64,f64,696,dit,40927.5,dit,40927.5,1.0000,3,dit=40928 stockham=48655 bluestein=106083
+neon64,f64,697,bluestein,106110.9,bluestein,106110.9,1.0000,1,bluestein=106111
+neon64,f64,698,bluestein,106130.8,bluestein,106130.8,1.0000,1,bluestein=106131
+neon64,f64,699,bluestein,106203.9,bluestein,106203.9,1.0000,1,bluestein=106204
+neon64,f64,700,dit,19717.4,dit,19717.4,1.0000,3,dit=19717 stockham=23535 bluestein=106137
+neon64,f64,701,bluestein,105417.0,bluestein,105417.0,1.0000,1,bluestein=105417
+neon64,f64,702,stockham,29404.0,stockham,29404.0,1.0000,2,stockham=29404 bluestein=104930
+neon64,f64,703,bluestein,105415.2,bluestein,105415.2,1.0000,1,bluestein=105415
+neon64,f64,704,dit,20502.5,dit,20502.5,1.0000,3,dit=20502 stockham=25696 bluestein=105339
+neon64,f64,705,stockham,54546.9,stockham,54546.9,1.0000,2,stockham=54547 bluestein=105430
+neon64,f64,706,bluestein,104745.5,bluestein,104745.5,1.0000,1,bluestein=104746
+neon64,f64,707,bluestein,104630.2,bluestein,104630.2,1.0000,1,bluestein=104630
+neon64,f64,708,dit,60967.5,dit,60967.5,1.0000,3,dit=60967 stockham=63852 bluestein=104632
+neon64,f64,709,bluestein,105495.1,bluestein,105495.1,1.0000,1,bluestein=105495
+neon64,f64,710,stockham,73884.4,stockham,73884.4,1.0000,2,stockham=73884 bluestein=105049
+neon64,f64,711,stockham,76267.6,stockham,76267.6,1.0000,2,stockham=76268 bluestein=105296
+neon64,f64,712,dit,77169.9,dit,77169.9,1.0000,3,dit=77170 stockham=81233 bluestein=105274
+neon64,f64,713,bluestein,105383.5,bluestein,105383.5,1.0000,1,bluestein=105384
+neon64,f64,714,stockham,42671.5,stockham,42671.5,1.0000,2,stockham=42671 bluestein=104788
+neon64,f64,715,stockham,25148.0,stockham,25148.0,1.0000,2,stockham=25148 bluestein=105015
+neon64,f64,716,bluestein,105534.2,bluestein,105534.2,1.0000,1,bluestein=105534
+neon64,f64,717,bluestein,104952.0,bluestein,104952.0,1.0000,1,bluestein=104952
+neon64,f64,718,bluestein,105162.2,bluestein,105162.2,1.0000,1,bluestein=105162
+neon64,f64,719,bluestein,104959.5,bluestein,104959.5,1.0000,1,bluestein=104959
+neon64,f64,720,dit,17028.0,dit,17028.0,1.0000,3,dit=17028 stockham=24677 bluestein=105183
+neon64,f64,721,bluestein,125188.4,bluestein,125188.4,1.0000,1,bluestein=125188
+neon64,f64,722,bluestein,125220.1,bluestein,125220.1,1.0000,1,bluestein=125220
+neon64,f64,723,bluestein,124876.8,bluestein,124876.8,1.0000,1,bluestein=124877
+neon64,f64,724,bluestein,125050.3,bluestein,125050.3,1.0000,1,bluestein=125050
+neon64,f64,725,stockham,45455.3,stockham,45455.3,1.0000,2,stockham=45455 bluestein=125043
+neon64,f64,726,stockham,29864.7,stockham,29864.7,1.0000,2,stockham=29865 bluestein=124926
+neon64,f64,727,bluestein,124860.0,bluestein,124860.0,1.0000,1,bluestein=124860
+neon64,f64,728,dit,23055.4,dit,23055.4,1.0000,3,dit=23055 stockham=30642 bluestein=125227
+neon64,f64,729,stockham,22367.7,stockham,22367.7,1.0000,2,stockham=22368 bluestein=125193
+neon64,f64,730,stockham,76147.4,stockham,76147.4,1.0000,2,stockham=76147 bluestein=125558
+neon64,f64,731,bluestein,125337.9,bluestein,125337.9,1.0000,1,bluestein=125338
+neon64,f64,732,dit,63986.8,dit,63986.8,1.0000,3,dit=63987 stockham=66376 bluestein=125127
+neon64,f64,733,bluestein,124631.5,bluestein,124631.5,1.0000,1,bluestein=124632
+neon64,f64,734,bluestein,124819.3,bluestein,124819.3,1.0000,1,bluestein=124819
+neon64,f64,735,stockham,26956.3,stockham,26956.3,1.0000,2,stockham=26956 bluestein=125048
+neon64,f64,736,dit,39307.3,dit,39307.3,1.0000,3,dit=39307 stockham=46666 bluestein=125200
+neon64,f64,737,stockham,73918.2,stockham,73918.2,1.0000,2,stockham=73918 bluestein=125227
+neon64,f64,738,stockham,54113.8,stockham,54113.8,1.0000,2,stockham=54114 bluestein=125211
+neon64,f64,739,bluestein,124959.2,bluestein,124959.2,1.0000,1,bluestein=124959
+neon64,f64,740,dit,49226.7,dit,49226.7,1.0000,3,dit=49227 stockham=50650 bluestein=125542
+neon64,f64,741,stockham,46828.9,stockham,46828.9,1.0000,2,stockham=46829 bluestein=125456
+neon64,f64,742,stockham,64668.5,stockham,64668.5,1.0000,2,stockham=64668 bluestein=125154
+neon64,f64,743,bluestein,124844.2,bluestein,124844.2,1.0000,1,bluestein=124844
+neon64,f64,744,dit,43436.9,dit,43436.9,1.0000,3,dit=43437 stockham=51875 bluestein=125003
+neon64,f64,745,bluestein,125494.1,bluestein,125494.1,1.0000,1,bluestein=125494
+neon64,f64,746,bluestein,125340.1,bluestein,125340.1,1.0000,1,bluestein=125340
+neon64,f64,747,stockham,87148.0,stockham,87148.0,1.0000,2,stockham=87148 bluestein=125308
+neon64,f64,748,dit,38350.8,dit,38350.8,1.0000,3,dit=38351 stockham=38575 bluestein=125096
+neon64,f64,749,bluestein,125129.5,bluestein,125129.5,1.0000,1,bluestein=125130
+neon64,f64,750,stockham,32327.4,stockham,32327.4,1.0000,2,stockham=32327 bluestein=125408
+neon64,f64,751,bluestein,121931.8,bluestein,121931.8,1.0000,1,bluestein=121932
+neon64,f64,752,dit,51395.7,dit,51395.7,1.0000,3,dit=51396 stockham=55528 bluestein=122012
+neon64,f64,753,bluestein,122289.9,bluestein,122289.9,1.0000,1,bluestein=122290
+neon64,f64,754,stockham,52488.3,stockham,52488.3,1.0000,2,stockham=52488 bluestein=122158
+neon64,f64,755,bluestein,122066.4,bluestein,122066.4,1.0000,1,bluestein=122066
+neon64,f64,756,dit,23106.5,dit,23106.5,1.0000,3,dit=23107 stockham=27029 bluestein=122186
+neon64,f64,757,bluestein,111222.3,bluestein,111222.3,1.0000,1,bluestein=111222
+neon64,f64,758,bluestein,111322.5,bluestein,111322.5,1.0000,1,bluestein=111323
+neon64,f64,759,stockham,46479.7,stockham,46479.7,1.0000,2,stockham=46480 bluestein=111347
+neon64,f64,760,dit,40939.8,dit,40939.8,1.0000,3,dit=40940 stockham=48424 bluestein=111309
+neon64,f64,761,bluestein,111538.9,bluestein,111538.9,1.0000,1,bluestein=111539
+neon64,f64,762,bluestein,111536.8,bluestein,111536.8,1.0000,1,bluestein=111537
+neon64,f64,763,bluestein,111162.2,bluestein,111162.2,1.0000,1,bluestein=111162
+neon64,f64,764,bluestein,111715.2,bluestein,111715.2,1.0000,1,bluestein=111715
+neon64,f64,765,stockham,40437.5,stockham,40437.5,1.0000,2,stockham=40437 bluestein=111489
+neon64,f64,766,bluestein,111466.7,bluestein,111466.7,1.0000,1,bluestein=111467
+neon64,f64,767,stockham,69919.6,stockham,69919.6,1.0000,2,stockham=69920 bluestein=111857
+neon64,f64,768,dit,20286.2,dit,20286.2,1.0000,4,tp12x64=29739 dit=20286 stockham=30022 bluestein=111230
+neon64,f64,769,bluestein,123915.4,bluestein,123915.4,1.0000,1,bluestein=123915
+neon64,f64,770,stockham,30168.5,stockham,30168.5,1.0000,2,stockham=30168 bluestein=123575
+neon64,f64,771,bluestein,123458.3,bluestein,123458.3,1.0000,1,bluestein=123458
+neon64,f64,772,bluestein,124043.4,bluestein,124043.4,1.0000,1,bluestein=124043
+neon64,f64,773,bluestein,123610.0,bluestein,123610.0,1.0000,1,bluestein=123610
+neon64,f64,774,stockham,61615.9,stockham,61615.9,1.0000,2,stockham=61616 bluestein=123505
+neon64,f64,775,stockham,49070.4,stockham,49070.4,1.0000,2,stockham=49070 bluestein=123356
+neon64,f64,776,dit,89048.6,dit,89048.6,1.0000,3,dit=89049 stockham=94367 bluestein=123495
+neon64,f64,777,stockham,55757.9,stockham,55757.9,1.0000,2,stockham=55758 bluestein=123883
+neon64,f64,778,bluestein,124346.0,bluestein,124346.0,1.0000,1,bluestein=124346
+neon64,f64,779,bluestein,124208.3,bluestein,124208.3,1.0000,1,bluestein=124208
+neon64,f64,780,dit,28642.9,dit,28642.9,1.0000,3,dit=28643 stockham=32858 bluestein=124530
+neon64,f64,781,stockham,79093.8,stockham,79093.8,1.0000,2,stockham=79094 bluestein=124344
+neon64,f64,782,bluestein,124160.6,bluestein,124160.6,1.0000,1,bluestein=124161
+neon64,f64,783,stockham,53354.9,stockham,53354.9,1.0000,2,stockham=53355 bluestein=124086
+neon64,f64,784,dit,21315.6,dit,21315.6,1.0000,3,dit=21316 stockham=28151 bluestein=123995
+neon64,f64,785,bluestein,114964.3,bluestein,114964.3,1.0000,1,bluestein=114964
+neon64,f64,786,bluestein,114729.6,bluestein,114729.6,1.0000,1,bluestein=114730
+neon64,f64,787,bluestein,114981.6,bluestein,114981.6,1.0000,1,bluestein=114982
+neon64,f64,788,bluestein,115187.9,bluestein,115187.9,1.0000,1,bluestein=115188
+neon64,f64,789,bluestein,114885.8,bluestein,114885.8,1.0000,1,bluestein=114886
+neon64,f64,790,stockham,89135.4,stockham,89135.4,1.0000,2,stockham=89135 bluestein=115611
+neon64,f64,791,bluestein,114858.2,bluestein,114858.2,1.0000,1,bluestein=114858
+neon64,f64,792,dit,24542.9,dit,24542.9,1.0000,3,dit=24543 stockham=29903 bluestein=114718
+neon64,f64,793,stockham,74269.8,stockham,74269.8,1.0000,2,stockham=74270 bluestein=115267
+neon64,f64,794,bluestein,115269.2,bluestein,115269.2,1.0000,1,bluestein=115269
+neon64,f64,795,stockham,68522.1,stockham,68522.1,1.0000,2,stockham=68522 bluestein=115333
+neon64,f64,796,bluestein,115329.6,bluestein,115329.6,1.0000,1,bluestein=115330
+neon64,f64,797,bluestein,114862.2,bluestein,114862.2,1.0000,1,bluestein=114862
+neon64,f64,798,stockham,53403.3,stockham,53403.3,1.0000,2,stockham=53403 bluestein=115085
+neon64,f64,799,bluestein,115190.7,bluestein,115190.7,1.0000,1,bluestein=115191
+neon64,f64,800,dit,21039.9,dit,21039.9,1.0000,3,dit=21040 stockham=32550 bluestein=115151
+neon64,f64,801,stockham,93871.3,stockham,93871.3,1.0000,2,stockham=93871 bluestein=124382
+neon64,f64,802,bluestein,124622.8,bluestein,124622.8,1.0000,1,bluestein=124623
+neon64,f64,803,stockham,80714.0,stockham,80714.0,1.0000,2,stockham=80714 bluestein=125304
+neon64,f64,804,dit,75901.7,dit,75901.7,1.0000,3,dit=75902 stockham=79265 bluestein=124825
+neon64,f64,805,stockham,47217.4,stockham,47217.4,1.0000,2,stockham=47217 bluestein=124443
+neon64,f64,806,stockham,55921.7,stockham,55921.7,1.0000,2,stockham=55922 bluestein=124547
+neon64,f64,807,bluestein,124391.3,bluestein,124391.3,1.0000,1,bluestein=124391
+neon64,f64,808,bluestein,124353.8,bluestein,124353.8,1.0000,1,bluestein=124354
+neon64,f64,809,bluestein,124336.4,bluestein,124336.4,1.0000,1,bluestein=124336
+neon64,f64,810,stockham,31142.1,stockham,31142.1,1.0000,2,stockham=31142 bluestein=124412
+neon64,f64,811,bluestein,137183.0,bluestein,137183.0,1.0000,1,bluestein=137183
+neon64,f64,812,dit,50497.2,dit,50497.2,1.0000,3,dit=50497 stockham=51352 bluestein=137074
+neon64,f64,813,bluestein,138167.7,bluestein,138167.7,1.0000,1,bluestein=138168
+neon64,f64,814,stockham,60003.4,stockham,60003.4,1.0000,2,stockham=60003 bluestein=137116
+neon64,f64,815,bluestein,138133.0,bluestein,138133.0,1.0000,1,bluestein=138133
+neon64,f64,816,dit,38927.6,dit,38927.6,1.0000,3,dit=38928 stockham=46580 bluestein=137977
+neon64,f64,817,bluestein,137922.1,bluestein,137922.1,1.0000,1,bluestein=137922
+neon64,f64,818,bluestein,137929.5,bluestein,137929.5,1.0000,1,bluestein=137930
+neon64,f64,819,stockham,28861.9,stockham,28861.9,1.0000,2,stockham=28862 bluestein=137724
+neon64,f64,820,dit,54756.2,dit,54756.2,1.0000,3,dit=54756 stockham=56138 bluestein=137944
+neon64,f64,821,bluestein,138095.7,bluestein,138095.7,1.0000,1,bluestein=138096
+neon64,f64,822,bluestein,138224.7,bluestein,138224.7,1.0000,1,bluestein=138225
+neon64,f64,823,bluestein,137996.5,bluestein,137996.5,1.0000,1,bluestein=137997
+neon64,f64,824,bluestein,138656.2,bluestein,138656.2,1.0000,1,bluestein=138656
+neon64,f64,825,stockham,32082.3,stockham,32082.3,1.0000,2,stockham=32082 bluestein=137860
+neon64,f64,826,stockham,79341.5,stockham,79341.5,1.0000,2,stockham=79342 bluestein=138329
+neon64,f64,827,bluestein,138400.8,bluestein,138400.8,1.0000,1,bluestein=138401
+neon64,f64,828,dit,46518.7,dit,46518.7,1.0000,3,dit=46519 stockham=46882 bluestein=138262
+neon64,f64,829,bluestein,137755.9,bluestein,137755.9,1.0000,1,bluestein=137756
+neon64,f64,830,stockham,100375.7,stockham,100375.7,1.0000,2,stockham=100376 bluestein=138212
+neon64,f64,831,bluestein,137986.6,bluestein,137986.6,1.0000,1,bluestein=137987
+neon64,f64,832,dit,25590.8,dit,25590.8,1.0000,3,dit=25591 stockham=35189 bluestein=137508
+neon64,f64,833,stockham,43865.0,stockham,43865.0,1.0000,2,stockham=43865 bluestein=138006
+neon64,f64,834,bluestein,138438.0,bluestein,138438.0,1.0000,1,bluestein=138438
+neon64,f64,835,bluestein,138182.6,bluestein,138182.6,1.0000,1,bluestein=138183
+neon64,f64,836,dit,48760.4,dit,48760.4,1.0000,3,dit=48760 stockham=49074 bluestein=138614
+neon64,f64,837,stockham,55614.4,stockham,55614.4,1.0000,2,stockham=55614 bluestein=138884
+neon64,f64,838,bluestein,138043.6,bluestein,138043.6,1.0000,1,bluestein=138044
+neon64,f64,839,bluestein,138457.9,bluestein,138457.9,1.0000,1,bluestein=138458
+neon64,f64,840,dit,25134.5,dit,25134.5,1.0000,3,dit=25134 stockham=35626 bluestein=137860
+neon64,f64,841,bluestein,133404.8,bluestein,133404.8,1.0000,1,bluestein=133405
+neon64,f64,842,bluestein,133655.8,bluestein,133655.8,1.0000,1,bluestein=133656
+neon64,f64,843,bluestein,133696.0,bluestein,133696.0,1.0000,1,bluestein=133696
+neon64,f64,844,bluestein,133497.1,bluestein,133497.1,1.0000,1,bluestein=133497
+neon64,f64,845,stockham,35642.7,stockham,35642.7,1.0000,2,stockham=35643 bluestein=133644
+neon64,f64,846,stockham,68201.5,stockham,68201.5,1.0000,2,stockham=68202 bluestein=133630
+neon64,f64,847,stockham,30950.6,stockham,30950.6,1.0000,2,stockham=30951 bluestein=133687
+neon64,f64,848,dit,66540.8,dit,66540.8,1.0000,3,dit=66541 stockham=68525 bluestein=133788
+neon64,f64,849,bluestein,133878.3,bluestein,133878.3,1.0000,1,bluestein=133878
+neon64,f64,850,stockham,50532.5,stockham,50532.5,1.0000,2,stockham=50532 bluestein=133540
+neon64,f64,851,bluestein,133504.3,bluestein,133504.3,1.0000,1,bluestein=133504
+neon64,f64,852,dit,81263.3,dit,81263.3,1.0000,3,dit=81263 stockham=83859 bluestein=134210
+neon64,f64,853,bluestein,133658.1,bluestein,133658.1,1.0000,1,bluestein=133658
+neon64,f64,854,stockham,82498.9,stockham,82498.9,1.0000,2,stockham=82499 bluestein=133826
+neon64,f64,855,stockham,51335.5,stockham,51335.5,1.0000,2,stockham=51336 bluestein=133715
+neon64,f64,856,bluestein,133752.8,bluestein,133752.8,1.0000,1,bluestein=133753
+neon64,f64,857,bluestein,133786.0,bluestein,133786.0,1.0000,1,bluestein=133786
+neon64,f64,858,stockham,38117.1,stockham,38117.1,1.0000,2,stockham=38117 bluestein=134032
+neon64,f64,859,bluestein,133949.4,bluestein,133949.4,1.0000,1,bluestein=133949
+neon64,f64,860,dit,63055.4,dit,63055.4,1.0000,3,dit=63055 stockham=65460 bluestein=133594
+neon64,f64,861,stockham,62376.5,stockham,62376.5,1.0000,2,stockham=62377 bluestein=134056
+neon64,f64,862,bluestein,133722.1,bluestein,133722.1,1.0000,1,bluestein=133722
+neon64,f64,863,bluestein,133733.9,bluestein,133733.9,1.0000,1,bluestein=133734
+neon64,f64,864,dit,24276.4,dit,24276.4,1.0000,3,dit=24276 stockham=36838 bluestein=133701
+neon64,f64,865,bluestein,149293.3,bluestein,149293.3,1.0000,1,bluestein=149293
+neon64,f64,866,bluestein,148698.5,bluestein,148698.5,1.0000,1,bluestein=148698
+neon64,f64,867,bluestein,148934.2,bluestein,148934.2,1.0000,1,bluestein=148934
+neon64,f64,868,dit,53038.7,dit,53038.7,1.0000,3,dit=53039 stockham=54653 bluestein=149451
+neon64,f64,869,stockham,95405.2,stockham,95405.2,1.0000,2,stockham=95405 bluestein=149118
+neon64,f64,870,stockham,63796.7,stockham,63796.7,1.0000,2,stockham=63797 bluestein=149123
+neon64,f64,871,stockham,89940.3,stockham,89940.3,1.0000,2,stockham=89940 bluestein=149402
+neon64,f64,872,bluestein,148623.0,bluestein,148623.0,1.0000,1,bluestein=148623
+neon64,f64,873,stockham,108513.1,stockham,108513.1,1.0000,2,stockham=108513 bluestein=148787
+neon64,f64,874,bluestein,148544.9,bluestein,148544.9,1.0000,1,bluestein=148545
+neon64,f64,875,stockham,34292.5,stockham,34292.5,1.0000,2,stockham=34293 bluestein=148448
+neon64,f64,876,dit,85449.7,dit,85449.7,1.0000,3,dit=85450 stockham=87442 bluestein=148467
+neon64,f64,877,bluestein,149120.6,bluestein,149120.6,1.0000,1,bluestein=149121
+neon64,f64,878,bluestein,149227.1,bluestein,149227.1,1.0000,1,bluestein=149227
+neon64,f64,879,bluestein,148956.2,bluestein,148956.2,1.0000,1,bluestein=148956
+neon64,f64,880,dit,27408.3,dit,27408.3,1.0000,3,dit=27408 stockham=33764 bluestein=148857
+neon64,f64,881,bluestein,148413.4,bluestein,148413.4,1.0000,1,bluestein=148413
+neon64,f64,882,stockham,34975.6,stockham,34975.6,1.0000,2,stockham=34976 bluestein=148943
+neon64,f64,883,bluestein,134631.2,bluestein,134631.2,1.0000,1,bluestein=134631
+neon64,f64,884,dit,48447.1,dit,48447.1,1.0000,3,dit=48447 stockham=51138 bluestein=134697
+neon64,f64,885,stockham,85862.7,stockham,85862.7,1.0000,2,stockham=85863 bluestein=134494
+neon64,f64,886,bluestein,134545.9,bluestein,134545.9,1.0000,1,bluestein=134546
+neon64,f64,887,bluestein,134881.4,bluestein,134881.4,1.0000,1,bluestein=134881
+neon64,f64,888,dit,58775.7,dit,58775.7,1.0000,3,dit=58776 stockham=68348 bluestein=134944
+neon64,f64,889,bluestein,134546.0,bluestein,134546.0,1.0000,1,bluestein=134546
+neon64,f64,890,stockham,107714.5,stockham,107714.5,1.0000,2,stockham=107714 bluestein=134480
+neon64,f64,891,stockham,30344.0,stockham,30344.0,1.0000,2,stockham=30344 bluestein=134830
+neon64,f64,892,bluestein,134941.3,bluestein,134941.3,1.0000,1,bluestein=134941
+neon64,f64,893,bluestein,135092.2,bluestein,135092.2,1.0000,1,bluestein=135092
+neon64,f64,894,bluestein,134405.2,bluestein,134405.2,1.0000,1,bluestein=134405
+neon64,f64,895,bluestein,135248.5,bluestein,135248.5,1.0000,1,bluestein=135248
+neon64,f64,896,dit,22310.0,dit,22310.0,1.0000,3,dit=22310 stockham=37348 bluestein=134996
+neon64,f64,897,stockham,57347.0,stockham,57347.0,1.0000,2,stockham=57347 bluestein=137761
+neon64,f64,898,bluestein,137659.2,bluestein,137659.2,1.0000,1,bluestein=137659
+neon64,f64,899,bluestein,138093.2,bluestein,138093.2,1.0000,1,bluestein=138093
+neon64,f64,900,dit,25305.5,dit,25305.5,1.0000,3,dit=25305 stockham=33237 bluestein=138140
+neon64,f64,901,bluestein,150894.2,bluestein,150894.2,1.0000,1,bluestein=150894
+neon64,f64,902,stockham,66861.0,stockham,66861.0,1.0000,2,stockham=66861 bluestein=150782
+neon64,f64,903,stockham,71727.9,stockham,71727.9,1.0000,2,stockham=71728 bluestein=150724
+neon64,f64,904,bluestein,150567.9,bluestein,150567.9,1.0000,1,bluestein=150568
+neon64,f64,905,bluestein,150828.4,bluestein,150828.4,1.0000,1,bluestein=150828
+neon64,f64,906,bluestein,151639.8,bluestein,151639.8,1.0000,1,bluestein=151640
+neon64,f64,907,bluestein,151387.6,bluestein,151387.6,1.0000,1,bluestein=151388
+neon64,f64,908,bluestein,151486.3,bluestein,151486.3,1.0000,1,bluestein=151486
+neon64,f64,909,bluestein,151132.6,bluestein,151132.6,1.0000,1,bluestein=151133
+neon64,f64,910,stockham,38390.2,stockham,38390.2,1.0000,2,stockham=38390 bluestein=151177
+neon64,f64,911,bluestein,150885.9,bluestein,150885.9,1.0000,1,bluestein=150886
+neon64,f64,912,dit,50106.1,dit,50106.1,1.0000,3,dit=50106 stockham=58723 bluestein=150826
+neon64,f64,913,stockham,107666.3,stockham,107666.3,1.0000,2,stockham=107666 bluestein=151229
+neon64,f64,914,bluestein,151332.8,bluestein,151332.8,1.0000,1,bluestein=151333
+neon64,f64,915,stockham,88240.5,stockham,88240.5,1.0000,2,stockham=88241 bluestein=151437
+neon64,f64,916,bluestein,151382.1,bluestein,151382.1,1.0000,1,bluestein=151382
+neon64,f64,917,bluestein,151425.9,bluestein,151425.9,1.0000,1,bluestein=151426
+neon64,f64,918,stockham,57565.5,stockham,57565.5,1.0000,2,stockham=57566 bluestein=151160
+neon64,f64,919,bluestein,151162.8,bluestein,151162.8,1.0000,1,bluestein=151163
+neon64,f64,920,dit,49910.8,dit,49910.8,1.0000,3,dit=49911 stockham=59967 bluestein=151031
+neon64,f64,921,bluestein,150850.3,bluestein,150850.3,1.0000,1,bluestein=150850
+neon64,f64,922,bluestein,150932.5,bluestein,150932.5,1.0000,1,bluestein=150933
+neon64,f64,923,stockham,96814.8,stockham,96814.8,1.0000,2,stockham=96815 bluestein=151009
+neon64,f64,924,dit,32283.9,dit,32283.9,1.0000,3,dit=32284 stockham=35130 bluestein=151223
+neon64,f64,925,stockham,65617.1,stockham,65617.1,1.0000,2,stockham=65617 bluestein=151023
+neon64,f64,926,bluestein,151302.6,bluestein,151302.6,1.0000,1,bluestein=151303
+neon64,f64,927,bluestein,151321.8,bluestein,151321.8,1.0000,1,bluestein=151322
+neon64,f64,928,dit,56178.1,dit,56178.1,1.0000,3,dit=56178 stockham=66332 bluestein=151138
+neon64,f64,929,bluestein,150932.5,bluestein,150932.5,1.0000,1,bluestein=150933
+neon64,f64,930,stockham,69181.8,stockham,69181.8,1.0000,2,stockham=69182 bluestein=151516
+neon64,f64,931,stockham,55567.3,stockham,55567.3,1.0000,2,stockham=55567 bluestein=151686
+neon64,f64,932,bluestein,151343.7,bluestein,151343.7,1.0000,1,bluestein=151344
+neon64,f64,933,bluestein,151302.6,bluestein,151302.6,1.0000,1,bluestein=151303
+neon64,f64,934,bluestein,151458.9,bluestein,151458.9,1.0000,1,bluestein=151459
+neon64,f64,935,stockham,51678.9,stockham,51678.9,1.0000,2,stockham=51679 bluestein=151434
+neon64,f64,936,dit,30919.7,dit,30919.7,1.0000,3,dit=30920 stockham=40738 bluestein=151314
+neon64,f64,937,bluestein,151390.4,bluestein,151390.4,1.0000,1,bluestein=151390
+neon64,f64,938,stockham,98868.4,stockham,98868.4,1.0000,2,stockham=98868 bluestein=152224
+neon64,f64,939,bluestein,151423.2,bluestein,151423.2,1.0000,1,bluestein=151423
+neon64,f64,940,dit,69734.9,dit,69734.9,1.0000,3,dit=69735 stockham=71062 bluestein=151382
+neon64,f64,941,bluestein,151697.4,bluestein,151697.4,1.0000,1,bluestein=151697
+neon64,f64,942,bluestein,151508.2,bluestein,151508.2,1.0000,1,bluestein=151508
+neon64,f64,943,bluestein,151395.8,bluestein,151395.8,1.0000,1,bluestein=151396
+neon64,f64,944,dit,80711.1,dit,80711.1,1.0000,3,dit=80711 stockham=84073 bluestein=151421
+neon64,f64,945,stockham,37028.1,stockham,37028.1,1.0000,2,stockham=37028 bluestein=151270
+neon64,f64,946,stockham,76571.0,stockham,76571.0,1.0000,2,stockham=76571 bluestein=151843
+neon64,f64,947,bluestein,151595.9,bluestein,151595.9,1.0000,1,bluestein=151596
+neon64,f64,948,dit,99795.6,dit,99795.6,1.0000,3,dit=99796 stockham=101945 bluestein=151955
+neon64,f64,949,stockham,98509.0,stockham,98509.0,1.0000,2,stockham=98509 bluestein=151404
+neon64,f64,950,stockham,62970.1,stockham,62970.1,1.0000,2,stockham=62970 bluestein=151681
+neon64,f64,951,bluestein,151162.8,bluestein,151162.8,1.0000,1,bluestein=151163
+neon64,f64,952,dit,47051.3,dit,47051.3,1.0000,3,dit=47051 stockham=56084 bluestein=151643
+neon64,f64,953,bluestein,151234.1,bluestein,151234.1,1.0000,1,bluestein=151234
+neon64,f64,954,stockham,82672.4,stockham,82672.4,1.0000,2,stockham=82672 bluestein=151467
+neon64,f64,955,bluestein,151313.6,bluestein,151313.6,1.0000,1,bluestein=151314
+neon64,f64,956,bluestein,152018.1,bluestein,152018.1,1.0000,1,bluestein=152018
+neon64,f64,957,stockham,64977.6,stockham,64977.6,1.0000,2,stockham=64978 bluestein=152045
+neon64,f64,958,bluestein,151892.0,bluestein,151892.0,1.0000,1,bluestein=151892
+neon64,f64,959,bluestein,151404.1,bluestein,151404.1,1.0000,1,bluestein=151404
+neon64,f64,960,dit,26485.2,dit,26485.2,1.0000,3,dit=26485 stockham=39410 bluestein=151437
+neon64,f64,961,bluestein,159112.3,bluestein,159112.3,1.0000,1,bluestein=159112
+neon64,f64,962,stockham,73985.9,stockham,73985.9,1.0000,2,stockham=73986 bluestein=158470
+neon64,f64,963,bluestein,159390.1,bluestein,159390.1,1.0000,1,bluestein=159390
+neon64,f64,964,bluestein,158770.8,bluestein,158770.8,1.0000,1,bluestein=158771
+neon64,f64,965,bluestein,159187.5,bluestein,159187.5,1.0000,1,bluestein=159188
+neon64,f64,966,stockham,65276.8,stockham,65276.8,1.0000,2,stockham=65277 bluestein=159095
+neon64,f64,967,bluestein,158840.3,bluestein,158840.3,1.0000,1,bluestein=158840
+neon64,f64,968,dit,32940.3,dit,32940.3,1.0000,3,dit=32940 stockham=41341 bluestein=158887
+neon64,f64,969,bluestein,159563.7,bluestein,159563.7,1.0000,1,bluestein=159564
+neon64,f64,970,stockham,124384.5,stockham,124384.5,1.0000,2,stockham=124385 bluestein=158502
+neon64,f64,971,bluestein,159465.3,bluestein,159465.3,1.0000,1,bluestein=159465
+neon64,f64,972,dit,29039.9,dit,29039.9,1.0000,3,dit=29040 stockham=36058 bluestein=159135
+neon64,f64,973,bluestein,161418.4,bluestein,161418.4,1.0000,1,bluestein=161418
+neon64,f64,974,bluestein,161458.9,bluestein,161458.9,1.0000,1,bluestein=161459
+neon64,f64,975,stockham,40994.8,stockham,40994.8,1.0000,2,stockham=40995 bluestein=161598
+neon64,f64,976,dit,83149.9,dit,83149.9,1.0000,3,dit=83150 stockham=86858 bluestein=161580
+neon64,f64,977,bluestein,162544.0,bluestein,162544.0,1.0000,1,bluestein=162544
+neon64,f64,978,bluestein,161950.8,bluestein,161950.8,1.0000,1,bluestein=161951
+neon64,f64,979,stockham,115646.2,stockham,115646.2,1.0000,2,stockham=115646 bluestein=161771
+neon64,f64,980,dit,30379.2,dit,30379.2,1.0000,3,dit=30379 stockham=38978 bluestein=161962
+neon64,f64,981,bluestein,155398.0,bluestein,155398.0,1.0000,1,bluestein=155398
+neon64,f64,982,bluestein,155244.5,bluestein,155244.5,1.0000,1,bluestein=155245
+neon64,f64,983,bluestein,154871.7,bluestein,154871.7,1.0000,1,bluestein=154872
+neon64,f64,984,dit,65866.7,dit,65866.7,1.0000,3,dit=65867 stockham=76694 bluestein=154784
+neon64,f64,985,bluestein,156179.3,bluestein,156179.3,1.0000,1,bluestein=156179
+neon64,f64,986,bluestein,155806.5,bluestein,155806.5,1.0000,1,bluestein=155806
+neon64,f64,987,stockham,78907.9,stockham,78907.9,1.0000,2,stockham=78908 bluestein=155828
+neon64,f64,988,dit,61267.6,dit,61267.6,1.0000,3,dit=61268 stockham=65685 bluestein=155941
+neon64,f64,989,bluestein,155250.0,bluestein,155250.0,1.0000,1,bluestein=155250
+neon64,f64,990,stockham,40259.1,stockham,40259.1,1.0000,2,stockham=40259 bluestein=155732
+neon64,f64,991,bluestein,155219.8,bluestein,155219.8,1.0000,1,bluestein=155220
+neon64,f64,992,dit,59559.1,dit,59559.1,1.0000,3,dit=59559 stockham=71711 bluestein=155584
+neon64,f64,993,bluestein,155036.2,bluestein,155036.2,1.0000,1,bluestein=155036
+neon64,f64,994,stockham,104805.1,stockham,104805.1,1.0000,2,stockham=104805 bluestein=155025
+neon64,f64,995,bluestein,155477.5,bluestein,155477.5,1.0000,1,bluestein=155478
+neon64,f64,996,dit,114591.7,dit,114591.7,1.0000,3,dit=114592 stockham=114902 bluestein=155168
+neon64,f64,997,bluestein,155499.5,bluestein,155499.5,1.0000,1,bluestein=155499
+neon64,f64,998,bluestein,155321.3,bluestein,155321.3,1.0000,1,bluestein=155321
+neon64,f64,999,stockham,75311.4,stockham,75311.4,1.0000,2,stockham=75311 bluestein=155129
+neon64,f64,1000,dit,27227.4,dit,27227.4,1.0000,3,dit=27227 stockham=42405 bluestein=155678
+neon64,f64,1001,stockham,41562.6,stockham,41562.6,1.0000,2,stockham=41563 bluestein=161641
+neon64,f64,1002,bluestein,161482.1,bluestein,161482.1,1.0000,1,bluestein=161482
+neon64,f64,1003,bluestein,162289.3,bluestein,162289.3,1.0000,1,bluestein=162289
+neon64,f64,1004,bluestein,161334.5,bluestein,161334.5,1.0000,1,bluestein=161335
+neon64,f64,1005,stockham,107211.0,stockham,107211.0,1.0000,2,stockham=107211 bluestein=161508
+neon64,f64,1006,bluestein,162364.6,bluestein,162364.6,1.0000,1,bluestein=162365
+neon64,f64,1007,bluestein,161386.6,bluestein,161386.6,1.0000,1,bluestein=161387
+neon64,f64,1008,dit,26903.5,dit,26903.5,1.0000,3,dit=26904 stockham=39933 bluestein=161346
+neon64,f64,1009,bluestein,160778.9,bluestein,160778.9,1.0000,1,bluestein=160779
+neon64,f64,1010,bluestein,161024.8,bluestein,161024.8,1.0000,1,bluestein=161025
+neon64,f64,1011,bluestein,160669.0,bluestein,160669.0,1.0000,1,bluestein=160669
+neon64,f64,1012,dit,58534.7,dit,58534.7,1.0000,3,dit=58535 stockham=60409 bluestein=159512
+neon64,f64,1013,bluestein,161024.9,bluestein,161024.9,1.0000,1,bluestein=161025
+neon64,f64,1014,stockham,51489.9,stockham,51489.9,1.0000,2,stockham=51490 bluestein=159425
+neon64,f64,1015,stockham,66683.5,stockham,66683.5,1.0000,2,stockham=66683 bluestein=159494
+neon64,f64,1016,bluestein,161768.5,bluestein,161768.5,1.0000,1,bluestein=161769
+neon64,f64,1017,bluestein,161892.9,bluestein,161892.9,1.0000,1,bluestein=161893
+neon64,f64,1018,bluestein,161838.8,bluestein,161838.8,1.0000,1,bluestein=161839
+neon64,f64,1019,bluestein,162156.3,bluestein,162156.3,1.0000,1,bluestein=162156
+neon64,f64,1020,dit,55339.2,dit,55339.2,1.0000,3,dit=55339 stockham=61184 bluestein=160773
+neon64,f64,1021,bluestein,161430.0,bluestein,161430.0,1.0000,1,bluestein=161430
+neon64,f64,1022,stockham,107261.2,stockham,107261.2,1.0000,2,stockham=107261 bluestein=161164
+neon64,f64,1023,stockham,69835.3,stockham,69835.3,1.0000,2,stockham=69835 bluestein=161442
+neon64,f64,1024,dit,24132.7,dit,24132.7,1.0000,4,tp16x64=42894 dit=24133 stockham=43671 bluestein=161413
+neon64,f64,1025,stockham,72802.6,stockham,72802.6,1.0000,2,stockham=72803 bluestein=188942
+neon64,f64,1026,stockham,71038.1,stockham,71038.1,1.0000,2,stockham=71038 bluestein=189466
+neon64,f64,1027,stockham,116681.7,stockham,116681.7,1.0000,2,stockham=116682 bluestein=189244
+neon64,f64,1028,bluestein,188639.5,bluestein,188639.5,1.0000,1,bluestein=188640
+neon64,f64,1029,stockham,40276.0,stockham,40276.0,1.0000,2,stockham=40276 bluestein=188563
+neon64,f64,1030,bluestein,188705.5,bluestein,188705.5,1.0000,1,bluestein=188706
+neon64,f64,1031,bluestein,188795.8,bluestein,188795.8,1.0000,1,bluestein=188796
+neon64,f64,1032,dit,75748.2,dit,75748.2,1.0000,3,dit=75748 stockham=88828 bluestein=188924
+neon64,f64,1033,bluestein,188420.8,bluestein,188420.8,1.0000,1,bluestein=188421
+neon64,f64,1034,stockham,86032.8,stockham,86032.8,1.0000,2,stockham=86033 bluestein=188900
+neon64,f64,1035,stockham,63686.8,stockham,63686.8,1.0000,2,stockham=63687 bluestein=188674
+neon64,f64,1036,dit,70714.5,dit,70714.5,1.0000,3,dit=70715 stockham=72068 bluestein=188841
+neon64,f64,1037,bluestein,188747.2,bluestein,188747.2,1.0000,1,bluestein=188747
+neon64,f64,1038,bluestein,188851.3,bluestein,188851.3,1.0000,1,bluestein=188851
+neon64,f64,1039,bluestein,189561.7,bluestein,189561.7,1.0000,1,bluestein=189562
+neon64,f64,1040,dit,34330.3,dit,34330.3,1.0000,3,dit=34330 stockham=49012 bluestein=189431
+neon64,f64,1041,bluestein,188611.7,bluestein,188611.7,1.0000,1,bluestein=188612
+neon64,f64,1042,bluestein,188820.1,bluestein,188820.1,1.0000,1,bluestein=188820
+neon64,f64,1043,bluestein,188986.8,bluestein,188986.8,1.0000,1,bluestein=188987
+neon64,f64,1044,dit,65947.2,dit,65947.2,1.0000,3,dit=65947 stockham=66456 bluestein=188678
+neon64,f64,1045,stockham,65229.4,stockham,65229.4,1.0000,2,stockham=65229 bluestein=188806
+neon64,f64,1046,bluestein,188821.4,bluestein,188821.4,1.0000,1,bluestein=188821
+neon64,f64,1047,bluestein,189233.3,bluestein,189233.3,1.0000,1,bluestein=189233
+neon64,f64,1048,bluestein,188851.4,bluestein,188851.4,1.0000,1,bluestein=188851
+neon64,f64,1049,bluestein,189292.3,bluestein,189292.3,1.0000,1,bluestein=189292
+neon64,f64,1050,stockham,48429.7,stockham,48429.7,1.0000,2,stockham=48430 bluestein=188917
+neon64,f64,1051,bluestein,178420.7,bluestein,178420.7,1.0000,1,bluestein=178421
+neon64,f64,1052,bluestein,178382.8,bluestein,178382.8,1.0000,1,bluestein=178383
+neon64,f64,1053,stockham,40930.5,stockham,40930.5,1.0000,2,stockham=40931 bluestein=178617
+neon64,f64,1054,bluestein,178590.9,bluestein,178590.9,1.0000,1,bluestein=178591
+neon64,f64,1055,bluestein,178695.3,bluestein,178695.3,1.0000,1,bluestein=178695
+neon64,f64,1056,dit,36698.9,dit,36698.9,1.0000,3,dit=36699 stockham=47677 bluestein=178650
+neon64,f64,1057,bluestein,178479.8,bluestein,178479.8,1.0000,1,bluestein=178480
+neon64,f64,1058,bluestein,178483.7,bluestein,178483.7,1.0000,1,bluestein=178484
+neon64,f64,1059,bluestein,179018.0,bluestein,179018.0,1.0000,1,bluestein=179018
+neon64,f64,1060,dit,86202.8,dit,86202.8,1.0000,3,dit=86203 stockham=89530 bluestein=179001
+neon64,f64,1061,bluestein,179222.7,bluestein,179222.7,1.0000,1,bluestein=179223
+neon64,f64,1062,stockham,101859.2,stockham,101859.2,1.0000,2,stockham=101859 bluestein=178988
+neon64,f64,1063,bluestein,179038.9,bluestein,179038.9,1.0000,1,bluestein=179039
+neon64,f64,1064,dit,59838.7,dit,59838.7,1.0000,3,dit=59839 stockham=70078 bluestein=178497
+neon64,f64,1065,stockham,112949.1,stockham,112949.1,1.0000,2,stockham=112949 bluestein=179177
+neon64,f64,1066,stockham,82375.9,stockham,82375.9,1.0000,2,stockham=82376 bluestein=178861
+neon64,f64,1067,stockham,134593.3,stockham,134593.3,1.0000,2,stockham=134593 bluestein=178835
+neon64,f64,1068,dit,120838.1,dit,120838.1,1.0000,3,dit=120838 stockham=122357 bluestein=179060
+neon64,f64,1069,bluestein,178620.4,bluestein,178620.4,1.0000,1,bluestein=178620
+neon64,f64,1070,bluestein,179076.1,bluestein,179076.1,1.0000,1,bluestein=179076
+neon64,f64,1071,stockham,59922.1,stockham,59922.1,1.0000,2,stockham=59922 bluestein=179333
+neon64,f64,1072,dit,100945.0,dit,100945.0,1.0000,3,dit=100945 stockham=104163 bluestein=178757
+neon64,f64,1073,bluestein,178939.4,bluestein,178939.4,1.0000,1,bluestein=178939
+neon64,f64,1074,bluestein,178809.2,bluestein,178809.2,1.0000,1,bluestein=178809
+neon64,f64,1075,stockham,86190.6,stockham,86190.6,1.0000,2,stockham=86191 bluestein=178858
+neon64,f64,1076,bluestein,178802.8,bluestein,178802.8,1.0000,1,bluestein=178803
+neon64,f64,1077,bluestein,178587.9,bluestein,178587.9,1.0000,1,bluestein=178588
+neon64,f64,1078,stockham,44341.0,stockham,44341.0,1.0000,2,stockham=44341 bluestein=179180
+neon64,f64,1079,stockham,130928.5,stockham,130928.5,1.0000,2,stockham=130929 bluestein=178998
+neon64,f64,1080,dit,32044.8,dit,32044.8,1.0000,3,dit=32045 stockham=47372 bluestein=178936
+neon64,f64,1081,bluestein,178099.6,bluestein,178099.6,1.0000,1,bluestein=178100
+neon64,f64,1082,bluestein,176535.3,bluestein,176535.3,1.0000,1,bluestein=176535
+neon64,f64,1083,bluestein,176865.9,bluestein,176865.9,1.0000,1,bluestein=176866
+neon64,f64,1084,bluestein,177676.4,bluestein,177676.4,1.0000,1,bluestein=177676
+neon64,f64,1085,stockham,71560.2,stockham,71560.2,1.0000,2,stockham=71560 bluestein=176794
+neon64,f64,1086,bluestein,177080.7,bluestein,177080.7,1.0000,1,bluestein=177081
+neon64,f64,1087,bluestein,177106.8,bluestein,177106.8,1.0000,1,bluestein=177107
+neon64,f64,1088,dit,51703.4,dit,51703.4,1.0000,3,dit=51703 stockham=62487 bluestein=177556
+neon64,f64,1089,stockham,41681.5,stockham,41681.5,1.0000,2,stockham=41681 bluestein=177426
+neon64,f64,1090,bluestein,177070.9,bluestein,177070.9,1.0000,1,bluestein=177071
+neon64,f64,1091,bluestein,176914.7,bluestein,176914.7,1.0000,1,bluestein=176915
+neon64,f64,1092,dit,43551.0,dit,43551.0,1.0000,3,dit=43551 stockham=48274 bluestein=176749
+neon64,f64,1093,bluestein,177666.6,bluestein,177666.6,1.0000,1,bluestein=177667
+neon64,f64,1094,bluestein,177510.4,bluestein,177510.4,1.0000,1,bluestein=177510
+neon64,f64,1095,stockham,116052.5,stockham,116052.5,1.0000,2,stockham=116053 bluestein=177331
+neon64,f64,1096,bluestein,177171.9,bluestein,177171.9,1.0000,1,bluestein=177172
+neon64,f64,1097,bluestein,177539.7,bluestein,177539.7,1.0000,1,bluestein=177540
+neon64,f64,1098,stockham,106329.4,stockham,106329.4,1.0000,2,stockham=106329 bluestein=177276
+neon64,f64,1099,bluestein,177796.9,bluestein,177796.9,1.0000,1,bluestein=177797
+neon64,f64,1100,dit,39452.9,dit,39452.9,1.0000,3,dit=39453 stockham=46004 bluestein=177071
+neon64,f64,1101,bluestein,178301.4,bluestein,178301.4,1.0000,1,bluestein=178301
+neon64,f64,1102,bluestein,177249.9,bluestein,177249.9,1.0000,1,bluestein=177250
+neon64,f64,1103,bluestein,177674.3,bluestein,177674.3,1.0000,1,bluestein=177674
+neon64,f64,1104,dit,60625.2,dit,60625.2,1.0000,3,dit=60625 stockham=71776 bluestein=177605
+neon64,f64,1105,stockham,64705.8,stockham,64705.8,1.0000,2,stockham=64706 bluestein=177654
+neon64,f64,1106,stockham,126667.1,stockham,126667.1,1.0000,2,stockham=126667 bluestein=177497
+neon64,f64,1107,stockham,82167.5,stockham,82167.5,1.0000,2,stockham=82168 bluestein=176944
+neon64,f64,1108,bluestein,177464.8,bluestein,177464.8,1.0000,1,bluestein=177465
+neon64,f64,1109,bluestein,177888.0,bluestein,177888.0,1.0000,1,bluestein=177888
+neon64,f64,1110,stockham,88546.7,stockham,88546.7,1.0000,2,stockham=88547 bluestein=177471
+neon64,f64,1111,bluestein,177438.1,bluestein,177438.1,1.0000,1,bluestein=177438
+neon64,f64,1112,bluestein,177976.3,bluestein,177976.3,1.0000,1,bluestein=177976
+neon64,f64,1113,stockham,97752.1,stockham,97752.1,1.0000,2,stockham=97752 bluestein=177846
+neon64,f64,1114,bluestein,177572.2,bluestein,177572.2,1.0000,1,bluestein=177572
+neon64,f64,1115,bluestein,177845.7,bluestein,177845.7,1.0000,1,bluestein=177846
+neon64,f64,1116,dit,70691.0,dit,70691.0,1.0000,3,dit=70691 stockham=71370 bluestein=177953
+neon64,f64,1117,bluestein,177321.6,bluestein,177321.6,1.0000,1,bluestein=177322
+neon64,f64,1118,stockham,94387.1,stockham,94387.1,1.0000,2,stockham=94387 bluestein=178168
+neon64,f64,1119,bluestein,177538.8,bluestein,177538.8,1.0000,1,bluestein=177539
+neon64,f64,1120,dit,32757.1,dit,32757.1,1.0000,3,dit=32757 stockham=48320 bluestein=177338
+neon64,f64,1121,bluestein,190684.7,bluestein,190684.7,1.0000,1,bluestein=190685
+neon64,f64,1122,stockham,72707.3,stockham,72707.3,1.0000,2,stockham=72707 bluestein=191091
+neon64,f64,1123,bluestein,190629.2,bluestein,190629.2,1.0000,1,bluestein=190629
+neon64,f64,1124,bluestein,190778.5,bluestein,190778.5,1.0000,1,bluestein=190778
+neon64,f64,1125,stockham,49363.9,stockham,49363.9,1.0000,2,stockham=49364 bluestein=190442
+neon64,f64,1126,bluestein,191295.3,bluestein,191295.3,1.0000,1,bluestein=191295
+neon64,f64,1127,stockham,68475.3,stockham,68475.3,1.0000,2,stockham=68475 bluestein=191803
+neon64,f64,1128,dit,82708.6,dit,82708.6,1.0000,3,dit=82709 stockham=94774 bluestein=191591
+neon64,f64,1129,bluestein,191514.5,bluestein,191514.5,1.0000,1,bluestein=191515
+neon64,f64,1130,bluestein,191879.2,bluestein,191879.2,1.0000,1,bluestein=191879
+neon64,f64,1131,stockham,80263.6,stockham,80263.6,1.0000,2,stockham=80264 bluestein=190629
+neon64,f64,1132,bluestein,191479.8,bluestein,191479.8,1.0000,1,bluestein=191480
+neon64,f64,1133,bluestein,191035.4,bluestein,191035.4,1.0000,1,bluestein=191035
+neon64,f64,1134,stockham,46513.1,stockham,46513.1,1.0000,2,stockham=46513 bluestein=190417
+neon64,f64,1135,bluestein,175331.5,bluestein,175331.5,1.0000,1,bluestein=175331
+neon64,f64,1136,dit,106784.7,dit,106784.7,1.0000,3,dit=106785 stockham=110425 bluestein=173870
+neon64,f64,1137,bluestein,174188.7,bluestein,174188.7,1.0000,1,bluestein=174189
+neon64,f64,1138,bluestein,174292.9,bluestein,174292.9,1.0000,1,bluestein=174293
+neon64,f64,1139,bluestein,173487.1,bluestein,173487.1,1.0000,1,bluestein=173487
+neon64,f64,1140,dit,69351.0,dit,69351.0,1.0000,3,dit=69351 stockham=74240 bluestein=173518
+neon64,f64,1141,bluestein,174007.9,bluestein,174007.9,1.0000,1,bluestein=174008
+neon64,f64,1142,bluestein,174268.4,bluestein,174268.4,1.0000,1,bluestein=174268
+neon64,f64,1143,bluestein,173566.8,bluestein,173566.8,1.0000,1,bluestein=173567
+neon64,f64,1144,dit,42826.2,dit,42826.2,1.0000,3,dit=42826 stockham=55577 bluestein=173484
+neon64,f64,1145,bluestein,173922.2,bluestein,173922.2,1.0000,1,bluestein=173922
+neon64,f64,1146,bluestein,173514.7,bluestein,173514.7,1.0000,1,bluestein=173515
+neon64,f64,1147,bluestein,173670.9,bluestein,173670.9,1.0000,1,bluestein=173671
+neon64,f64,1148,dit,79090.9,dit,79090.9,1.0000,3,dit=79091 stockham=81476 bluestein=173616
+neon64,f64,1149,bluestein,174749.4,bluestein,174749.4,1.0000,1,bluestein=174749
+neon64,f64,1150,stockham,77156.2,stockham,77156.2,1.0000,2,stockham=77156 bluestein=173579
+neon64,f64,1151,bluestein,174424.6,bluestein,174424.6,1.0000,1,bluestein=174425
+neon64,f64,1152,dit,28943.8,dit,28943.8,1.0000,3,dit=28944 stockham=51284 bluestein=173794
+neon64,f64,1153,bluestein,209427.9,bluestein,209427.9,1.0000,1,bluestein=209428
+neon64,f64,1154,bluestein,209420.4,bluestein,209420.4,1.0000,1,bluestein=209420
+neon64,f64,1155,stockham,47517.5,stockham,47517.5,1.0000,2,stockham=47518 bluestein=209100
+neon64,f64,1156,dit,83607.4,dit,83607.4,1.0000,3,dit=83607 stockham=83896 bluestein=209320
+neon64,f64,1157,stockham,140218.8,stockham,140218.8,1.0000,2,stockham=140219 bluestein=208874
+neon64,f64,1158,bluestein,208572.1,bluestein,208572.1,1.0000,1,bluestein=208572
+neon64,f64,1159,bluestein,209548.0,bluestein,209548.0,1.0000,1,bluestein=209548
+neon64,f64,1160,dit,72014.6,dit,72014.6,1.0000,3,dit=72015 stockham=82808 bluestein=208699
+neon64,f64,1161,stockham,95791.7,stockham,95791.7,1.0000,2,stockham=95792 bluestein=209164
+neon64,f64,1162,stockham,141823.4,stockham,141823.4,1.0000,2,stockham=141823 bluestein=209227
+neon64,f64,1163,bluestein,209528.0,bluestein,209528.0,1.0000,1,bluestein=209528
+neon64,f64,1164,dit,141005.0,dit,141005.0,1.0000,3,dit=141005 stockham=141181 bluestein=209461
+neon64,f64,1165,bluestein,208915.0,bluestein,208915.0,1.0000,1,bluestein=208915
+neon64,f64,1166,stockham,104526.0,stockham,104526.0,1.0000,2,stockham=104526 bluestein=209264
+neon64,f64,1167,bluestein,208921.9,bluestein,208921.9,1.0000,1,bluestein=208922
+neon64,f64,1168,dit,111396.7,dit,111396.7,1.0000,3,dit=111397 stockham=114169 bluestein=208743
+neon64,f64,1169,bluestein,209453.9,bluestein,209453.9,1.0000,1,bluestein=209454
+neon64,f64,1170,stockham,50918.8,stockham,50918.8,1.0000,2,stockham=50919 bluestein=208814
+neon64,f64,1171,bluestein,209524.6,bluestein,209524.6,1.0000,1,bluestein=209525
+neon64,f64,1172,bluestein,209357.1,bluestein,209357.1,1.0000,1,bluestein=209357
+neon64,f64,1173,bluestein,208970.2,bluestein,208970.2,1.0000,1,bluestein=208970
+neon64,f64,1174,bluestein,210142.1,bluestein,210142.1,1.0000,1,bluestein=210142
+neon64,f64,1175,stockham,93039.1,stockham,93039.1,1.0000,2,stockham=93039 bluestein=209577
+neon64,f64,1176,dit,39602.2,dit,39602.2,1.0000,3,dit=39602 stockham=52391 bluestein=209636
+neon64,f64,1177,bluestein,206395.9,bluestein,206395.9,1.0000,1,bluestein=206396
+neon64,f64,1178,bluestein,206853.4,bluestein,206853.4,1.0000,1,bluestein=206853
+neon64,f64,1179,bluestein,206377.2,bluestein,206377.2,1.0000,1,bluestein=206377
+neon64,f64,1180,dit,106429.8,dit,106429.8,1.0000,3,dit=106430 stockham=110000 bluestein=206720
+neon64,f64,1181,bluestein,206816.2,bluestein,206816.2,1.0000,1,bluestein=206816
+neon64,f64,1182,bluestein,207076.6,bluestein,207076.6,1.0000,1,bluestein=207077
+neon64,f64,1183,stockham,56090.9,stockham,56090.9,1.0000,2,stockham=56091 bluestein=206448
+neon64,f64,1184,dit,80334.5,dit,80334.5,1.0000,3,dit=80334 stockham=91691 bluestein=206682
+neon64,f64,1185,stockham,137505.4,stockham,137505.4,1.0000,2,stockham=137505 bluestein=206362
+neon64,f64,1186,bluestein,206671.5,bluestein,206671.5,1.0000,1,bluestein=206671
+neon64,f64,1187,bluestein,206734.4,bluestein,206734.4,1.0000,1,bluestein=206734
+neon64,f64,1188,dit,45083.0,dit,45083.0,1.0000,3,dit=45083 stockham=47034 bluestein=206746
+neon64,f64,1189,bluestein,207452.6,bluestein,207452.6,1.0000,1,bluestein=207453
+neon64,f64,1190,stockham,74301.1,stockham,74301.1,1.0000,2,stockham=74301 bluestein=206563
+neon64,f64,1191,bluestein,207370.5,bluestein,207370.5,1.0000,1,bluestein=207371
+neon64,f64,1192,bluestein,206648.8,bluestein,206648.8,1.0000,1,bluestein=206649
+neon64,f64,1193,bluestein,206879.4,bluestein,206879.4,1.0000,1,bluestein=206879
+neon64,f64,1194,bluestein,206414.4,bluestein,206414.4,1.0000,1,bluestein=206414
+neon64,f64,1195,bluestein,206403.3,bluestein,206403.3,1.0000,1,bluestein=206403
+neon64,f64,1196,dit,75470.4,dit,75470.4,1.0000,3,dit=75470 stockham=77895 bluestein=206638
+neon64,f64,1197,stockham,75465.0,stockham,75465.0,1.0000,2,stockham=75465 bluestein=206612
+neon64,f64,1198,bluestein,206433.0,bluestein,206433.0,1.0000,1,bluestein=206433
+neon64,f64,1199,bluestein,206656.2,bluestein,206656.2,1.0000,1,bluestein=206656
+neon64,f64,1200,dit,37047.0,dit,37047.0,1.0000,3,dit=37047 stockham=51370 bluestein=206381
+neon64,f64,1201,bluestein,210506.7,bluestein,210506.7,1.0000,1,bluestein=210507
+neon64,f64,1202,bluestein,210826.6,bluestein,210826.6,1.0000,1,bluestein=210827
+neon64,f64,1203,bluestein,211090.8,bluestein,211090.8,1.0000,1,bluestein=211091
+neon64,f64,1204,dit,91361.0,dit,91361.0,1.0000,3,dit=91361 stockham=94401 bluestein=211050
+neon64,f64,1205,bluestein,210383.9,bluestein,210383.9,1.0000,1,bluestein=210384
+neon64,f64,1206,stockham,127371.3,stockham,127371.3,1.0000,2,stockham=127371 bluestein=210934
+neon64,f64,1207,bluestein,211109.4,bluestein,211109.4,1.0000,1,bluestein=211109
+neon64,f64,1208,bluestein,210525.6,bluestein,210525.6,1.0000,1,bluestein=210526
+neon64,f64,1209,stockham,85494.3,stockham,85494.3,1.0000,2,stockham=85494 bluestein=210365
+neon64,f64,1210,stockham,52902.0,stockham,52902.0,1.0000,2,stockham=52902 bluestein=210481
+neon64,f64,1211,bluestein,211135.4,bluestein,211135.4,1.0000,1,bluestein=211135
+neon64,f64,1212,bluestein,210749.9,bluestein,210749.9,1.0000,1,bluestein=210750
+neon64,f64,1213,bluestein,211105.6,bluestein,211105.6,1.0000,1,bluestein=211106
+neon64,f64,1214,bluestein,211026.4,bluestein,211026.4,1.0000,1,bluestein=211026
+neon64,f64,1215,stockham,49658.2,stockham,49658.2,1.0000,2,stockham=49658 bluestein=211039
+neon64,f64,1216,dit,67555.9,dit,67555.9,1.0000,3,dit=67556 stockham=78252 bluestein=210786
+neon64,f64,1217,bluestein,211243.4,bluestein,211243.4,1.0000,1,bluestein=211243
+neon64,f64,1218,stockham,90431.2,stockham,90431.2,1.0000,2,stockham=90431 bluestein=211507
+neon64,f64,1219,bluestein,211202.4,bluestein,211202.4,1.0000,1,bluestein=211202
+neon64,f64,1220,dit,107720.3,dit,107720.3,1.0000,3,dit=107720 stockham=114502 bluestein=211158
+neon64,f64,1221,stockham,91979.5,stockham,91979.5,1.0000,2,stockham=91979 bluestein=211455
+neon64,f64,1222,stockham,103106.8,stockham,103106.8,1.0000,2,stockham=103107 bluestein=211050
+neon64,f64,1223,bluestein,211872.1,bluestein,211872.1,1.0000,1,bluestein=211872
+neon64,f64,1224,dit,62787.2,dit,62787.2,1.0000,3,dit=62787 stockham=73711 bluestein=211500
+neon64,f64,1225,stockham,52819.3,stockham,52819.3,1.0000,2,stockham=52819 bluestein=211362
+neon64,f64,1226,bluestein,210938.3,bluestein,210938.3,1.0000,1,bluestein=210938
+neon64,f64,1227,bluestein,211010.4,bluestein,211010.4,1.0000,1,bluestein=211010
+neon64,f64,1228,bluestein,211483.2,bluestein,211483.2,1.0000,1,bluestein=211483
+neon64,f64,1229,bluestein,211150.6,bluestein,211150.6,1.0000,1,bluestein=211151
+neon64,f64,1230,stockham,98743.4,stockham,98743.4,1.0000,2,stockham=98743 bluestein=211340
+neon64,f64,1231,bluestein,211180.1,bluestein,211180.1,1.0000,1,bluestein=211180
+neon64,f64,1232,dit,39874.9,dit,39874.9,1.0000,3,dit=39875 stockham=51446 bluestein=211403
+neon64,f64,1233,bluestein,211924.1,bluestein,211924.1,1.0000,1,bluestein=211924
+neon64,f64,1234,bluestein,211531.2,bluestein,211531.2,1.0000,1,bluestein=211531
+neon64,f64,1235,stockham,80528.2,stockham,80528.2,1.0000,2,stockham=80528 bluestein=211846
+neon64,f64,1236,bluestein,211507.4,bluestein,211507.4,1.0000,1,bluestein=211507
+neon64,f64,1237,bluestein,211615.4,bluestein,211615.4,1.0000,1,bluestein=211615
+neon64,f64,1238,bluestein,211455.1,bluestein,211455.1,1.0000,1,bluestein=211455
+neon64,f64,1239,stockham,119173.3,stockham,119173.3,1.0000,2,stockham=119173 bluestein=212058
+neon64,f64,1240,dit,76156.8,dit,76156.8,1.0000,3,dit=76157 stockham=87851 bluestein=211746
+neon64,f64,1241,bluestein,212128.7,bluestein,212128.7,1.0000,1,bluestein=212129
+neon64,f64,1242,stockham,88619.3,stockham,88619.3,1.0000,2,stockham=88619 bluestein=212062
+neon64,f64,1243,bluestein,211094.5,bluestein,211094.5,1.0000,1,bluestein=211095
+neon64,f64,1244,bluestein,211202.4,bluestein,211202.4,1.0000,1,bluestein=211202
+neon64,f64,1245,stockham,152248.3,stockham,152248.3,1.0000,2,stockham=152248 bluestein=211667
+neon64,f64,1246,stockham,152377.2,stockham,152377.2,1.0000,2,stockham=152377 bluestein=211407
+neon64,f64,1247,bluestein,211635.4,bluestein,211635.4,1.0000,1,bluestein=211635
+neon64,f64,1248,dit,48236.9,dit,48236.9,1.0000,3,dit=48237 stockham=65125 bluestein=211534
+neon64,f64,1249,bluestein,212344.5,bluestein,212344.5,1.0000,1,bluestein=212345
+neon64,f64,1250,stockham,57770.0,stockham,57770.0,1.0000,2,stockham=57770 bluestein=211478
+neon64,f64,1251,bluestein,210443.5,bluestein,210443.5,1.0000,1,bluestein=210444
+neon64,f64,1252,bluestein,210994.0,bluestein,210994.0,1.0000,1,bluestein=210994
+neon64,f64,1253,bluestein,210357.9,bluestein,210357.9,1.0000,1,bluestein=210358
+neon64,f64,1254,stockham,89777.8,stockham,89777.8,1.0000,2,stockham=89778 bluestein=209778
+neon64,f64,1255,bluestein,210100.9,bluestein,210100.9,1.0000,1,bluestein=210101
+neon64,f64,1256,bluestein,210700.1,bluestein,210700.1,1.0000,1,bluestein=210700
+neon64,f64,1257,bluestein,210417.4,bluestein,210417.4,1.0000,1,bluestein=210417
+neon64,f64,1258,bluestein,210488.1,bluestein,210488.1,1.0000,1,bluestein=210488
+neon64,f64,1259,bluestein,210636.9,bluestein,210636.9,1.0000,1,bluestein=210637
+neon64,f64,1260,dit,39093.5,dit,39093.5,1.0000,3,dit=39093 stockham=52584 bluestein=209878
+neon64,f64,1261,stockham,160654.5,stockham,160654.5,1.0000,2,stockham=160655 bluestein=191794
+neon64,f64,1262,bluestein,192705.5,bluestein,192705.5,1.0000,1,bluestein=192706
+neon64,f64,1263,bluestein,192188.2,bluestein,192188.2,1.0000,1,bluestein=192188
+neon64,f64,1264,dit,129210.1,dit,129210.1,1.0000,3,dit=129210 stockham=132792 bluestein=191851
+neon64,f64,1265,stockham,79286.6,stockham,79286.6,1.0000,2,stockham=79287 bluestein=191921
+neon64,f64,1266,bluestein,192771.5,bluestein,192771.5,1.0000,1,bluestein=192771
+neon64,f64,1267,bluestein,192806.3,bluestein,192806.3,1.0000,1,bluestein=192806
+neon64,f64,1268,bluestein,192570.1,bluestein,192570.1,1.0000,1,bluestein=192570
+neon64,f64,1269,stockham,109687.9,stockham,109687.9,1.0000,2,stockham=109688 bluestein=191570
+neon64,f64,1270,bluestein,192254.2,bluestein,192254.2,1.0000,1,bluestein=192254
+neon64,f64,1271,bluestein,192136.1,bluestein,192136.1,1.0000,1,bluestein=192136
+neon64,f64,1272,dit,103744.8,dit,103744.8,1.0000,3,dit=103745 stockham=116365 bluestein=191636
+neon64,f64,1273,bluestein,192709.0,bluestein,192709.0,1.0000,1,bluestein=192709
+neon64,f64,1274,stockham,59187.7,stockham,59187.7,1.0000,2,stockham=59188 bluestein=192049
+neon64,f64,1275,stockham,79373.9,stockham,79373.9,1.0000,2,stockham=79374 bluestein=191511
+neon64,f64,1276,dit,83946.7,dit,83946.7,1.0000,3,dit=83947 stockham=84871 bluestein=191671
+neon64,f64,1277,bluestein,192445.1,bluestein,192445.1,1.0000,1,bluestein=192445
+neon64,f64,1278,stockham,136270.3,stockham,136270.3,1.0000,2,stockham=136270 bluestein=192504
+neon64,f64,1279,bluestein,192125.7,bluestein,192125.7,1.0000,1,bluestein=192126
+neon64,f64,1280,dit,34478.7,dit,34478.7,1.0000,4,tp20x64=64706 dit=34479 stockham=60388 bluestein=191928
+neon64,f64,1536,dit,45135.1,dit,45135.1,1.0000,3,dit=45135 stockham=80104 bluestein=255522
+neon64,f64,1920,dit,64385.4,dit,64385.4,1.0000,3,dit=64385 stockham=97273 bluestein=337410
+neon64,f64,2048,dit,71504.3,dit,71504.3,1.0000,3,dit=71504 stockham=132882 bluestein=491226
+neon64,f64,2400,dit,92726.6,dit,92726.6,1.0000,3,dit=92727 stockham=125068 bluestein=438960
+neon64,f64,3072,dit,112476.4,dit,112476.4,1.0000,3,dit=112476 stockham=179835 bluestein=623231
+neon64,f64,4096,4step64x64,212348.5,4step64x64,212348.5,1.0000,7,dit=225530 stockham=306731 4step64x64=212349 4step32x128=240773 4step128x32=232839 4step16x256=228322 bluestein=1202192
+neon64,f64,6144,dit,274105.1,dit,274105.1,1.0000,7,dit=274105 stockham=526877 4step64x96=326889 4step96x64=322935 4step48x128=353973 4step128x48=347924 bluestein=2798708
+neon64,f64,8192,4step128x64,438907.8,4step128x64,438907.8,1.0000,7,dit=516773 stockham=1174744 4step128x64=438908 4step64x128=448378 4step256x32=528762 4step32x256=563210 bluestein=3810743

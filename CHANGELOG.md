@@ -407,6 +407,19 @@ is a compile error at the old call site, not a silent change of meaning.
   some splits. The data are in `docs/evidence/2026-12-15e/`, from the new
   `sigcpp-fft-vs-fftw` tool (built with the reference bench when double
   FFTW is found).
+- On Cortex-A53-class cores (Arm A53 and A35, Qualcomm's A53-based Kryo
+  Silver, recognised from MIDR_EL1), double-precision decimation-in-time
+  FFT passes run in scalar code unless a stage has a prime radix of 11 or
+  more. A 128-bit double operation there costs two scalar ones, so NEON's
+  one complex per register only adds the swaps and sign flips; scalar ran
+  1.05-1.39x faster from 200 points up. The two-pass, direct, short and
+  Stockham kernels stay NEON, which won below 200 points; 16 two-pass splits
+  that lost to the faster decimation in time are skipped, and lengths from 79
+  to 100 go to Bluestein instead of the direct DFT. Same binary, 286 double
+  lengths against FFTW's ESTIMATE plans: lengths more than 3% behind 74 to
+  58; from 200 to 16383 points the median 1.04x to 1.14x FFTW (47 behind to
+  34), from 16384 up 1.88x to 1.98x (1 to 0). `SIGCPP_NEON_F64=vector`
+  restores all-NEON double FFTs; other ARM cores keep them by default.
 - 1280 points is a fixed two-pass split, 20 x 64: on x86 1.45x faster in
   float and 1.14x in double than decimation in time (AVX2), on SSE4.1 1.17x
   and 1.14x. A Cortex-A53 runs it 14% (float) and 37% (double) slower, so

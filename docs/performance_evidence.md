@@ -544,6 +544,65 @@ columns n, sigcpp ns, FFTW ESTIMATE ns, FFTW MEASURE ns (0 when not run),
 FFTW's faster time over sigcpp's, and sigcpp's peak error against FFTW
 relative to the peak magnitude.
 
+## Sixth round: double-precision FFTs on the A53 below 16384 points (2026-12-16)
+
+After the fifth round, 79 double lengths below 16384 points were behind FFTW
+on the A53. Timing every route at each of them (`sigcpp-tune-headroom`)
+showed the planner already picked the fastest route, or one within 10%, at
+nearly all: the kernels themselves were behind, in every route family.
+
+The A53 issues 128-bit NEON operations through a 64-bit datapath, so
+`fadd v.2d` takes the time of two scalar `fadd d`. A register of one complex
+double therefore does no more arithmetic per cycle than scalar code, and
+complex arithmetic on it adds swaps and sign flips (`ext`, `eor`) that
+scalar code with separate real and imaginary parts does not need. Sweeping
+214 double lengths to 16384 with the NEON kernels and with the scalar
+target's, twice each (`a53-double-to16k-{vector,scalar}-{1,2}.csv`; the two
+NEON sweeps agree to a median of 0.999):
+
+- decimation in time: scalar 1.05-1.39x faster at nearly every length from
+  200 up (2048 1.30x, 3840 1.28x, 11520 1.39x);
+- but 0.77-0.94x where a radix-11 to -19 stage runs (352, 1408, 2156, 6528,
+  9728), whose NEON butterflies keep their lead;
+- below 200, the NEON two-pass, direct and short kernels 1.2-1.8x faster
+  than any scalar route.
+
+So on A53-class cores (`narrow_neon_core()` in `src/simd/dispatch.cpp`)
+double decimation-in-time passes now run scalar unless the layout has a
+prime stage of 11 or more, and everything else stays NEON. Every double
+length to 1280 was then timed route by route in that mode
+(`a53-double-routes-to1280-dit-mode.csv`): the planner was within 5% of the
+best route at 1260 of 1287, and of the rest, the 16 two-pass splits that
+lost to decimation in time or Stockham are now skipped, lengths 79-100 go to
+Bluestein, and the Stockham preference stops below 500.
+
+### Result
+
+The same binary, swept with the new default and with `SIGCPP_NEON_F64=vector`
+(`a53-double-default.csv`, `a53-double-vector.csv`), quiet mode, against
+FFTW's ESTIMATE plans:
+
+| lengths | count | median vs FFTW, all NEON | new default | behind, all NEON | new default |
+|---|---:|---:|---:|---:|---:|
+| 2-199 | 77 | 1.05 | 1.06 | 25 | 24 |
+| 200-16383 | 136 | 1.04 | 1.14 | 47 | 34 |
+| 16384 up | 73 | 1.88 | 1.98 | 1 | 0 |
+| all | 286 | | | 74 | 58 |
+
+111 lengths ran more than 5% faster. Three looked slower (the primes 97,
+2039, 4093); retimed three times in each mode they were not: Bluestein
+lengths move by up to 30% between runs in either mode (2039: 377-501 us in
+the new mode, 450-516 in the old).
+
+### Still behind in double on the A53
+
+24 lengths below 200 (32 0.61x, 30 0.69x, 27 0.70x, 36 0.71x; 97 and 101,
+primes, 0.54-0.63x), all on NEON short, two-pass or direct kernels; and 34
+from 200 to 16383, most of them odd or twice odd with 3s, 5s and 7s on the
+Stockham path (294 0.76x, 490 0.78x, 686 0.77x, 12250 0.71x). Those
+kernels still use one complex per register. Separate real and imaginary
+registers, two complex values a pair, would remove the swaps there too.
+
 ## Method
 
 - **One harness, three libraries.** `tools/evidence/evidence.cpp` is compiled

@@ -22,6 +22,27 @@ SIGCPP_FORCE_ARCH=avx2   ./my_app
 
 A name the CPU cannot run (or the binary was built without) is ignored, and the best available target runs instead. The test suite fails in that case, so a CI job that forces a target cannot pass while testing a different one.
 
+#### Double-precision FFTs on A53-class cores
+
+On an in-order core with a 64-bit NEON datapath (Arm Cortex-A53 and A35, and
+Qualcomm's A53-based Kryo "Silver" cores, recognised from MIDR_EL1 through
+Linux sysfs), a 128-bit double operation costs as much as two scalar ones, so
+one complex double per register gains nothing and pays for the swaps and sign
+flips complex arithmetic needs. There the `neon64` target runs double-precision
+decimation-in-time FFT passes in scalar code, unless a stage has a prime
+radix of 11 or more, and keeps NEON for the two-pass, direct, short and
+Stockham kernels, which win there. `SIGCPP_NEON_F64` overrides the choice on
+any NEON machine:
+
+```sh
+SIGCPP_NEON_F64=vector ./my_app   # every double FFT kernel in NEON
+SIGCPP_NEON_F64=dit    ./my_app   # the A53 default above
+SIGCPP_NEON_F64=scalar ./my_app   # every double kernel but Stockham scalar (for measurement)
+```
+
+It is read once, like `SIGCPP_FORCE_ARCH`. The modes differ in speed and, by
+rounding, in their output; every mode passes the same tests.
+
 Or inspect and switch targets programmatically:
 
 ```cpp

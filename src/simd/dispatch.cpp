@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
+#include <string_view>
 #include <cstring>
 
 #if defined(SIG_HAVE_X86)
@@ -237,6 +239,82 @@ struct x86_caps_t
 [[nodiscard]] SIG_ALWAYS_INLINE auto active_table() noexcept -> const detail::target_table_t&
 {
   return *active_table_slot().load(std::memory_order_relaxed);
+}
+
+// Whether this is an in-order core with a 64-bit NEON datapath: Arm's
+// Cortex-A53 and A35, and Qualcomm's A53-based Kryo "Silver" cores (the
+// Arduino UNO Q's QRB2210 reports implementer 0x51, part 0x801). There a
+// 128-bit double operation takes two cycles, the work of two scalar ones, so
+// a register of one complex double buys no throughput, and the swaps and sign
+// flips interleaved complex arithmetic needs are pure cost. Read from the
+// Linux sysfs copy of MIDR_EL1 for CPU 0; false wherever that is missing.
+[[nodiscard]] auto narrow_neon_core() noexcept -> bool
+{
+#if defined(SIG_HAVE_NEON64) && defined(__linux__)
+  std::FILE* f = std::fopen("/sys/devices/system/cpu/cpu0/regs/identification/midr_el1", "r");
+  if (f == nullptr)
+  {
+    return false;
+  }
+  unsigned long long midr = 0;
+  const int got = std::fscanf(f, "%llx", &midr);
+  std::fclose(f);
+  if (got != 1)
+  {
+    return false;
+  }
+  const auto implementer = static_cast<unsigned>((midr >> 24) & 0xFFU);
+  const auto part = static_cast<unsigned>((midr >> 4) & 0xFFFU);
+  return (implementer == 0x41 && (part == 0xD03 || part == 0xD04)) || (implementer == 0x51 && part == 0x801);
+#else
+  return false;
+#endif
+}
+
+// How double-precision FFTs run on NEON:
+//   0 (vector)  every kernel in NEON;
+//   1 (dit)     decimation-in-time passes in the scalar target's code unless
+//               the layout has a prime stage of 11 or more, the rest in NEON;
+//   2 (scalar)  every kernel but the Stockham stages scalar, planned as on
+//               the scalar target (for measurement).
+// The default is 1 on a narrow_neon_core(), else 0; SIGCPP_NEON_F64=
+// vector|dit|scalar overrides it. Measured on the UNO Q (Cortex-A53 at
+// 2.016 GHz), double, 214 lengths to 16384, best of two sweeps each: scalar
+// decimation in time ran 1.05-1.39x faster than NEON at nearly every length
+// from 200 up (3840 1.28x, 11520 1.39x), but 0.77-0.94x where a radix-11 to
+// -19 stage runs (352, 1408, 2156, 6528, 9728); below 200 the NEON two-pass,
+// direct and short kernels ran 1.2-1.8x faster than any scalar route.
+[[nodiscard]] auto f64_mode() noexcept -> int
+{
+  static const int mode = []
+  {
+    const char* e = std::getenv("SIGCPP_NEON_F64");
+    if (e != nullptr && e[0] != '\0')
+    {
+      const std::string_view v(e);
+      return v == "scalar" ? 2 : v == "dit" ? 1 : 0;
+    }
+    return narrow_neon_core() ? 1 : 0;
+  }();
+  return mode;
+}
+
+[[nodiscard]] auto f64_uses_scalar() noexcept -> bool
+{
+  return f64_mode() == 2;
+}
+
+[[nodiscard]] SIG_ALWAYS_INLINE auto f64_table() noexcept -> const detail::target_table_t&
+{
+  const auto& t = active_table();
+  if (t.arch == arch_e::neon64 && f64_uses_scalar())
+  {
+    if (const auto* s = table_for_arch(arch_e::scalar); s != nullptr)
+    {
+      return *s;
+    }
+  }
+  return t;
 }
 
 } // namespace
@@ -532,7 +610,23 @@ auto fft_dit(
   const bool scratch_ok = layout.pow2 || in != out || scratch != nullptr;
   if (in != nullptr && out != nullptr && layout.first_radix != 0 && tables_ok && scratch_ok)
   {
-    active_table().fft_dit_cf64(in, out, layout, first_dest, tw, scratch, inverse);
+    const auto* tbl = &f64_table();
+    if (tbl->arch == arch_e::neon64 && f64_mode() == 1)
+    {
+      bool prime_stage = false;
+      for (std::size_t i = 0; i < layout.stage_count; ++i)
+      {
+        prime_stage = prime_stage || layout.stages[i].radix >= 11;
+      }
+      if (!prime_stage)
+      {
+        if (const auto* sc = table_for_arch(arch_e::scalar); sc != nullptr)
+        {
+          tbl = sc;
+        }
+      }
+    }
+    tbl->fft_dit_cf64(in, out, layout, first_dest, tw, scratch, inverse);
   }
 }
 
@@ -592,6 +686,12 @@ constexpr std::array<std::size_t, 7> TWOPASS_FLOAT_SKIP = {104, 140, 168, 196, 2
 constexpr std::array<std::size_t, 20> TWOPASS_NEON_DOUBLE_SKIP = {
     25, 36, 44, 49, 63, 77, 81, 121, 143, 169, 196, 224, 225, 252, 324, 512, 640, 768, 1024, 1280};
 
+// With decimation in time scalar in double (f64_mode() 1), the splits that
+// ran 5-18% behind it or the Stockham stages on the Cortex-A53, every double
+// length to 1280 timed by sigcpp-tune-headroom.
+constexpr std::array<std::size_t, 16> TWOPASS_NARROW_DOUBLE_SKIP = {
+    28, 35, 40, 45, 55, 56, 91, 99, 117, 176, 208, 256, 288, 299, 320, 400};
+
 // Float lengths whose split ran slower on a Cortex-A53 than decimation in
 // time: 1024 = 16 x 64, by 6% (17.5 us against 16.5), and 1280 = 20 x 64 by
 // 14% (24.3 us against 21.4, at 2 GHz), the 64-point codelet spilling as it
@@ -633,7 +733,10 @@ auto fft_twopass_split(std::size_t n, float) noexcept -> std::array<std::size_t,
 
 auto fft_twopass_split(std::size_t n, double) noexcept -> std::array<std::size_t, 2>
 {
-  if (!twopass_pays() || (active_arch() == arch_e::neon64 && listed(TWOPASS_NEON_DOUBLE_SKIP, n)))
+  const arch_e arch = f64_table().arch;
+  if (arch == arch_e::scalar ||
+      (arch == arch_e::neon64 &&
+       (listed(TWOPASS_NEON_DOUBLE_SKIP, n) || (f64_mode() == 1 && listed(TWOPASS_NARROW_DOUBLE_SKIP, n)))))
   {
     return {0, 0};
   }
@@ -692,7 +795,13 @@ auto fft_direct_pays(std::size_t n, float) noexcept -> bool
 
 auto fft_direct_pays(std::size_t n, double) noexcept -> bool
 {
-  if (active_arch() != arch_e::scalar || n <= 66)
+  // With scalar decimation in time on NEON, Bluestein (whose convolution runs
+  // it) beat the direct DFT from 79 up, by up to 1.24x (93, 94).
+  if (f64_table().arch == arch_e::neon64 && f64_mode() == 1)
+  {
+    return n <= 78;
+  }
+  if (f64_table().arch != arch_e::scalar || n <= 66)
   {
     return true;
   }
@@ -742,7 +851,9 @@ auto fft_prefers_stockham(std::size_t n, float) noexcept -> bool
 
 auto fft_prefers_stockham(std::size_t n, double) noexcept -> bool
 {
-  return active_arch() == arch_e::neon64 && neon_prefers_stockham(n, 500);
+  // With scalar decimation in time (f64_mode() 1) 500 ran 1.17x faster by
+  // it; the rest of the lengths the rule picks were within 5% either way.
+  return active_arch() == arch_e::neon64 && neon_prefers_stockham(n, f64_mode() == 1 ? 496 : 500);
 }
 
 // Bytes of array from which four steps beat the whole-array passes, measured
@@ -814,7 +925,7 @@ auto fft_twopass(
     std::complex<double>* tmp,
     bool inverse) noexcept -> void
 {
-  const auto fn = active_table().fft_twopass_cf64;
+  const auto fn = f64_table().fft_twopass_cf64;
   if (fn != nullptr && in != nullptr && out != nullptr && tw != nullptr && tmp != nullptr)
   {
     fn(in, out, n1, n2, tw, tmp, inverse);
@@ -847,7 +958,7 @@ auto fft_direct(
 {
   if (in != nullptr && out != nullptr && c != nullptr && s != nullptr && n <= detail::DIRECT_MAX_N)
   {
-    active_table().fft_direct_cf64(in, out, n, c, s, hp, inverse);
+    f64_table().fft_direct_cf64(in, out, n, c, s, hp, inverse);
   }
 }
 
@@ -860,7 +971,7 @@ auto fft_small_kernel(std::size_t n, float) noexcept
 auto fft_small_kernel(std::size_t n, double) noexcept
     -> void (*)(const std::complex<double>* in, std::complex<double>* out, bool inverse) noexcept
 {
-  return n <= sig::detail::fft_small::MAX_N ? (*active_table().fft_small_cf64)[n] : nullptr;
+  return n <= sig::detail::fft_small::MAX_N ? (*f64_table().fft_small_cf64)[n] : nullptr;
 }
 
 auto fft_small(const std::complex<float>* in, std::complex<float>* out, std::size_t n, bool inverse) noexcept -> bool
@@ -884,7 +995,7 @@ auto fft_small(const std::complex<double>* in, std::complex<double>* out, std::s
   {
     return false;
   }
-  const auto kernel = (*active_table().fft_small_cf64)[n];
+  const auto kernel = (*f64_table().fft_small_cf64)[n];
   if (kernel == nullptr)
   {
     return false;
