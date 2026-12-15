@@ -167,6 +167,150 @@ Full tables of this round:
 
 </details>
 
+## Third round: resampler schedule, LDPC, FFT at 1024 and beyond L2 (ddad538)
+
+| commit | change |
+|---|---|
+| `f104934` | Rational resampler: the output schedule (arm, input step) for one period of L outputs is a table made at `configure`, and blocks are filled from it a whole number of periods at a time |
+| `f14b791` | Single-frame QC-LDPC: each layer's rows a whole number of vectors apart (802.11's z = 27 padded to 28 on ARM, 32 on x86), so the layer kernel has no scalar tail |
+| `970d9dc` | FFT, 1024 points on x86: two passes of 16- and 64-point codelets instead of decimation in time; NEON keeps decimation in time |
+| `ddad538` | Four-step FFT (ARM): block columns padded by one cache line, 8 columns a block instead of 16; four steps from 32768 points instead of 65536 |
+
+Same harness, 7 interleaved rounds of `22c84fc` (the code of the second
+round) and `ddad538` on each machine, with five modes added for these
+changes (`1f847fb`): `fft_240`, `fft_1024`, `fft_262144`,
+`resamp_160_147` and `ldpc_648_10it` (802.11 rate 1/2 on noise, so every
+call runs all 10 iterations). Raw data in
+[evidence/2026-12-15c](evidence/2026-12-15c). The A53 held 2016 MHz at
+36-39 °C.
+
+| mode | A53 | x86 |
+|---|---|---|
+| rational resampler 3/4, 3/2, 160/147 | **1.13×, 1.13×, 1.12×** | **1.44×, 1.46×, 1.42×** |
+| LDPC 802.11 N = 648, 10 iterations | 54.8 → 47.3 ns/item, **1.16×** [1.16–1.16] | 4.22 → 3.68, **1.15×** [1.12–1.18] |
+| FFT 1024 | no change (keeps decimation in time) | 0.653 → 0.604 ns/point, **1.08×** [1.04–1.10] |
+| FFT 65536 | 65.6 → 61.8, **1.06×** [1.03–1.17] | no change |
+| FFT 262144 | 96.4 → 79.9, **1.21×** [1.17–1.24] | no change |
+| every other mode | no change | no change |
+
+The 65536-point gain is smaller than a separate sweep found (71.2 → 63.5,
+six launches each, `fourstep-pad-sweep-a53.txt`): the old version's
+median came out lower in these rounds, the bimodal behaviour the second
+round describes. The harness figure is the one to quote.
+
+**Output.** On the A53 every mode's output is bit-identical between the two
+versions, the FFTs included: the padding moves where the block's columns
+sit, not what is computed. The resampler and LDPC outputs are identical on
+x86 too, and a further check streamed 15 ratios, 4 tap counts and random
+chunkings through the old and new resampler with identical bits and
+consumed/produced counts (x86 and A53, -O3). Only x86's 1024-point FFT
+changed, being a different algorithm: by up to 4.6e-7 of the output RMS;
+its error against a double transform is 1.08e-7 of the RMS (was 1.06e-7) on
+AVX2 and 1.16e-7 (was 1.13e-7) on SSE4.1.
+
+**Costs.** The forced-scalar build decodes LDPC 6-10% slower, as it now
+works the padding rows too (the scalar target is a fallback; every target
+this library ships on has vectors). The 16 x 64 split adds its codelets to
+each vector target's code.
+
+**Against FFTW** (`sigcpp-bench-ref fft`, two runs each, the worse ratio
+shown where they differ; raw lines in `fft-vs-fftw-*.txt`):
+
+| length | x86 vs MEASURE | A53 vs ESTIMATE |
+|---|---|---|
+| 240 | **0.91-0.96×** | **0.98×** |
+| 512 | 1.04-1.06× | 1.03-1.04× |
+| 1024 | 1.00-1.07× (was 0.95×) | **0.98×** |
+| 2016 | 1.42-1.51× | **0.97×** in one row, 1.36× in the other |
+| 65536 | 1.06-1.15× | 1.78× |
+
+Every other length in the run is ahead on both. On the A53 FFTW's MEASURE
+plans are slower than its ESTIMATE ones, so ESTIMATE is the bar there.
+2016's two rows differ because FFTW's own time there varies from run to run
+(39.0 and 54.1 µs in this run). Still behind: 240 on x86 by 4-9% and on the
+A53 by 2%, 1024 and 2016 on the A53 by 2-3%. For each of those the planner
+already takes the fastest route sigcpp has (on the A53, 1024: decimation in
+time 16.5 µs against 18.5 for both 16 x 64 and 32 x 32; 240: 12 x 20 at
+2.46 against 2.83 or more for 15 x 16, 16 x 15; on x86 240 no other split
+of nine tried was faster, 20 x 12 tied). Closing them needs faster kernels:
+on AVX2, a fifth of 240's row pass is register spills and moves inside the
+20-point codelet (25 stack moves and 21 register moves of 250 instructions a
+block).
+
+<details><summary>A53, 7 rounds</summary>
+
+| mode | 22c84fc ns/item | 22c84fc ns/item | ddad538 ns/item | spread ddad538 | 22c84fc->ddad538 | 22c84fc->ddad538 | rounds |
+|---|---|---|---|---|---|---|---|
+| agc | 41.042 | 41.042 | 41.015 | ±0.2% | 1.00x [1.00-1.00] (no change) | 1.00x [1.00-1.00] (no change) | 7 |
+| cconjmul_1k | 2.387 | 2.387 | 2.386 | ±2.6% | 1.00x [0.96-1.10] (no change) | 1.00x [0.96-1.10] (no change) | 7 |
+| cma_11 | 83.951 | 83.951 | 83.802 | ±0.4% | 1.00x [1.00-1.01] (no change) | 1.00x [1.00-1.01] (no change) | 7 |
+| cmagsq_1k | 1.616 | 1.616 | 1.616 | ±0.0% | 1.00x [1.00-1.00] (no change) | 1.00x [1.00-1.00] (no change) | 7 |
+| cmul_16k | 2.749 | 2.749 | 2.700 | ±5.6% | 1.02x [0.95-1.12] (no change) | 1.02x [0.95-1.12] (no change) | 7 |
+| cmul_1k | 2.406 | 2.406 | 2.362 | ±8.4% | 1.02x [0.92-1.12] (no change) | 1.02x [0.92-1.12] (no change) | 7 |
+| costas_qpsk | 77.067 | 77.067 | 77.072 | ±0.2% | 1.00x [1.00-1.00] (no change) | 1.00x [1.00-1.00] (no change) | 7 |
+| cscale_1k | 1.504 | 1.504 | 1.502 | ±0.8% | 1.00x [0.99-1.00] (no change) | 1.00x [0.99-1.00] (no change) | 7 |
+| dot_cc_1k | 2.013 | 2.013 | 2.010 | ±10.3% | 1.00x [0.91-1.01] (no change) | 1.00x [0.91-1.01] (no change) | 7 |
+| dot_cf_1k | 1.508 | 1.508 | 1.510 | ±0.2% | 1.00x [1.00-1.01] (no change) | 1.00x [1.00-1.01] (no change) | 7 |
+| dot_conj_1k | 2.009 | 2.009 | 2.021 | ±8.2% | 0.99x [0.92-1.07] (no change) | 0.99x [0.92-1.07] (no change) | 7 |
+| fft_1024 | 16.331 | 16.331 | 16.409 | ±8.4% | 1.00x [0.91-1.04] (no change) | 1.00x [0.91-1.04] (no change) | 7 |
+| fft_240 | 10.578 | 10.578 | 10.599 | ±1.5% | 1.00x [0.98-1.06] (no change) | 1.00x [0.98-1.06] (no change) | 7 |
+| fft_262144 | 96.398 | 96.398 | 79.900 | ±0.7% | 1.21x [1.17-1.24] | 1.21x [1.17-1.24] | 7 |
+| fft_4096 | 22.314 | 22.314 | 22.559 | ±10.7% | 0.99x [0.87-1.04] (no change) | 0.99x [0.87-1.04] (no change) | 7 |
+| fft_65536 | 65.581 | 65.581 | 61.803 | ±2.9% | 1.06x [1.03-1.17] | 1.06x [1.03-1.17] | 7 |
+| fm_modulate | 9.187 | 9.187 | 9.182 | ±1.7% | 1.00x [0.98-1.00] (no change) | 1.00x [0.98-1.00] (no change) | 7 |
+| gardner | 37.593 | 37.593 | 37.582 | ±0.0% | 1.00x [1.00-1.00] (no change) | 1.00x [1.00-1.00] (no change) | 7 |
+| iir_sos6 | 24.477 | 24.477 | 24.474 | ±0.2% | 1.00x [1.00-1.00] (no change) | 1.00x [1.00-1.00] (no change) | 7 |
+| ldpc_648_10it | 54.848 | 54.848 | 47.263 | ±0.1% | 1.16x [1.16-1.16] | 1.16x [1.16-1.16] | 7 |
+| qam16_hard | 11.397 | 11.397 | 11.395 | ±0.1% | 1.00x [1.00-1.00] (no change) | 1.00x [1.00-1.00] (no change) | 7 |
+| qam16_llr8 | 17.617 | 17.617 | 17.622 | ±1.1% | 1.00x [0.99-1.00] (no change) | 1.00x [0.99-1.00] (no change) | 7 |
+| qam64_hard | 11.498 | 11.498 | 11.481 | ±0.2% | 1.00x [1.00-1.00] (no change) | 1.00x [1.00-1.00] (no change) | 7 |
+| qam64_llr8 | 35.159 | 35.159 | 35.160 | ±0.1% | 1.00x [1.00-1.00] (no change) | 1.00x [1.00-1.00] (no change) | 7 |
+| resamp_160_147 | 47.239 | 47.239 | 42.071 | ±4.8% | 1.12x [1.06-1.13] | 1.12x [1.06-1.13] | 7 |
+| resamp_3_2 | 60.696 | 60.696 | 53.544 | ±0.2% | 1.13x [1.13-1.14] | 1.13x [1.13-1.14] | 7 |
+| resamp_3_4 | 30.408 | 30.408 | 26.827 | ±0.1% | 1.13x [1.13-1.13] | 1.13x [1.13-1.13] | 7 |
+| resamp_arb_x1p5 | 95.726 | 95.726 | 95.954 | ±0.4% | 1.00x [0.99-1.01] (no change) | 1.00x [0.99-1.01] (no change) | 7 |
+| window_1k | 1.709 | 1.709 | 1.706 | ±3.4% | 1.00x [0.95-1.09] (no change) | 1.00x [0.95-1.09] (no change) | 7 |
+| zc63_correlate | 63.083 | 63.083 | 63.134 | ±1.7% | 1.00x [0.98-1.00] (no change) | 1.00x [0.98-1.00] (no change) | 7 |
+
+</details>
+
+<details><summary>x86, 7 rounds</summary>
+
+| mode | 22c84fc ns/item | 22c84fc ns/item | ddad538 ns/item | spread ddad538 | 22c84fc->ddad538 | 22c84fc->ddad538 | rounds |
+|---|---|---|---|---|---|---|---|
+| agc | 7.202 | 7.202 | 7.170 | ±2.1% | 1.00x [0.98-1.03] (no change) | 1.00x [0.98-1.03] (no change) | 7 |
+| cconjmul_1k | 0.141 | 0.141 | 0.141 | ±1.9% | 1.00x [0.97-1.02] (no change) | 1.00x [0.97-1.02] (no change) | 7 |
+| cma_11 | 14.900 | 14.900 | 15.007 | ±2.9% | 0.99x [0.96-1.01] (no change) | 0.99x [0.96-1.01] (no change) | 7 |
+| cmagsq_1k | 0.099 | 0.099 | 0.099 | ±1.1% | 0.99x [0.98-1.02] (no change) | 0.99x [0.98-1.02] (no change) | 7 |
+| cmul_16k | 0.187 | 0.187 | 0.187 | ±1.4% | 1.00x [0.98-1.02] (no change) | 1.00x [0.98-1.02] (no change) | 7 |
+| cmul_1k | 0.150 | 0.150 | 0.150 | ±6.3% | 1.00x [0.92-1.02] (no change) | 1.00x [0.92-1.02] (no change) | 7 |
+| costas_qpsk | 23.951 | 23.951 | 24.062 | ±0.8% | 1.00x [0.99-1.01] (no change) | 1.00x [0.99-1.01] (no change) | 7 |
+| cscale_1k | 0.071 | 0.071 | 0.070 | ±0.9% | 1.01x [0.99-1.02] (no change) | 1.01x [0.99-1.02] (no change) | 7 |
+| dot_cc_1k | 0.148 | 0.148 | 0.148 | ±1.1% | 1.00x [0.98-1.02] (no change) | 1.00x [0.98-1.02] (no change) | 7 |
+| dot_cf_1k | 0.116 | 0.116 | 0.116 | ±1.2% | 1.00x [0.98-1.02] (no change) | 1.00x [0.98-1.02] (no change) | 7 |
+| dot_conj_1k | 0.153 | 0.153 | 0.153 | ±2.8% | 1.00x [0.96-1.02] (no change) | 1.00x [0.96-1.02] (no change) | 7 |
+| fft_1024 | 0.653 | 0.653 | 0.604 | ±2.4% | 1.08x [1.04-1.10] | 1.08x [1.04-1.10] | 7 |
+| fft_240 | 0.594 | 0.594 | 0.595 | ±7.1% | 1.00x [0.93-1.03] (no change) | 1.00x [0.93-1.03] (no change) | 7 |
+| fft_262144 | 1.828 | 1.828 | 1.854 | ±2.3% | 0.99x [0.96-1.07] (no change) | 0.99x [0.96-1.07] (no change) | 7 |
+| fft_4096 | 0.775 | 0.775 | 0.782 | ±2.4% | 0.99x [0.96-1.13] (no change) | 0.99x [0.96-1.13] (no change) | 7 |
+| fft_65536 | 1.435 | 1.435 | 1.429 | ±1.5% | 1.00x [0.98-1.01] (no change) | 1.00x [0.98-1.01] (no change) | 7 |
+| fm_modulate | 1.283 | 1.283 | 1.288 | ±1.9% | 1.00x [0.98-1.03] (no change) | 1.00x [0.98-1.03] (no change) | 7 |
+| gardner | 17.219 | 17.219 | 17.366 | ±1.1% | 0.99x [0.98-1.01] (no change) | 0.99x [0.98-1.01] (no change) | 7 |
+| iir_sos6 | 5.105 | 5.105 | 5.104 | ±0.5% | 1.00x [0.99-1.01] (no change) | 1.00x [0.99-1.01] (no change) | 7 |
+| ldpc_648_10it | 4.220 | 4.220 | 3.683 | ±1.3% | 1.15x [1.12-1.18] | 1.15x [1.12-1.18] | 7 |
+| qam16_hard | 0.838 | 0.838 | 0.825 | ±2.9% | 1.02x [0.97-1.04] (no change) | 1.02x [0.97-1.04] (no change) | 7 |
+| qam16_llr8 | 4.061 | 4.061 | 4.078 | ±1.7% | 1.00x [0.98-1.03] (no change) | 1.00x [0.98-1.03] (no change) | 7 |
+| qam64_hard | 0.842 | 0.842 | 0.833 | ±2.1% | 1.01x [0.97-1.03] (no change) | 1.01x [0.97-1.03] (no change) | 7 |
+| qam64_llr8 | 4.939 | 4.939 | 4.946 | ±1.1% | 1.00x [0.98-1.02] (no change) | 1.00x [0.98-1.02] (no change) | 7 |
+| resamp_160_147 | 3.749 | 3.749 | 2.638 | ±1.4% | 1.42x [1.40-1.48] | 1.42x [1.40-1.48] | 7 |
+| resamp_3_2 | 5.087 | 5.087 | 3.490 | ±0.9% | 1.46x [1.43-1.50] | 1.46x [1.43-1.50] | 7 |
+| resamp_3_4 | 2.524 | 2.524 | 1.747 | ±1.5% | 1.44x [1.42-1.50] | 1.44x [1.42-1.50] | 7 |
+| resamp_arb_x1p5 | 9.778 | 9.778 | 9.772 | ±1.5% | 1.00x [0.98-1.02] (no change) | 1.00x [0.98-1.02] (no change) | 7 |
+| window_1k | 0.088 | 0.088 | 0.087 | ±1.6% | 1.01x [0.98-1.02] (no change) | 1.01x [0.98-1.02] (no change) | 7 |
+| zc63_correlate | 4.104 | 4.104 | 4.102 | ±0.8% | 1.00x [0.99-1.03] (no change) | 1.00x [0.99-1.03] (no change) | 7 |
+
+</details>
+
 ## Method
 
 - **One harness, three libraries.** `tools/evidence/evidence.cpp` is compiled
@@ -372,12 +516,12 @@ Ranked by what the counters point to and what a fix would plausibly buy:
    taps: the evaluation and the tap update are scalar. Each sample's update
    depends on the previous one, but within a sample all 11 taps are
    independent, so both loops vectorize across taps. Plausible: 1.5–2.5×.
-3. **x86 rational resampler scheduler.** The AVX2 kernel alone takes 1.8 ns an
+3. **Done in the third round** (x86 1.42-1.46×, A53 1.12-1.13×). **x86 rational resampler scheduler.** The AVX2 kernel alone takes 1.8 ns an
    output (`al` probe), the whole resampler 3.35 ns: the per-output scheduling
    (where each window starts, which arm) is about 45% and is a serial chain.
    For a rational ratio the schedule repeats every `interp` outputs and can be
    generated from a table. Plausible: 1.3–1.5× at 16 taps.
-4. **x86 FFT at 1024 and 240.** `sigcpp-tune-headroom` finds the planner
+4. **1024 done in the third round** (1.08×, now level with or ahead of FFTW); 240 still open, see there. **x86 FFT at 1024 and 240.** `sigcpp-tune-headroom` finds the planner
    already picks the fastest route the library has at these lengths (gap
    1.00×), so beating FFTW there needs a new kernel, not a planner change.
    About 6%.
@@ -394,7 +538,7 @@ Ranked by what the counters point to and what a fix would plausibly buy:
 7. **64-QAM soft demod (both).** Now compute-bound at IPC 1.00 and 71
    instructions a symbol. Going lower means a closed form for Gray-coded PAM,
    which no longer reproduces the current LLRs bit for bit.
-8. **LDPC (A53, from a profile of the decoder):** 61% in the layer kernel,
+8. **Partly done in the third round** (the scalar tail: A53 1.16×, x86 1.15×; the copies, tried inline, did not get faster). **LDPC (A53, from a profile of the decoder):** 61% in the layer kernel,
    whose 802.11 lift of 27 leaves 3 of every 27 rows to a scalar tail, and 12%
    in the copies that rotate the layer. Padding rows to a multiple of 4 and
    rotating by index rather than copying would recover part of that. Plausible:
