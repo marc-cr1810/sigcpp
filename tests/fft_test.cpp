@@ -940,7 +940,11 @@ TEST_CASE("A misaligned output gives the aligned output's bits, staged or not", 
   using cf = std::complex<float>;
   // Lengths below and above the staging threshold, power of two and mixed
   // radix; offsets of one and two complex values from a 64-byte boundary.
-  for (const std::size_t n : {std::size_t{256}, std::size_t{512}, std::size_t{4096}, std::size_t{9600}, std::size_t{32768}})
+  // All decimation in time on every target: from 32768 points ARM plans run
+  // four steps, which given only scratch_size() fall back to decimation in
+  // time and its rounding ("Long power-of-two plans agree across scratch
+  // sizes" holds them to that).
+  for (const std::size_t n : {std::size_t{256}, std::size_t{512}, std::size_t{4096}, std::size_t{9600}, std::size_t{16384}})
   {
     sig::fft_plan_t<float> plan(n);
     REQUIRE(plan.valid());
@@ -1004,7 +1008,7 @@ TEST_CASE("A misaligned output gives the aligned output's bits, staged or not", 
 TEST_CASE("Long power-of-two plans agree across scratch sizes and in place", "[fft][plan][fourstep]")
 {
   using cf = std::complex<float>;
-  for (const std::size_t n : {std::size_t{65536}, std::size_t{131072}})
+  for (const std::size_t n : {std::size_t{32768}, std::size_t{65536}, std::size_t{131072}})
   {
     INFO("n=" << n);
     sig::fft_plan_t<float> plan(n);

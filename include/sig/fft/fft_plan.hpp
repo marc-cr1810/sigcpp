@@ -367,14 +367,23 @@ private:
   // Shortest power of two the planner runs in four steps (float), or 0 for
   // never. See init_fourstep for what was measured.
 #if defined(__aarch64__) || defined(_M_ARM64)
-  static constexpr std::size_t FOURSTEP_MIN_N = 65536;
+  static constexpr std::size_t FOURSTEP_MIN_N = 32768;
 #else
   static constexpr std::size_t FOURSTEP_MIN_N = 0;
 #endif
-  // Columns (and rows) a four-step pass takes at a time, and the split of a
-  // twiddle exponent into a high and a low part of FOURSTEP_LOW values.
-  static constexpr std::size_t FOURSTEP_K = 16;
+  // Columns (and rows) a four-step pass takes at a time, the split of a
+  // twiddle exponent into a high and a low part of FOURSTEP_LOW values, and
+  // the padding between the block's columns. Unpadded, the block's columns
+  // lay a power of two apart (2 KB at 65536 points) in the same few cache
+  // sets, and gathering into them and scattering out of them evicted each
+  // other. Padded by 8 values (one 64-byte line), on a Cortex-A53 at 2 GHz,
+  // median of 6 launches: 65536 points 71.2 to 63.5 ns a point, 262144 88.8
+  // to 72.6, 1M 119.4 to 91.5. With the padding, 8 columns at a time came out
+  // level with or ahead of 16 (16: 65.1, 76.3, 93.7), and the block fits the
+  // A53's 32 KB L1 where 16 columns filled it.
+  static constexpr std::size_t FOURSTEP_K = 8;
   static constexpr std::size_t FOURSTEP_LOW = 16;
+  static constexpr std::size_t FOURSTEP_PAD = 8;
 
   // Shortest DIT length that stages a misaligned `out` (see init_dit), and the
   // extra elements that let the staging copy start on a 64-byte boundary
@@ -574,9 +583,12 @@ private:
   // complex multiply more a point. What it costs in accuracy is one
   // rounding: against the DIT path the output differs by 1.7e-7 of its RMS.
   //
-  // It runs only where it measured faster: on x86 the DIT transform's data
+  // On the A53 from 32768 points, where three launches each timed it at
+  // 1.76-1.81 ms against 1.86-2.22 for DIT; at 16384 the two were level
+  // (0.51-0.53 against 0.50-0.58). It runs only where it measured faster:
+  // on x86 the DIT transform's data
   // stays in L2 at these lengths and four steps were 2.1x slower at 65536
-  // and 3.1x at 262144 (AVX2).
+  // and 3.1x at 262144 (AVX2), and still 2.0x with the padded block.
   auto init_fourstep(std::size_t n1, std::size_t n2) noexcept -> result_t<void>
   {
     const std::size_t n = n1 * n2;
@@ -644,7 +656,7 @@ private:
   [[nodiscard]] auto fourstep_scratch() const noexcept -> std::size_t
   {
     const std::size_t sub = std::max(m_sub_fft->staged_scratch_size(), m_sub_fft2 ? m_sub_fft2->staged_scratch_size() : 0);
-    return m_n + FOURSTEP_K * m_tp_n2 + std::max(sub, m_tp_n2);
+    return m_n + FOURSTEP_K * (m_tp_n2 + FOURSTEP_PAD) + std::max(sub, m_tp_n2);
   }
 
   auto init_stockham_235(std::size_t n) noexcept -> result_t<void>
@@ -1055,8 +1067,10 @@ private:
     const std::size_t high = n1 / LOW;
     std::complex<T>* tmp = scratch;
     std::complex<T>* blk = tmp + m_n;
-    std::complex<T>* sub = blk + K * n2;
-    const std::size_t sub_len = fourstep_scratch() - m_n - K * n2;
+    std::complex<T>* sub = blk + K * (n2 + FOURSTEP_PAD);
+    const std::size_t sub_len = fourstep_scratch() - m_n - K * (n2 + FOURSTEP_PAD);
+    const std::size_t ld1 = n1 + FOURSTEP_PAD;
+    const std::size_t ld2 = n2 + FOURSTEP_PAD;
     const fft_plan_t<T>& p1 = *m_sub_fft;
     const fft_plan_t<T>& p2 = m_sub_fft2 ? *m_sub_fft2 : *m_sub_fft;
     const std::complex<T>* hi_tw = m_twiddles.data();
@@ -1070,12 +1084,12 @@ private:
         const std::complex<T>* row = in + c0 + n2 * r;
         for (std::size_t j = 0; j < K; ++j)
         {
-          blk[j * n1 + r] = row[j];
+          blk[j * ld1 + r] = row[j];
         }
       }
       for (std::size_t j = 0; j < K; ++j)
       {
-        std::complex<T>* col = blk + j * n1;
+        std::complex<T>* col = blk + j * ld1;
         (void)p1.execute({col, n1}, {col, n1}, {sub, sub_len}, is_inverse, fft_norm_e::none);
         // col[a LOW + b] *= w_N^(c a LOW) w_N^(c b), conjugated for the
         // inverse, in real arithmetic (std::complex's operator* keeps a
@@ -1106,7 +1120,7 @@ private:
         std::complex<T>* row = tmp + k1 * n2 + c0;
         for (std::size_t j = 0; j < K; ++j)
         {
-          row[j] = blk[j * n1 + k1];
+          row[j] = blk[j * ld1 + k1];
         }
       }
     }
@@ -1115,14 +1129,14 @@ private:
     {
       for (std::size_t j = 0; j < K; ++j)
       {
-        (void)p2.execute({tmp + (k0 + j) * n2, n2}, {blk + j * n2, n2}, {sub, sub_len}, is_inverse, fft_norm_e::none);
+        (void)p2.execute({tmp + (k0 + j) * n2, n2}, {blk + j * ld2, n2}, {sub, sub_len}, is_inverse, fft_norm_e::none);
       }
       for (std::size_t k2 = 0; k2 < n2; ++k2)
       {
         std::complex<T>* dst = out + k0 + n1 * k2;
         for (std::size_t j = 0; j < K; ++j)
         {
-          dst[j] = blk[j * n2 + k2];
+          dst[j] = blk[j * ld2 + k2];
         }
       }
     }

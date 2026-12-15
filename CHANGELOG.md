@@ -350,12 +350,14 @@ is a compile error at the old call site, not a silent change of meaning.
   whole number of periods at a time. Before, working the schedule out output
   by output was 38-45% of the time on x86. Output is bit for bit the same.
   x86, 16 taps: 3/2 1.42x, 2/3 1.32x, 160/147 1.30x; Cortex-A53 1.12-1.14x.
-- Long power-of-two FFTs on ARM (float, from 65536 points) run in four
-  steps: column transforms a block of 16 columns at a time, the twiddles,
+- Long power-of-two FFTs on ARM (float, from 32768 points) run in four
+  steps: column transforms a block of 8 columns at a time, the twiddles,
   then row transforms, so the data passes through memory twice instead of
-  once per radix stage. Cortex-A53: 65536 points from 102-104 or 118-122 ns
-  a point (which of the two depended on the process) to 63-70, 1.6-2x from 64K to
-  512K points and 1.45x at 1M. The output differs from the DIT path's by
+  once per radix stage. The block's columns are padded by a cache line, so
+  that columns a power of two apart do not evict each other. Cortex-A53:
+  65536 points from 102-104 or 118-122 ns a point (which of the two depended
+  on the process) to 62-66, 262144 from 171 to 71-77, 1M from 166-175 to
+  87-92. The output differs from the DIT path's by
   rounding; against a double transform its error is 1.50e-7 of the RMS,
   was 1.42e-7. The faster path needs
   `staged_scratch_size()` of scratch; a shared `const` plan given only
