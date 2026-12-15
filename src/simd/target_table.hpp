@@ -61,8 +61,12 @@ inline constexpr std::size_t TWOPASS_MAX_M = 23;
 // where 16 x 32 takes 5.6; on SSE4.1 16 x 32 is 7% faster in float, and on
 // AVX2 level in float and 2% behind in double. 240 points is 12 x 20, not
 // 15 x 16: 12% faster on the A53 (2.73 to 2.40 us), 3-4% on SSE4.1 and AVX2
-// in float and 10% in double.
-inline constexpr std::array<std::array<std::size_t, 2>, 18> TWOPASS_FIXED = {{
+// in float and 10% in double. 1280 points is 20 x 64, against decimation in
+// time: on AVX2 1.05x faster in float and 1.33x in double, on SSE4.1 1.17x and
+// 1.14x (sigcpp-tune-headroom); on a Cortex-A53 it lost, so NEON skips it.
+// 2048 = 32 x 64 was tried and lost to decimation in time on AVX2 and SSE4.1
+// (by 4-14%), so it is not here.
+inline constexpr std::array<std::array<std::size_t, 2>, 19> TWOPASS_FIXED = {{
     {8, 8},
     {8, 9},
     {8, 10},
@@ -81,6 +85,7 @@ inline constexpr std::array<std::array<std::size_t, 2>, 18> TWOPASS_FIXED = {{
     {12, 64},
     {16, 32},
     {16, 64},
+    {20, 64},
 }};
 
 // The longest codelet any split has: the fixed ones go past TWOPASS_MAX_M.

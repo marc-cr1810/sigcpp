@@ -386,6 +386,31 @@ is a compile error at the old call site, not a silent change of meaning.
   16 input streams 16 KB apart collide in the L1 cache; in float it is 1.10x
   faster. Output differs by rounding: against a double transform, 1024
   points has 1.12e-7 of the RMS, was 1.09e-7.
+- On ARM, long FFTs of any length the decimation-in-time or Stockham path
+  takes now run in four steps, in float and double, once the array outgrows
+  the cache: from 128 KB for Stockham lengths, 384 KB (float) or 256 KB
+  (double; powers of two from 64 KB) for decimation-in-time ones. Before,
+  only float powers of two from 32768 did, and lengths built from 3s and 5s
+  streamed the whole array through memory once per radix stage. The split
+  keeps both sides lengths the Stockham stages cover, prefers sides
+  divisible by 4, and runs the column transforms out of place. Cortex-A53,
+  every length from 16384 to 1M in a 286-length sweep against FFTW's
+  ESTIMATE plans: in double the median went from 0.91x FFTW to 1.89x and the
+  lengths more than 3% behind from 52 of 73 to 1 (65521, a prime); in float
+  from 1.06x to 1.62x, 17 behind to 4. sigcpp itself, double: 13122 2.0x
+  faster, 54675 2.8x, 1M 3.0x; float: 109350 2.3x, 297675 2.4x. Bluestein
+  lengths gain through their convolution. Outputs differ by rounding. With
+  less than `staged_scratch_size()` of caller scratch a plan runs the
+  decimation-in-time or Stockham tables it also builds, so `scratch_size()`
+  is unchanged. x86 keeps its whole-array passes: its 2 MB L2 holds them, and
+  there four steps won only past 900000 points in double, and then only with
+  some splits. The data are in `docs/evidence/2026-12-15e/`, from the new
+  `sigcpp-fft-vs-fftw` tool (built with the reference bench when double
+  FFTW is found).
+- 1280 points is a fixed two-pass split, 20 x 64: on x86 1.45x faster in
+  float and 1.14x in double than decimation in time (AVX2), on SSE4.1 1.17x
+  and 1.14x. A Cortex-A53 runs it 14% (float) and 37% (double) slower, so
+  ARM keeps decimation in time there.
 - A faster CMA equalizer for float, up to 32 taps on ARM and at any length
   elsewhere. Each output is computed from weights one update old plus a
   correction from the input alone, so the weight update no longer sits

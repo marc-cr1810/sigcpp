@@ -9,6 +9,7 @@
 #include <random>
 #include <thread>
 #include <vector>
+#include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
@@ -1051,6 +1052,103 @@ TEST_CASE("Long power-of-two plans agree across scratch sizes and in place", "[f
                        : plan.forward(io.span(), io.span(), sig::fft_norm_e::none)));
       // The DIT path takes a different first pass in place, so to rounding.
       CHECK(rel_rms_error(io.data(), ref) < 2e-6);
+    }
+  }
+}
+
+// The planner takes four steps for long mixed-radix lengths, float and
+// double, only where the target's cache calls for it (on ARM, from about
+// 100 KB; not on x86). This builds the route on every
+// target, through the same probe tools/tune_headroom.cpp uses.
+namespace sig::detail
+{
+template <class T>
+struct fft_plan_probe<fft_plan_t<T>>
+{
+  static auto split(std::size_t n) -> std::size_t
+  {
+    return fft_plan_t<T>::fourstep_split(n);
+  }
+  static auto force_fourstep(fft_plan_t<T>& p, std::size_t n1, std::size_t n2) -> bool
+  {
+    if (!p.configure(n1 * n2))
+    {
+      return false;
+    }
+    p.m_valid = false;
+    p.m_small = false;
+    p.m_small_kernel = nullptr;
+    p.m_scratch_needed = 0;
+    p.m_stage_len = 0;
+    return p.init_fourstep(n1, n2).has_value() && p.m_mode == fft_plan_t<T>::mode_e::fourstep;
+  }
+};
+} // namespace sig::detail
+
+TEMPLATE_TEST_CASE("Four-step plans of any split match an independent reference", "[fft][plan][fourstep]", float, double)
+{
+  using T = TestType;
+  using cx = std::complex<T>;
+  using probe = sig::detail::fft_plan_probe<sig::fft_plan_t<T>>;
+  const double tol = std::is_same_v<T, float> ? 2e-6 : 1e-14;
+  // Splits the planner takes (n1 = 0) and fixed ones whose sides K = 8 does
+  // not divide, so the last block of each pass is short. Fallbacks: DIT for
+  // the multiples of four, Stockham for the rest.
+  struct case_t
+  {
+    std::size_t n;
+    std::size_t n1;
+  };
+  for (const case_t c : {case_t{13122, 0}, case_t{18750, 0}, case_t{9375, 0}, case_t{42525, 0}, case_t{61440, 0},
+                         case_t{12288, 0}, case_t{4096, 0}, case_t{3 * 5 * 7 * 11 * 13, 0}, case_t{6075, 45},
+                         case_t{6075, 135}, case_t{2310, 21}, case_t{4100, 41}})
+  {
+    const std::size_t n1 = c.n1 != 0 ? c.n1 : probe::split(c.n);
+    INFO("n=" << c.n << " n1=" << n1);
+    REQUIRE(n1 != 0);
+    sig::fft_plan_t<T> plan;
+    REQUIRE(probe::force_fourstep(plan, n1, c.n / n1));
+    REQUIRE(plan.valid());
+
+    std::mt19937 rng(static_cast<unsigned>(c.n));
+    std::uniform_real_distribution<double> dist(-1.0, 1.0);
+    std::vector<std::complex<double>> src(c.n);
+    for (auto& x : src)
+    {
+      x = {dist(rng), dist(rng)};
+    }
+    sig::aligned_buffer_t<cx> in(c.n);
+    for (std::size_t i = 0; i < c.n; ++i)
+    {
+      in[i] = {static_cast<T>(src[i].real()), static_cast<T>(src[i].imag())};
+    }
+    for (const bool inverse : {false, true})
+    {
+      INFO("inverse=" << inverse);
+      const auto ref = ref_dft_any(src, inverse);
+      const auto run = [&](std::span<const cx> x, std::span<cx> y, std::span<cx> scr) {
+        return inverse ? plan.inverse(x, y, scr, sig::fft_norm_e::none) : plan.forward(x, y, scr, sig::fft_norm_e::none);
+      };
+      sig::aligned_buffer_t<cx> own(c.n);
+      REQUIRE((inverse ? plan.inverse(in.span(), own.span(), sig::fft_norm_e::none)
+                       : plan.forward(in.span(), own.span(), sig::fft_norm_e::none)));
+      CHECK(rel_rms_error(own.data(), ref) < tol);
+
+      // Caller scratch: the staged size runs four steps, bit for bit; the
+      // minimum runs the fallback route.
+      sig::aligned_buffer_t<cx> scr(plan.staged_scratch_size() + 1);
+      sig::aligned_buffer_t<cx> got(c.n);
+      REQUIRE(run(in.span(), got.span(), scr.span().first(plan.staged_scratch_size())));
+      CHECK(std::memcmp(got.data(), own.data(), c.n * sizeof(cx)) == 0);
+      REQUIRE(run(in.span(), got.span(), scr.span().first(plan.scratch_size())));
+      CHECK(rel_rms_error(got.data(), ref) < tol);
+
+      // In place.
+      sig::aligned_buffer_t<cx> io(c.n);
+      std::copy_n(in.data(), c.n, io.data());
+      REQUIRE((inverse ? plan.inverse(io.span(), io.span(), sig::fft_norm_e::none)
+                       : plan.forward(io.span(), io.span(), sig::fft_norm_e::none)));
+      CHECK(std::memcmp(io.data(), own.data(), c.n * sizeof(cx)) == 0);
     }
   }
 }

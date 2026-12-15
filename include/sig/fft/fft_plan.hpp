@@ -48,7 +48,7 @@ struct fft_plan_probe;
 //
 // Execution strategies, selected at construction (the first two for float and
 // double only):
-// 0. Two passes of codelets (N = N1 * N2 up to 1024 with both from 4 to 19 or
+// 0. Two passes of codelets (N = N1 * N2 up to 1280 with both from 4 to 19 or
 //    23, or one of the fixed splits, simd::detail::TWOPASS_FIXED): an
 //    N1-point codelet down each column with the twiddles, then an N2-point
 //    codelet along each row, every value in a register from load to store
@@ -64,11 +64,14 @@ struct fft_plan_probe;
 //    elements, so even a `const fft_plan_t<T>` runs concurrently across
 //    threads with no external workspace; other lengths need N, and only use
 //    it in place.
-// 1b. Four steps (float, powers of two from FOURSTEP_MIN_N, ARM only): N =
-//    N1 * N2, N1-point transforms down the columns a block of columns at a
-//    time, the twiddles, then N2-point transforms along the rows, each pass
-//    one read and one write of the data instead of one per radix stage. Needs
-//    staged_scratch_size(); with less, a power of two runs its DIT tables.
+// 1b. Four steps (float powers of two from FOURSTEP_MIN_N, and any length
+//    the DIT or Stockham path takes once simd::fft_prefers_fourstep says the
+//    array has outgrown the cache: on ARM only): N = N1 * N2, N1-point
+//    transforms down the columns a block of columns at a time, the twiddles,
+//    then N2-point transforms along the rows, each pass one read and one
+//    write of the data instead of one per radix stage. Needs
+//    staged_scratch_size(); with less, it runs the DIT or Stockham tables it
+//    also builds, and a power of two still needs no scratch.
 // 2. Remaining factorable lengths (odd, or twice odd, over the same primes,
 //    a prime above 13 only when the rest of N is at least 4), and those the
 //    target runs faster this way (simd::fft_prefers_stockham): auto-sorting
@@ -158,17 +161,25 @@ public:
       }
     }
 
-    if (detail::fft_dit::make_layout(n).first_radix != 0)
+    const bool dit_ok = detail::fft_dit::make_layout(n).first_radix != 0;
+    bool stockham = false;
+    if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>)
     {
-      bool stockham = false;
-      if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>)
+      stockham = dit_ok && stockham_covers(n) && simd::fft_prefers_stockham(n, T{});
+      // A long array runs faster in four steps once the passes over the
+      // whole of it spill the cache (simd::fft_prefers_fourstep).
+      if ((dit_ok || stockham_covers(n)) && simd::fft_prefers_fourstep(n, !dit_ok || stockham, T{}))
       {
-        stockham = stockham_covers(n) && simd::fft_prefers_stockham(n, T{});
+        if (const std::size_t n1 = fourstep_split(n); n1 != 0 && init_fourstep(n1, n / n1))
+        {
+          return {};
+        }
       }
-      if (!stockham)
-      {
-        return init_dit(n);
-      }
+    }
+
+    if (dit_ok && !stockham)
+    {
+      return init_dit(n);
     }
 
     if (stockham_covers(n))
@@ -362,7 +373,7 @@ private:
   static constexpr std::size_t DIRECT_PAD = 16;
 
   // Longest length the two-pass path takes (src/simd/fft_twopass_simd.hpp).
-  static constexpr std::size_t TWOPASS_MAX_N = 1024;
+  static constexpr std::size_t TWOPASS_MAX_N = 1280;
 
   // Shortest power of two the planner runs in four steps (float), or 0 for
   // never. See init_fourstep for what was measured.
@@ -589,19 +600,82 @@ private:
   // on x86 the DIT transform's data
   // stays in L2 at these lengths and four steps were 2.1x slower at 65536
   // and 3.1x at 262144 (AVX2), and still 2.0x with the padded block.
+  // The four-step split, n1 (the column transforms, run first) x n / n1, or
+  // 0 if there is none. Both sides must be lengths the Stockham stages cover,
+  // so that neither runs Bluestein, and within 4x of each other. Of those:
+  // most sides divisible by 4 (they take the faster decimation-in-time
+  // path), then nearest the square root, then the side divisible by 4 first,
+  // then the longer side first (8192: 128 x 64 2% ahead of 64 x 128).
+  // Measured on the Cortex-A53, against every split near the root: 17496 =
+  // 2^3 3^7 in double ran 216 x 81 1.56 ms, 108 x 162 1.65, 162 x 108 1.73
+  // (decimation in time 1.60); 123552 in float 396 x 312 9.98 ms against
+  // 352 x 351 11.30; 75000 200 x 375 6.08 against 300 x 250 6.38.
+  [[nodiscard]] static auto fourstep_split(std::size_t n) noexcept -> std::size_t
+  {
+    const double root = std::sqrt(static_cast<double>(n));
+    std::size_t best = 0;
+    int best_fours = -1;
+    double best_dist = 0.0;
+    bool best_first4 = false;
+    for (std::size_t n1 = 2; n1 <= n / 2; ++n1)
+    {
+      if (n % n1 != 0)
+      {
+        continue;
+      }
+      const std::size_t n2 = n / n1;
+      if (n1 > 4 * n2 || n2 > 4 * n1 || !stockham_covers(n1) || !stockham_covers(n2))
+      {
+        continue;
+      }
+      const int fours = static_cast<int>(n1 % 4 == 0) + static_cast<int>(n2 % 4 == 0);
+      const double dist = std::abs(std::log(static_cast<double>(n1) / root));
+      const bool first4 = n1 % 4 == 0;
+      const bool better = best == 0 || fours > best_fours ||
+                          (fours == best_fours && (dist < best_dist - 1e-9 ||
+                                                   (std::abs(dist - best_dist) <= 1e-9 && (first4 || !best_first4))));
+      if (better)
+      {
+        best = n1;
+        best_fours = fours;
+        best_dist = dist;
+        best_first4 = first4;
+      }
+    }
+    return best;
+  }
+
+  // Any split n = n1 n2 with both sides at least 2. Blocks of FOURSTEP_K
+  // columns, the last one shorter when K does not divide the side.
   auto init_fourstep(std::size_t n1, std::size_t n2) noexcept -> result_t<void>
   {
     const std::size_t n = n1 * n2;
-    if (n1 % FOURSTEP_LOW != 0 || n1 % FOURSTEP_K != 0 || n2 % FOURSTEP_K != 0)
+    if (n1 < 2 || n2 < 2)
     {
       return std::unexpected(error_e::invalid_size);
     }
-    // The DIT tables serve a caller that gives too little scratch, so that a
-    // power of two still needs none.
-    if (const auto r = init_dit(n); !r)
+    // The fallback route's tables serve a caller that gives too little
+    // scratch, so that a power of two still needs none: DIT where it applies,
+    // else Stockham.
+    if (detail::fft_dit::make_layout(n).first_radix != 0)
     {
-      return r;
+      if (const auto r = init_dit(n); !r)
+      {
+        return r;
+      }
     }
+    else if (stockham_covers(n))
+    {
+      if (const auto r = init_stockham_235(n); !r)
+      {
+        return r;
+      }
+    }
+    else
+    {
+      return std::unexpected(error_e::invalid_size);
+    }
+    m_fs_fallback = m_mode;
     m_valid = false;
     m_mode = mode_e::fourstep;
     m_tp_n1 = n1;
@@ -620,12 +694,12 @@ private:
         return std::unexpected(error_e::out_of_memory);
       }
     }
-    const std::size_t high = n1 / FOURSTEP_LOW;
-    if (!m_twiddles.resize(n2 * (high + FOURSTEP_LOW)))
+    const std::size_t high = (n1 + FOURSTEP_LOW - 1) / FOURSTEP_LOW;
+    if (!m_tw_fs.resize(n2 * (high + FOURSTEP_LOW)))
     {
       return std::unexpected(error_e::out_of_memory);
     }
-    std::complex<T>* hi_tw = m_twiddles.data();
+    std::complex<T>* hi_tw = m_tw_fs.data();
     std::complex<T>* lo_tw = hi_tw + n2 * high;
     const auto tw = [n](std::size_t e) noexcept {
       const auto sc = cx::sincos_double(-6.28318530717958647692 * static_cast<double>(e % n) / static_cast<double>(n));
@@ -656,7 +730,10 @@ private:
   [[nodiscard]] auto fourstep_scratch() const noexcept -> std::size_t
   {
     const std::size_t sub = std::max(m_sub_fft->staged_scratch_size(), m_sub_fft2 ? m_sub_fft2->staged_scratch_size() : 0);
-    return m_n + FOURSTEP_K * (m_tp_n2 + FOURSTEP_PAD) + std::max(sub, m_tp_n2);
+    const std::size_t side = std::max(m_tp_n1, m_tp_n2);
+    // tmp, the block, one column out of place (see exec_fourstep), and the
+    // sub-transforms' scratch.
+    return m_n + FOURSTEP_K * (side + FOURSTEP_PAD) + (m_tp_n1 + FOURSTEP_PAD) + std::max(sub, side);
   }
 
   auto init_stockham_235(std::size_t n) noexcept -> result_t<void>
@@ -965,6 +1042,10 @@ private:
       {
         exec_fourstep(in.data(), out.data(), scratch.data() + m_scratch_needed, is_inverse);
       }
+      else if (m_fs_fallback == mode_e::stockham_235)
+      {
+        exec_stockham(in, out.subspan(0, m_n), scratch, is_inverse);
+      }
       else
       {
         exec_dit(in, out.subspan(0, m_n), scratch, is_inverse);
@@ -1064,52 +1145,61 @@ private:
     constexpr std::size_t LOW = FOURSTEP_LOW;
     const std::size_t n1 = m_tp_n1;
     const std::size_t n2 = m_tp_n2;
-    const std::size_t high = n1 / LOW;
+    const std::size_t high = (n1 + LOW - 1) / LOW;
+    const std::size_t side = std::max(n1, n2);
     std::complex<T>* tmp = scratch;
     std::complex<T>* blk = tmp + m_n;
-    std::complex<T>* sub = blk + K * (n2 + FOURSTEP_PAD);
-    const std::size_t sub_len = fourstep_scratch() - m_n - K * (n2 + FOURSTEP_PAD);
+    std::complex<T>* colbuf = blk + K * (side + FOURSTEP_PAD);
+    std::complex<T>* sub = colbuf + (n1 + FOURSTEP_PAD);
+    const std::size_t sub_len = fourstep_scratch() - m_n - K * (side + FOURSTEP_PAD) - (n1 + FOURSTEP_PAD);
     const std::size_t ld1 = n1 + FOURSTEP_PAD;
     const std::size_t ld2 = n2 + FOURSTEP_PAD;
     const fft_plan_t<T>& p1 = *m_sub_fft;
     const fft_plan_t<T>& p2 = m_sub_fft2 ? *m_sub_fft2 : *m_sub_fft;
-    const std::complex<T>* hi_tw = m_twiddles.data();
+    const std::complex<T>* hi_tw = m_tw_fs.data();
     const std::complex<T>* lo_tw = hi_tw + n2 * high;
     const T sgn = is_inverse ? T{-1} : T{1};
 
     for (std::size_t c0 = 0; c0 < n2; c0 += K)
     {
+      const std::size_t kc = std::min(K, n2 - c0);
       for (std::size_t r = 0; r < n1; ++r)
       {
         const std::complex<T>* row = in + c0 + n2 * r;
-        for (std::size_t j = 0; j < K; ++j)
+        for (std::size_t j = 0; j < kc; ++j)
         {
           blk[j * ld1 + r] = row[j];
         }
       }
-      for (std::size_t j = 0; j < K; ++j)
+      for (std::size_t j = 0; j < kc; ++j)
       {
+        // Out of place into colbuf, and the twiddles on the way back: run in
+        // place, a length that is not a power of two copies its input aside
+        // first.
         std::complex<T>* col = blk + j * ld1;
-        (void)p1.execute({col, n1}, {col, n1}, {sub, sub_len}, is_inverse, fft_norm_e::none);
+        (void)p1.execute({col, n1}, {colbuf, n1}, {sub, sub_len}, is_inverse, fft_norm_e::none);
         // col[a LOW + b] *= w_N^(c a LOW) w_N^(c b), conjugated for the
         // inverse, in real arithmetic (std::complex's operator* keeps a
         // library call for NaN results).
         const std::complex<T>* ht = hi_tw + (c0 + j) * high;
         const std::complex<T>* lt = lo_tw + (c0 + j) * LOW;
+        const T* u = reinterpret_cast<const T*>(colbuf);
         T* v = reinterpret_cast<T*>(col);
         for (std::size_t a = 0; a < high; ++a)
         {
           const T ar = ht[a].real();
           const T ai = sgn * ht[a].imag();
-          for (std::size_t b = 0; b < LOW; ++b)
+          const std::size_t b_end = std::min(LOW, n1 - a * LOW);
+          for (std::size_t b = 0; b < b_end; ++b)
           {
             const T br = lt[b].real();
             const T bi = sgn * lt[b].imag();
             const T wr = ar * br - ai * bi;
             const T wi = ar * bi + ai * br;
+            const T* y = u + 2 * (a * LOW + b);
             T* x = v + 2 * (a * LOW + b);
-            const T xr = x[0];
-            const T xi = x[1];
+            const T xr = y[0];
+            const T xi = y[1];
             x[0] = xr * wr - xi * wi;
             x[1] = xr * wi + xi * wr;
           }
@@ -1118,7 +1208,7 @@ private:
       for (std::size_t k1 = 0; k1 < n1; ++k1)
       {
         std::complex<T>* row = tmp + k1 * n2 + c0;
-        for (std::size_t j = 0; j < K; ++j)
+        for (std::size_t j = 0; j < kc; ++j)
         {
           row[j] = blk[j * ld1 + k1];
         }
@@ -1127,14 +1217,15 @@ private:
 
     for (std::size_t k0 = 0; k0 < n1; k0 += K)
     {
-      for (std::size_t j = 0; j < K; ++j)
+      const std::size_t kc = std::min(K, n1 - k0);
+      for (std::size_t j = 0; j < kc; ++j)
       {
         (void)p2.execute({tmp + (k0 + j) * n2, n2}, {blk + j * ld2, n2}, {sub, sub_len}, is_inverse, fft_norm_e::none);
       }
       for (std::size_t k2 = 0; k2 < n2; ++k2)
       {
         std::complex<T>* dst = out + k0 + n1 * k2;
-        for (std::size_t j = 0; j < K; ++j)
+        for (std::size_t j = 0; j < kc; ++j)
         {
           dst[j] = blk[j * ld2 + k2];
         }
@@ -1562,8 +1653,11 @@ private:
   std::size_t m_bluestein_m = 0;
   std::unique_ptr<fft_plan_t<T>> m_sub_fft;
   // Four-step plan: the row transforms when N2 != N1 (m_sub_fft does the
-  // columns). Its twiddle tables are in m_twiddles.
+  // columns), its twiddle tables, and the route that runs when the caller
+  // gives too little scratch (whose tables init_fourstep also builds).
   std::unique_ptr<fft_plan_t<T>> m_sub_fft2;
+  aligned_buffer_t<std::complex<T>> m_tw_fs;
+  mode_e m_fs_fallback = mode_e::dit;
   aligned_buffer_t<std::complex<T>> m_chirp;
   aligned_buffer_t<std::complex<T>> m_chirp_fft;
 

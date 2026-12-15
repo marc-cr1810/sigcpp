@@ -143,14 +143,24 @@ struct fft_plan_probe<fft_plan_t<T>>
     {
       out.push_back({route_e::stockham});
     }
-    // Four steps: float, powers of two whose square-root split is a multiple
-    // of the block size, on any target (the planner takes it only on ARM).
-    if constexpr (std::is_same_v<T, float>)
+    // Four steps, from 4096 points: the splits n1 x n2 nearest the square
+    // root whose sides the Stockham stages cover, at most four of them.
+    if (n >= 4096)
     {
-      const std::size_t n1 = n >= 2 ? std::size_t{1} << (static_cast<unsigned>(std::bit_width(n) - 1) / 2) : 0;
-      if ((n & (n - 1)) == 0 && n1 >= plan_t::FOURSTEP_LOW && n1 % plan_t::FOURSTEP_K == 0)
+      std::vector<std::size_t> divs;
+      for (std::size_t d = 16; d * d <= n * 16 && d <= n / 16; ++d)
       {
-        out.push_back({route_e::fourstep, n1, n / n1});
+        if (n % d == 0 && plan_t::stockham_covers(d) && plan_t::stockham_covers(n / d))
+        {
+          divs.push_back(d);
+        }
+      }
+      const double root = std::sqrt(static_cast<double>(n));
+      std::sort(divs.begin(), divs.end(), [&](std::size_t x, std::size_t y)
+                { return std::abs(std::log(static_cast<double>(x) / root)) < std::abs(std::log(static_cast<double>(y) / root)); });
+      for (std::size_t i = 0; i < divs.size() && i < 4; ++i)
+      {
+        out.push_back({route_e::fourstep, divs[i], n / divs[i]});
       }
     }
     if (n >= 2)
@@ -189,11 +199,7 @@ struct fft_plan_probe<fft_plan_t<T>>
     case route_e::bluestein:
       return p.init_bluestein(n).has_value();
     case route_e::fourstep:
-      if constexpr (std::is_same_v<T, float>)
-      {
-        return p.init_fourstep(r.n1, r.n2).has_value();
-      }
-      return false;
+      return p.init_fourstep(r.n1, r.n2).has_value();
     default:
       return false;
     }
@@ -251,6 +257,16 @@ auto reference_dft(const std::vector<std::complex<T>>& in) -> std::vector<std::c
   {
     const double a = -2.0 * 3.14159265358979323846 * static_cast<double>(k) / static_cast<double>(n);
     w[k] = {std::cos(a), std::sin(a)};
+  }
+  // Past 4096 points the O(n^2) sum takes minutes on a slow core: a double
+  // transform, at ~1e-16, is as good a reference for a float or double route.
+  if (n > 4096)
+  {
+    std::vector<std::complex<double>> src(in.begin(), in.end());
+    std::vector<std::complex<double>> res(n);
+    fft_plan_t<double> ref_plan(n);
+    (void)ref_plan.forward(src, res, fft_norm_e::none);
+    return res;
   }
   std::vector<std::complex<double>> out(n);
   for (std::size_t k = 0; k < n; ++k)

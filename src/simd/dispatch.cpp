@@ -587,14 +587,16 @@ constexpr std::array<std::size_t, 7> TWOPASS_FLOAT_SKIP = {104, 140, 168, 196, 2
 // codelets of 512, 640 and 768 spill. The 11-, 13- and 14-point codelets and
 // odd squares of small primes lost too. Other splits held up: 384 = 12 x 32
 // ran 1.21x faster than decimation in time.
-// 1024 = 16 x 64 lost there too, by 31% (43.3 us against 33.0).
-constexpr std::array<std::size_t, 19> TWOPASS_NEON_DOUBLE_SKIP = {
-    25, 36, 44, 49, 63, 77, 81, 121, 143, 169, 196, 224, 225, 252, 324, 512, 640, 768, 1024};
+// 1024 = 16 x 64 lost there too, by 31% (43.3 us against 33.0), and 1280 =
+// 20 x 64 by 37% (59.0 us against 43.0, at 2 GHz).
+constexpr std::array<std::size_t, 20> TWOPASS_NEON_DOUBLE_SKIP = {
+    25, 36, 44, 49, 63, 77, 81, 121, 143, 169, 196, 224, 225, 252, 324, 512, 640, 768, 1024, 1280};
 
 // Float lengths whose split ran slower on a Cortex-A53 than decimation in
-// time: 1024 = 16 x 64, by 6% (17.5 us against 16.5), the 64-point codelet
-// spilling as it does for 8 x 64.
-constexpr std::array<std::size_t, 1> TWOPASS_NEON_FLOAT_SKIP = {1024};
+// time: 1024 = 16 x 64, by 6% (17.5 us against 16.5), and 1280 = 20 x 64 by
+// 14% (24.3 us against 21.4, at 2 GHz), the 64-point codelet spilling as it
+// does for 8 x 64.
+constexpr std::array<std::size_t, 2> TWOPASS_NEON_FLOAT_SKIP = {1024, 1280};
 
 template <std::size_t N>
 [[nodiscard]] constexpr auto listed(const std::array<std::size_t, N>& list, std::size_t n) noexcept -> bool
@@ -741,6 +743,50 @@ auto fft_prefers_stockham(std::size_t n, float) noexcept -> bool
 auto fft_prefers_stockham(std::size_t n, double) noexcept -> bool
 {
   return active_arch() == arch_e::neon64 && neon_prefers_stockham(n, 500);
+}
+
+// Bytes of array from which four steps beat the whole-array passes, measured
+// with tools/tune_headroom.cpp, every split near the square root tried.
+//
+// Cortex-A53 (32 KB L1, 512 KB L2 shared by four cores), 2.016 GHz, gain of
+// the best four-step split over the route the planner took:
+//   float,  DIT:      45360 (354 KB) 1.00, 61440 (480 KB) 1.48, 90720 1.58,
+//                     160000 1.89, 405000 1.56
+//   float,  Stockham: 9375 (73 KB) 1.00, 12250 (96 KB) 1.00, 13122 (103 KB)
+//                     0.96-1.09 over runs, 18750 1.40, 42525 1.85, 54675
+//                     2.21, 109350 2.32
+//   double, DIT:      10000 (156 KB) 1.00, 12288 (192 KB) 1.01, 16384 (256
+//                     KB) 1.27, 20000 1.39, 32000 1.59, 65536 1.73, 1M 3.0;
+//                     powers of two from 4096 (64 KB) 1.10, 8192 1.18
+//   double, Stockham: 6561 (103 KB) 1.00, 9375 (146 KB) 1.48, 12250 1.52,
+//                     13122 1.99, 54675 3.27
+// Intel Core Ultra 7 155H (2 MB L2 a P-core), AVX2: none in float to 1M;
+// in double none to 430080, and from 917504 (14 MB) only some splits win
+// (1M: 512 x 2048 1.25, but 1024 x 1024, the planner's split, 0.85), so x86
+// keeps its whole-array passes.
+auto fft_prefers_fourstep(std::size_t n, bool via_stockham, float) noexcept -> bool
+{
+  const std::size_t bytes = n * 8;
+  if (active_arch() == arch_e::neon64)
+  {
+    return bytes >= (via_stockham ? std::size_t{128} << 10 : std::size_t{384} << 10);
+  }
+  return false;
+}
+
+auto fft_prefers_fourstep(std::size_t n, bool via_stockham, double) noexcept -> bool
+{
+  const std::size_t bytes = n * 16;
+  if (active_arch() == arch_e::neon64)
+  {
+    if (via_stockham)
+    {
+      return bytes >= (std::size_t{128} << 10);
+    }
+    const bool pow2 = (n & (n - 1)) == 0;
+    return bytes >= (pow2 ? std::size_t{64} << 10 : std::size_t{256} << 10);
+  }
+  return false;
 }
 
 auto fft_twopass(

@@ -458,6 +458,92 @@ Every other length in the run is ahead on both machines. Still not ahead:
 
 </details>
 
+## Fifth round: the whole length range against FFTW, float and double (2026-12-15)
+
+The earlier rounds compared sigcpp to FFTW at a few dozen float lengths. This
+round swept 286 lengths from 2 to 1048576 in float and in double on both
+machines, with a new tool, `tools/fft_vs_fftw.cpp` (`sigcpp-fft-vs-fftw`):
+every 7-smooth length to 1024, 7-smooth lengths at least 6% apart above that
+with every power of two, and 36 primes and lengths with a factor from 11 to
+97. Each length is timed forward, out of place, as the best of five batches
+(about 20 ms each on x86, 40 ms on the A53), sigcpp and FFTW alternating batch
+by batch. On x86 the bar is the faster of FFTW's ESTIMATE and MEASURE plans,
+on the A53 its ESTIMATE plan (faster there than MEASURE, as before). The tool
+builds with the compiler's default flags, not `-march=native`, so sigcpp's
+header-only code gets what a user's build would.
+
+### What the first sweep found
+
+Lengths more than 3% behind FFTW, of 286:
+
+| | float | double |
+|---|---:|---:|
+| x86 (Core Ultra 7 155H, AVX2) | 8 | 76 |
+| Cortex-A53 | 33 | 122 |
+
+The worst were on the A53: long lengths built from 3s and 5s, at 0.44-0.6x
+FFTW (13122 = 2 x 3^8 in double 0.44x, 42525 0.45x, 54675 0.47x). Lengths not
+divisible by 4 ran the Stockham stages, one pass over the whole array per
+radix stage, and above the 512 KB L2 each pass went to memory.
+
+### What changed
+
+- On ARM, four steps for long lengths of any shape, in float and double
+  (they were float powers of two only). The thresholds and the split rule
+  come from `sigcpp-tune-headroom`, which times every route and the four
+  splits nearest the square root in one process; the comment above
+  `fft_prefers_fourstep` in `src/simd/dispatch.cpp` lists the measurements.
+- 1280 points as a 20 x 64 two-pass split on x86.
+
+### After
+
+The same sweep with the finished code, A53 in quiet mode both times:
+
+| | float behind | double behind |
+|---|---:|---:|
+| x86 | 8 -> 7 | 76 -> 67 |
+| Cortex-A53 | 33 -> 18 | 122 -> 80 |
+
+From 16384 points up (73 lengths), ratio of FFTW's time to sigcpp's:
+
+| | median before | median after | worst before | worst after | behind before | behind after |
+|---|---:|---:|---:|---:|---:|---:|
+| A53 float | 1.06 | 1.62 | 0.54 | 0.81 | 17 | 4 |
+| A53 double | 0.91 | 1.89 | 0.45 | 0.67 | 52 | 1 |
+| x86 float | 1.21 | 1.21 | 0.82 | 0.81 | 5 | 6 |
+| x86 double | 0.95 | 0.94 | 0.60 | 0.56 | 45 | 42 |
+
+On x86 nothing but 1280 changed route, so the x86 rows show how far one sweep
+moves from the next: up to 30% at single lengths between 450k and 720k points,
+where the time is memory traffic. Within a sweep FFTW and sigcpp alternate, so
+their ratio holds better than either time. A third x86 sweep was discarded: a
+QEMU run of the aarch64 tests had been left on the same core.
+
+The A53 also moved between runs at lengths whose route did not change (float
+65536 0.88x, 44352 0.87x, 8192 0.91x of the first run), so a difference under
+about 15% at one length is not resolved by one sweep. The route timings that
+set the thresholds were taken route against route in one process.
+
+### Still behind
+
+- **Double on the A53 below 16384 points** (79 lengths, mostly 0.7-0.95x;
+  32 points 0.71x, 300 0.69x, 6561 0.69x) and **the primes 97 and 101 in
+  double** (0.56-0.58x). These are the short and mid-length kernels, not
+  memory traffic: with two doubles a vector and the A53 issuing 128-bit
+  double operations at half rate, FFTW's generated codelets schedule better.
+- **Double on x86 against FFTW's MEASURE plans**: ahead of its ESTIMATE plans
+  at most lengths, but 3-21% behind MEASURE at 21 lengths from 200 to
+  4000 points, and 6-44% behind at most lengths from 100000 up. x86's four steps lost to its whole-array
+  passes, so the long lengths need a different approach (vectorized
+  transposes and twiddles, or buffered passes like FFTW's).
+- **Float**: 18 lengths on the A53 (200 0.80x, 28000 0.81x, 280 0.85x),
+  7 on x86 (860160 0.81x, 720 0.92x).
+
+The raw sweeps are in `docs/evidence/2026-12-15e/`: `{x86,a53}-{before,after}-{float,double}.csv`,
+columns n, sigcpp ns, FFTW ESTIMATE ns, FFTW MEASURE ns (0 when not run),
+FFTW's faster time over sigcpp's, and sigcpp's peak error against FFTW
+relative to the peak magnitude.
+
 ## Method
 
 - **One harness, three libraries.** `tools/evidence/evidence.cpp` is compiled

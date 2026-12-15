@@ -222,6 +222,12 @@ auto fft_direct(
 // decimation in time, where both can. The second argument picks the precision.
 [[nodiscard]] auto fft_prefers_stockham(std::size_t n, float) noexcept -> bool;
 [[nodiscard]] auto fft_prefers_stockham(std::size_t n, double) noexcept -> bool;
+// Whether a length the planner would run by DIT (`via_stockham` false) or
+// Stockham passes over the whole array runs faster in four steps on the active
+// target: rows and columns that fit in cache, one transpose each way. It pays
+// once the array outgrows the cache the passes stream through.
+[[nodiscard]] auto fft_prefers_fourstep(std::size_t n, bool via_stockham, float) noexcept -> bool;
+[[nodiscard]] auto fft_prefers_fourstep(std::size_t n, bool via_stockham, double) noexcept -> bool;
 
 // The same three, and fft_stockham_l1 below, in double precision.
 auto fft_dit(
