@@ -925,6 +925,112 @@ claimed. The scalar odd-radix Stockham stages (radix 3 to 13) also still
 call `__muldc3` in double. These are FFT-core work, for every user of
 `rfft_plan_t<double>`, and are left for their own round.
 
+## Ninth round: the FFT core in double, the real-FFT twist and the long x86 transform (2026-12-16)
+
+The eighth round left the correlation module behind FFTW only where it runs
+a double FFT, and traced that to the FFT itself. This round works on the
+transform; every user of `fft_plan_t` and `rfft_plan_t` gets it. Files:
+[docs/evidence/2026-12-16d](evidence/2026-12-16d).
+
+What changed:
+
+- **No `__muldc3` / `__mulsc3` left.** The scalar Stockham stages (radix 3 to
+  13, every target's fallback and the A53's double odd radices) and three
+  products in `convolve.hpp` multiplied through `std::complex`'s operator*,
+  which calls the library's NaN-handling routine. `libsigcpp.a` had about 1260
+  calls to them; it has none.
+- **The real FFT's twist is a dispatched SIMD kernel**
+  (`src/simd/rfft_kernels.hpp`). It pairs bin k with m - k by loading the
+  mirrored vector and reversing its lanes. It replaces a header loop that ran
+  scalar under the user's flags. On NEON, float takes a planar version
+  (`vld2q`/`vst2q`): the interleaved one ran up to 19% behind the old loop
+  forward on the A53, because GCC had auto-vectorised that loop
+  (`a53-twist-run1..3`, which also tried scalar). Half-lengths up to 16 keep
+  the inline loop: through the kernel, 16 points took 17.6 ns against 13.5.
+- **The four-step route's data movement is vectorised**
+  (`src/simd/fourstep_kernels.hpp`): K x K register transposes, and the
+  twiddle multiply between the passes. The first version walked the long
+  side in its inner loop and ran 1M points 1.7x slower than the scalar
+  copies; the loop order now follows the shape.
+- **Long double transforms on AVX2 take a column pass**
+  (`src/simd/fft_colpass_simd.hpp`). From 240000 points the whole-array
+  passes spill L2, and x86 had no four-step route: it lost 2-3x there in
+  earlier rounds, because one plan call per column cost more than the cache
+  saved. The column pass runs the two-pass codelets (4-19, 23 points) with
+  adjacent columns in the lanes, so it gathers nothing and stores straight
+  into rows. It builds twiddles per group of 8 columns from tables of a few
+  KB. The rows, padded 8 elements apart, then run as contiguous
+  transforms. The padding took the pass at 16 x 65536 from 2.0 to 1.6 ms.
+  Prefetching, streaming stores and a staging buffer each made it slower
+  (`x86-colpass-parts.txt`). The column length was chosen from a scan of
+  every codelet split at every sweep length from 150000
+  (`x86-colpass-scan*.csv`, `colpass_scan.cpp`). SSE4.1 gained nothing
+  there (`x86-sse41-colpass-scan.csv`) and keeps its routes, as does float
+  (not measured).
+- `sigcpp-fft-vs-fftw --real` times `rfft_plan_t` against FFTW's r2c and
+  c2r MEASURE plans. The c2r reference is the faster of `PRESERVE_INPUT` and
+  the default plan, which destroys its input; for the default plan the input
+  is copied back before each call and that copy's time is subtracted.
+
+Method: `sigcpp-fft-vs-fftw` over its whole length list (286 complex
+lengths, 223 even real ones, both directions), built from the committed tree
+(`5b656aa`) and from this one with the same flags. Best of five batches of
+10 ms, one core (`taskset -c 2`). Each build sweeps every length in turn, so
+a single length can differ by up to 10% between two sweeps of one binary.
+The 30 cases that looked slowest were rerun three times with the two builds
+alternating (`x86-rerun-slowest.txt`, `a53-rerun-cf64-6075.txt`); every one
+came out level or faster at the median (0.965-1.20x).
+
+### x86 (Core Ultra 7 155H, AVX2)
+
+Speedup is the committed build's time over this one's (geomean, min-max);
+"behind" counts lengths more than 3% slower than FFTW
+(`x86-{double,doublereal,float,floatreal}-{base,new}.csv`):
+
+| transform | < 1000 | 1000 - 100000 | 100000 - 240000 | from 240000 | behind FFTW: before -> after | worst vs FFTW after |
+|---|---:|---:|---:|---:|---:|---:|
+| complex double | 0.96 | 0.96 | 1.00 | **1.35** (1.00-1.65) | 73 -> 64 | 0.74 (205800) |
+| real double, fwd + inv | 1.13 | 1.08 | 1.01 | 1.15 | fwd 121 -> 71, inv 144 -> 58 | 0.58 (8, inverse) |
+| complex float | 0.99 | 0.99 | 1.02 | 0.97 | 12 -> 11 | 0.63 (716800) |
+| real float, fwd + inv | **1.37** | **1.44** | **1.24** | 1.12 | fwd 35 -> 9, inv 21 -> 4 | 0.63 (12, inverse) |
+
+The complex float and short complex double paths did not change. Their
+0.96-0.99 is the sweep-to-sweep spread described above: the reruns of their
+slowest cases (2 to 65521 points in double; 864, 1183, 2500, 317520-917504
+in float) came out 0.965-1.10x. The long-length float worst cases differ
+between sweeps (716800 at 0.63 here, 860160 at 0.79 before).
+
+### Cortex-A53 (Uno Q, 2.016 GHz, quiet mode)
+
+`a53-final-*.csv`. The full test suite passes in all four modes (vector,
+decimation in time, scalar double, scalar target; 163 test cases each,
+`a53-final-tests.txt`).
+
+- Real float inverse: 1.15-1.31x from 64 to 16384 points (512: 4.19 to
+  3.30 us); forward level (0.96-1.10x, 30000 at 0.90).
+- Real double: inverse 0.98-1.08x (most 1.02-1.08); forward 0.92-1.05x,
+  with 64 points 1-8% slower in each of this round's four runs (774 to 839
+  ns in the last) and 4096 0.94x.
+- Complex float: 1.18-1.19x at 524288 and 1M, 1.14x at 18750 (the
+  vectorised four-step moves), level elsewhere.
+- Complex double: 1.00-1.04x (18750 0.996x). 6075 measured 0.80x once; in five alternating
+  reruns both builds took 434-485 us (`a53-rerun-cf64-6075.txt`).
+
+### What remains
+
+Double precision is still short of the library's parity requirement on x86:
+64 complex lengths more than 3% behind FFTW (most at 0.83-0.97; 205800,
+337500, 430080, 716800 and 917504 at 0.74-0.89), and 71 real lengths
+forward and 58 inverse. Not done this round:
+
+- folding the twist into the half-length transform's last pass, as FFTW does;
+- spectra left in transform order for convolution and correlation (no
+  transpose or digit reversal on the way out and back);
+- the column pass in float on x86, unmeasured;
+- a second column level for 1M-class lengths, so that the rows fit in L1/L2
+  rather than L2/L3: at 16 x 57344, row transforms are 3.4 of the 5.2 ms
+  row pass (`x86-colpass-parts.txt`).
+
 ## Method
 
 - **One harness, three libraries.** `tools/evidence/evidence.cpp` is compiled

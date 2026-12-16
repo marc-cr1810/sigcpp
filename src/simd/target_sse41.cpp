@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "simd/fft_colpass_simd.hpp"
 #include "simd/fft_dit_simd.hpp"
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
@@ -554,6 +555,17 @@ struct sse41_fft_ops
   using v = __m128;
   static constexpr std::size_t K = 2;
 
+  // Complex conjugate of each value, and the K values in reverse order (the
+  // real FFT's k / m - k pairing, rfft_kernels.hpp).
+  SIG_ALWAYS_INLINE static auto conj(__m128 x) noexcept -> __m128
+  {
+    return _mm_xor_ps(x, _mm_setr_ps(0.0F, -0.0F, 0.0F, -0.0F));
+  }
+  SIG_ALWAYS_INLINE static auto reverse(__m128 x) noexcept -> __m128
+  {
+    return _mm_shuffle_ps(x, x, 0x4E);
+  }
+
   SIG_ALWAYS_INLINE static auto load(const std::complex<float>* p) noexcept -> v
   {
     return _mm_loadu_ps(reinterpret_cast<const float*>(p));
@@ -638,6 +650,17 @@ struct sse41_fft_ops_f64
   using T = double;
   using v = __m128d;
   static constexpr std::size_t K = 1;
+
+  // Complex conjugate of each value, and the K values in reverse order (the
+  // real FFT's k / m - k pairing, rfft_kernels.hpp).
+  SIG_ALWAYS_INLINE static auto conj(__m128d x) noexcept -> __m128d
+  {
+    return _mm_xor_pd(x, _mm_setr_pd(0.0, -0.0));
+  }
+  SIG_ALWAYS_INLINE static auto reverse(__m128d x) noexcept -> __m128d
+  {
+    return x;
+  }
 
   SIG_ALWAYS_INLINE static auto load(const std::complex<double>* p) noexcept -> v
   {
@@ -1101,6 +1124,74 @@ auto sse41_xcorr_direct_f64(
   xcorr_direct_real<sse41_xcorr_f64_ops, 4>(x, nx, y, ny, lo, count, out);
 }
 
+auto sse41_fs_transpose_cf32(
+    const std::complex<float>* src,
+    std::size_t src_stride,
+    std::complex<float>* dst,
+    std::size_t dst_stride,
+    std::size_t rows,
+    std::size_t cols) noexcept -> void
+{
+  fs_transpose_simd<sse41_fft_ops>(src, src_stride, dst, dst_stride, rows, cols);
+}
+
+auto sse41_fs_twiddle_cf32(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    const std::complex<float>* hi,
+    const std::complex<float>* lo,
+    std::size_t n,
+    std::size_t low,
+    bool inverse) noexcept -> void
+{
+  inverse ? fs_twiddle_simd<sse41_fft_ops, true>(in, out, hi, lo, n, low) : fs_twiddle_simd<sse41_fft_ops, false>(in, out, hi, lo, n, low);
+}
+
+auto sse41_fs_transpose_cf64(
+    const std::complex<double>* src,
+    std::size_t src_stride,
+    std::complex<double>* dst,
+    std::size_t dst_stride,
+    std::size_t rows,
+    std::size_t cols) noexcept -> void
+{
+  fs_transpose_simd<sse41_fft_ops_f64>(src, src_stride, dst, dst_stride, rows, cols);
+}
+
+auto sse41_fs_twiddle_cf64(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    const std::complex<double>* hi,
+    const std::complex<double>* lo,
+    std::size_t n,
+    std::size_t low,
+    bool inverse) noexcept -> void
+{
+  inverse ? fs_twiddle_simd<sse41_fft_ops_f64, true>(in, out, hi, lo, n, low) : fs_twiddle_simd<sse41_fft_ops_f64, false>(in, out, hi, lo, n, low);
+}
+
+auto sse41_rfft_twist_cf32(
+    const std::complex<float>* in,
+    const std::complex<float>* tw,
+    std::complex<float>* out,
+    std::size_t m,
+    std::size_t k_end,
+    bool inverse) noexcept -> void
+{
+  inverse ? rfft_twist_simd<sse41_fft_ops, true>(in, tw, out, m, k_end) : rfft_twist_simd<sse41_fft_ops, false>(in, tw, out, m, k_end);
+}
+
+auto sse41_rfft_twist_cf64(
+    const std::complex<double>* in,
+    const std::complex<double>* tw,
+    std::complex<double>* out,
+    std::size_t m,
+    std::size_t k_end,
+    bool inverse) noexcept -> void
+{
+  inverse ? rfft_twist_simd<sse41_fft_ops_f64, true>(in, tw, out, m, k_end) : rfft_twist_simd<sse41_fft_ops_f64, false>(in, tw, out, m, k_end);
+}
+
 auto sse41_xcorr_direct_cf64(
     const std::complex<double>* x,
     std::size_t nx,
@@ -1254,6 +1345,14 @@ const target_table_t SSE41_TABLE = {
     .xcorr_direct_cf32 = sse41_xcorr_direct_cf32,
     .xcorr_direct_f64 = sse41_xcorr_direct_f64,
     .xcorr_direct_cf64 = sse41_xcorr_direct_cf64,
+    .rfft_twist_cf32 = sse41_rfft_twist_cf32,
+    .rfft_twist_cf64 = sse41_rfft_twist_cf64,
+    .fs_transpose_cf32 = sse41_fs_transpose_cf32,
+    .fs_transpose_cf64 = sse41_fs_transpose_cf64,
+    .fs_twiddle_cf32 = sse41_fs_twiddle_cf32,
+    .fs_twiddle_cf64 = sse41_fs_twiddle_cf64,
+    .fft_colpass_cf32 = fft_colpass_simd<sse_lanes_f32>::run,
+    .fft_colpass_cf64 = fft_colpass_simd<sse_lanes_f64>::run,
     .resamp_arb_block_cf32 = sse41_resamp_arb_block_cf32,
     .fm_discriminate_cf32 = sse41_fm_discriminate_cf32,
     .fm_modulate_cf32 = sse41_fm_modulate_cf32,

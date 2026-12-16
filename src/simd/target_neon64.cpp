@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "simd/fft_colpass_simd.hpp"
 #include "simd/fft_dit_simd.hpp"
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
@@ -642,6 +643,18 @@ struct neon64_fft_ops
   using T = float;
   using v = float32x4_t;
   static constexpr std::size_t K = 2;
+
+  // Complex conjugate of each value, and the K values in reverse order (the
+  // real FFT's k / m - k pairing, rfft_kernels.hpp).
+  SIG_ALWAYS_INLINE static auto conj(float32x4_t x) noexcept -> float32x4_t
+  {
+    static constexpr float S[4] = {1.0F, -1.0F, 1.0F, -1.0F};
+    return vmulq_f32(x, vld1q_f32(S));
+  }
+  SIG_ALWAYS_INLINE static auto reverse(float32x4_t x) noexcept -> float32x4_t
+  {
+    return vextq_f32(x, x, 2);
+  }
   // Two vectors of columns a pass in the radix-3 and radix-5 DIT stages: an
   // in-order core cannot overlap one column's chain with the next on its own.
   static constexpr bool ODD_TWO_COLUMNS = true;
@@ -729,6 +742,17 @@ struct neon64_fft_ops_f64
   using T = double;
   using v = float64x2_t;
   static constexpr std::size_t K = 1;
+
+  // Complex conjugate of each value, and the K values in reverse order (the
+  // real FFT's k / m - k pairing, rfft_kernels.hpp).
+  SIG_ALWAYS_INLINE static auto conj(float64x2_t x) noexcept -> float64x2_t
+  {
+    return vcopyq_laneq_f64(x, 1, vnegq_f64(x), 1);
+  }
+  SIG_ALWAYS_INLINE static auto reverse(float64x2_t x) noexcept -> float64x2_t
+  {
+    return x;
+  }
   static constexpr bool ODD_TWO_COLUMNS = true;
 
   SIG_ALWAYS_INLINE static auto load(const std::complex<double>* p) noexcept -> v
@@ -818,6 +842,17 @@ struct neon64_fft_ops_f64x2
     float64x2_t im;
   };
   static constexpr std::size_t K = 2;
+
+  // Complex conjugate of each value, and the K values in reverse order (the
+  // real FFT's k / m - k pairing, rfft_kernels.hpp).
+  SIG_ALWAYS_INLINE static auto conj(v x) noexcept -> v
+  {
+    return {x.re, vnegq_f64(x.im)};
+  }
+  SIG_ALWAYS_INLINE static auto reverse(v x) noexcept -> v
+  {
+    return {vextq_f64(x.re, x.re, 1), vextq_f64(x.im, x.im, 1)};
+  }
 
   SIG_ALWAYS_INLINE static auto load(const std::complex<double>* p) noexcept -> v
   {
@@ -2310,6 +2345,140 @@ auto neon64_xcorr_direct_f64(
   xcorr_direct_real<neon64_xcorr_f64_ops, 4>(x, nx, y, ny, lo, count, out);
 }
 
+auto neon64_fs_transpose_cf32(
+    const std::complex<float>* src,
+    std::size_t src_stride,
+    std::complex<float>* dst,
+    std::size_t dst_stride,
+    std::size_t rows,
+    std::size_t cols) noexcept -> void
+{
+  fs_transpose_simd<neon64_fft_ops>(src, src_stride, dst, dst_stride, rows, cols);
+}
+
+auto neon64_fs_twiddle_cf32(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    const std::complex<float>* hi,
+    const std::complex<float>* lo,
+    std::size_t n,
+    std::size_t low,
+    bool inverse) noexcept -> void
+{
+  inverse ? fs_twiddle_simd<neon64_fft_ops, true>(in, out, hi, lo, n, low) : fs_twiddle_simd<neon64_fft_ops, false>(in, out, hi, lo, n, low);
+}
+
+auto neon64_fs_transpose_cf64(
+    const std::complex<double>* src,
+    std::size_t src_stride,
+    std::complex<double>* dst,
+    std::size_t dst_stride,
+    std::size_t rows,
+    std::size_t cols) noexcept -> void
+{
+  fs_transpose_simd<neon64_fft_ops_f64x2>(src, src_stride, dst, dst_stride, rows, cols);
+}
+
+auto neon64_fs_twiddle_cf64(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    const std::complex<double>* hi,
+    const std::complex<double>* lo,
+    std::size_t n,
+    std::size_t low,
+    bool inverse) noexcept -> void
+{
+  inverse ? fs_twiddle_simd<neon64_fft_ops_f64x2, true>(in, out, hi, lo, n, low) : fs_twiddle_simd<neon64_fft_ops_f64x2, false>(in, out, hi, lo, n, low);
+}
+
+// The real FFT's twist (rfft_kernels.hpp) in float with real and imaginary
+// parts in separate registers: vld2q / vst2q take four bins at a time
+// already split, where the interleaved FFT operations need a swap per
+// product. The header loop it replaced auto-vectorized this way under GCC on
+// a Cortex-A53, and the interleaved kernel ran up to 19% slower than it
+// forward (512 points: 3.95 us against 3.32); this one is level with it
+// forward and 1.1-1.3x as fast inverse, where that loop stayed scalar.
+template <bool Inv>
+auto neon64_rfft_twist_planar_f32(
+    const std::complex<float>* in,
+    const std::complex<float>* tw,
+    std::complex<float>* out,
+    std::size_t m,
+    std::size_t k_end) noexcept -> void
+{
+  const auto rev = [](float32x4_t x) noexcept {
+    const float32x4_t r = vrev64q_f32(x);
+    return vextq_f32(r, r, 2);
+  };
+  const float h = Inv ? 1.0F : 0.5F;
+  std::size_t k = 1;
+  for (; k + 4 <= k_end && 2 * (k + 3) < m; k += 4)
+  {
+    const std::size_t j = m - k - 3;
+    const float32x4x2_t a = vld2q_f32(reinterpret_cast<const float*>(in + k));
+    const float32x4x2_t b = vld2q_f32(reinterpret_cast<const float*>(in + j));
+    const float32x4x2_t w = vld2q_f32(reinterpret_cast<const float*>(tw + k));
+    const float32x4_t br = rev(b.val[0]);
+    const float32x4_t bi = vnegq_f32(rev(b.val[1]));
+    const float32x4_t er = vaddq_f32(a.val[0], br);
+    const float32x4_t ei = vaddq_f32(a.val[1], bi);
+    const float32x4_t dr = vsubq_f32(a.val[0], br);
+    const float32x4_t di = vsubq_f32(a.val[1], bi);
+    float32x4_t rr;
+    float32x4_t ri;
+    if constexpr (Inv)
+    {
+      // p = d conj(t); r = i p.
+      const float32x4_t pr = vfmaq_f32(vmulq_f32(dr, w.val[0]), di, w.val[1]);
+      const float32x4_t pi = vfmsq_f32(vmulq_f32(di, w.val[0]), dr, w.val[1]);
+      rr = vnegq_f32(pi);
+      ri = pr;
+    }
+    else
+    {
+      // p = d t; r = -i p.
+      const float32x4_t pr = vfmsq_f32(vmulq_f32(dr, w.val[0]), di, w.val[1]);
+      const float32x4_t pi = vfmaq_f32(vmulq_f32(di, w.val[0]), dr, w.val[1]);
+      rr = pi;
+      ri = vnegq_f32(pr);
+    }
+    float32x4x2_t lo;
+    float32x4x2_t hi;
+    lo.val[0] = vmulq_n_f32(vaddq_f32(er, rr), h);
+    lo.val[1] = vmulq_n_f32(vaddq_f32(ei, ri), h);
+    hi.val[0] = rev(vmulq_n_f32(vsubq_f32(er, rr), h));
+    hi.val[1] = rev(vmulq_n_f32(vsubq_f32(ri, ei), h));
+    vst2q_f32(reinterpret_cast<float*>(out + k), lo);
+    vst2q_f32(reinterpret_cast<float*>(out + j), hi);
+  }
+  for (; k < k_end; ++k)
+  {
+    rfft_twist_one<Inv>(in, tw, out, m, k);
+  }
+}
+
+auto neon64_rfft_twist_cf32(
+    const std::complex<float>* in,
+    const std::complex<float>* tw,
+    std::complex<float>* out,
+    std::size_t m,
+    std::size_t k_end,
+    bool inverse) noexcept -> void
+{
+  inverse ? neon64_rfft_twist_planar_f32<true>(in, tw, out, m, k_end) : neon64_rfft_twist_planar_f32<false>(in, tw, out, m, k_end);
+}
+
+auto neon64_rfft_twist_cf64(
+    const std::complex<double>* in,
+    const std::complex<double>* tw,
+    std::complex<double>* out,
+    std::size_t m,
+    std::size_t k_end,
+    bool inverse) noexcept -> void
+{
+  inverse ? rfft_twist_simd<neon64_fft_ops_f64x2, true>(in, tw, out, m, k_end) : rfft_twist_simd<neon64_fft_ops_f64x2, false>(in, tw, out, m, k_end);
+}
+
 auto neon64_xcorr_direct_cf64(
     const std::complex<double>* x,
     std::size_t nx,
@@ -2956,6 +3125,14 @@ const target_table_t NEON64_TABLE = {
     .xcorr_direct_cf32 = neon64_xcorr_direct_cf32,
     .xcorr_direct_f64 = neon64_xcorr_direct_f64,
     .xcorr_direct_cf64 = neon64_xcorr_direct_cf64,
+    .rfft_twist_cf32 = neon64_rfft_twist_cf32,
+    .rfft_twist_cf64 = neon64_rfft_twist_cf64,
+    .fs_transpose_cf32 = neon64_fs_transpose_cf32,
+    .fs_transpose_cf64 = neon64_fs_transpose_cf64,
+    .fs_twiddle_cf32 = neon64_fs_twiddle_cf32,
+    .fs_twiddle_cf64 = neon64_fs_twiddle_cf64,
+    .fft_colpass_cf32 = fft_colpass_simd<neon_lanes_f32>::run,
+    .fft_colpass_cf64 = fft_colpass_simd<neon_lanes_f64>::run,
     .resamp_arb_block_cf32 = neon64_resamp_arb_block_cf32,
     .fm_discriminate_cf32 = neon64_fm_discriminate_cf32,
     .fm_modulate_cf32 = neon64_fm_modulate_cf32,

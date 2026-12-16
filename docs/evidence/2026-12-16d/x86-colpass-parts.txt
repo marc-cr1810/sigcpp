@@ -1,0 +1,20 @@
+colpass_parts on the Core Ultra 7 155H, AVX2, double, taskset -c 2; times in us, best of 5 batches.
+Column pass alone (in -> rows), rows of the intermediate array n2 apart (pad 0) or n2 + 8 apart (pad 8):
+
+split          pad 0 (run 1, run 2)   pad 8 (run 1, run 2)   memcpy of the array
+16 x 65536     2023, 2050             1595, 1566             544-595
+16 x 57344     1765, 1763             1363, 1391             463-491
+8 x 131072     1255, 1262             1195, 1254             542-624
+8 x 53760       468,  484              441,  453             245-251
+
+Tried and dropped (column pass, pad 0, same splits):
+- software prefetch of every row 32/64/128 elements ahead: 16 x 65536 1939 (none) -> 2352 / 2779 / 2942;
+  8 x 53760 449 -> 514 / 554 / 586.
+- streaming stores (_mm256_stream_pd) for the output: 16 x 65536 2001 -> 4944; 8 x 53760 462 -> 552.
+- copying each group's rows into a contiguous buffer first: 16 x 65536 2159 (pad 0) / 1747 (pad 8);
+  8 x 131072 1453 against 1246 without.
+
+Row pass of 16 x 57344 (16 row FFTs into a block of 8 rows, then the block transposed out), us:
+rows per block 8: 5242 (row FFTs alone 3397, transposes alone 826)
+rows per block 4: 5752 (3447, 1198)
+rows per block 2: 6863 (3688, 2023)

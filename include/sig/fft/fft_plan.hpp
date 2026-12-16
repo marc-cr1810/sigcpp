@@ -166,6 +166,15 @@ public:
     if constexpr (std::is_same_v<T, float> || std::is_same_v<T, double>)
     {
       stockham = dit_ok && stockham_covers(n) && simd::fft_prefers_stockham(n, T{});
+      // A long length with a codelet factor: its column pass across
+      // columns, then whole rows (simd::fft_colpass_split; x86).
+      if (const std::size_t n1 = simd::fft_colpass_split(n, T{});
+          n1 != 0 && (dit_ok || stockham_covers(n)) &&
+          (stockham_covers(n / n1) || detail::fft_dit::make_layout(n / n1).first_radix != 0) &&
+          init_fourstep(n1, n / n1, true))
+      {
+        return {};
+      }
       // A long array runs faster in four steps once the passes over the
       // whole of it spill the cache (simd::fft_prefers_fourstep).
       if ((dit_ok || stockham_covers(n)) && simd::fft_prefers_fourstep(n, !dit_ok || stockham, T{}))
@@ -395,6 +404,9 @@ private:
   static constexpr std::size_t FOURSTEP_K = 8;
   static constexpr std::size_t FOURSTEP_LOW = 16;
   static constexpr std::size_t FOURSTEP_PAD = 8;
+  // The column pass's twiddle split (init_fourstep) and group width.
+  static constexpr unsigned COLPASS_LO_BITS = 10;
+  static constexpr std::size_t COLPASS_G = 8;
 
   // Shortest DIT length that stages a misaligned `out` (see init_dit), and the
   // extra elements that let the staging copy start on a 64-byte boundary
@@ -647,7 +659,7 @@ private:
 
   // Any split n = n1 n2 with both sides at least 2. Blocks of FOURSTEP_K
   // columns, the last one shorter when K does not divide the side.
-  auto init_fourstep(std::size_t n1, std::size_t n2) noexcept -> result_t<void>
+  auto init_fourstep(std::size_t n1, std::size_t n2, bool colpass = false) noexcept -> result_t<void>
   {
     const std::size_t n = n1 * n2;
     if (n1 < 2 || n2 < 2)
@@ -694,6 +706,49 @@ private:
         return std::unexpected(error_e::out_of_memory);
       }
     }
+    const auto tw = [n](std::size_t e) noexcept {
+      const auto sc = cx::sincos_double(-6.28318530717958647692 * static_cast<double>(e % n) / static_cast<double>(n));
+      return std::complex<T>{static_cast<T>(sc.cos), static_cast<T>(sc.sin)};
+    };
+    m_fs_colpass = colpass;
+    if (colpass)
+    {
+      // simd::fft_colpass's tables: w_N^e = hi[e >> LB] lo[e mod 2^LB], and
+      // for each k1 the (cos, cos) then (sin, sin) of w_N^(l k1), l < G.
+      constexpr std::size_t G = COLPASS_G;
+      const std::size_t nhi = (n >> COLPASS_LO_BITS) + 1;
+      constexpr std::size_t nlo = std::size_t{1} << COLPASS_LO_BITS;
+      if (n2 < G || !m_tw_fs.resize(nhi + nlo + 2 * n1 * G))
+      {
+        return std::unexpected(error_e::invalid_size);
+      }
+      std::complex<T>* t = m_tw_fs.data();
+      for (std::size_t i = 0; i < nhi; ++i)
+      {
+        t[i] = tw(i << COLPASS_LO_BITS);
+      }
+      for (std::size_t i = 0; i < nlo; ++i)
+      {
+        t[nhi + i] = tw(i);
+      }
+      std::complex<T>* wl = t + nhi + nlo;
+      for (std::size_t k1 = 0; k1 < n1; ++k1)
+      {
+        for (std::size_t l = 0; l < G; ++l)
+        {
+          const std::complex<T> w = tw(l * k1);
+          wl[2 * k1 * G + l] = {w.real(), w.real()};
+          wl[(2 * k1 + 1) * G + l] = {w.imag(), w.imag()};
+        }
+      }
+      m_stage_len = fourstep_scratch();
+      if (!m_scratch.resize(m_scratch_needed + m_stage_len))
+      {
+        return std::unexpected(error_e::out_of_memory);
+      }
+      m_valid = true;
+      return {};
+    }
     const std::size_t high = (n1 + FOURSTEP_LOW - 1) / FOURSTEP_LOW;
     if (!m_tw_fs.resize(n2 * (high + FOURSTEP_LOW)))
     {
@@ -701,10 +756,6 @@ private:
     }
     std::complex<T>* hi_tw = m_tw_fs.data();
     std::complex<T>* lo_tw = hi_tw + n2 * high;
-    const auto tw = [n](std::size_t e) noexcept {
-      const auto sc = cx::sincos_double(-6.28318530717958647692 * static_cast<double>(e % n) / static_cast<double>(n));
-      return std::complex<T>{static_cast<T>(sc.cos), static_cast<T>(sc.sin)};
-    };
     for (std::size_t c = 0; c < n2; ++c)
     {
       for (std::size_t a = 0; a < high; ++a)
@@ -733,7 +784,15 @@ private:
     const std::size_t side = std::max(m_tp_n1, m_tp_n2);
     // tmp, the block, one column out of place (see exec_fourstep), and the
     // sub-transforms' scratch.
-    return m_n + FOURSTEP_K * (side + FOURSTEP_PAD) + (m_tp_n1 + FOURSTEP_PAD) + std::max(sub, side);
+    return fourstep_tmp_len() + FOURSTEP_K * (side + FOURSTEP_PAD) + (m_tp_n1 + FOURSTEP_PAD) + std::max(sub, side);
+  }
+
+  // The array between the passes. The column pass across columns leaves its
+  // rows FOURSTEP_PAD apart: n2 apart, a power of two put every row's
+  // stores in one cache set.
+  [[nodiscard]] auto fourstep_tmp_len() const noexcept -> std::size_t
+  {
+    return m_fs_colpass ? m_tp_n1 * (m_tp_n2 + FOURSTEP_PAD) : m_n;
   }
 
   auto init_stockham_235(std::size_t n) noexcept -> result_t<void>
@@ -1156,27 +1215,46 @@ private:
     const std::size_t high = (n1 + LOW - 1) / LOW;
     const std::size_t side = std::max(n1, n2);
     std::complex<T>* tmp = scratch;
-    std::complex<T>* blk = tmp + m_n;
+    std::complex<T>* blk = tmp + fourstep_tmp_len();
     std::complex<T>* colbuf = blk + K * (side + FOURSTEP_PAD);
     std::complex<T>* sub = colbuf + (n1 + FOURSTEP_PAD);
-    const std::size_t sub_len = fourstep_scratch() - m_n - K * (side + FOURSTEP_PAD) - (n1 + FOURSTEP_PAD);
+    const std::size_t sub_len = fourstep_scratch() - fourstep_tmp_len() - K * (side + FOURSTEP_PAD) - (n1 + FOURSTEP_PAD);
     const std::size_t ld1 = n1 + FOURSTEP_PAD;
     const std::size_t ld2 = n2 + FOURSTEP_PAD;
     const fft_plan_t<T>& p1 = *m_sub_fft;
     const fft_plan_t<T>& p2 = m_sub_fft2 ? *m_sub_fft2 : *m_sub_fft;
     const std::complex<T>* hi_tw = m_tw_fs.data();
     const std::complex<T>* lo_tw = hi_tw + n2 * high;
-    const T sgn = is_inverse ? T{-1} : T{1};
 
-    for (std::size_t c0 = 0; c0 < n2; c0 += K)
+    constexpr bool simd_moves = std::is_same_v<T, float> || std::is_same_v<T, double>;
+    // The column pass's output rows, padded apart (see fourstep_scratch).
+    const std::size_t ldt = m_fs_colpass ? n2 + FOURSTEP_PAD : n2;
+    if constexpr (simd_moves)
+    {
+      if (m_fs_colpass)
+      {
+        const std::size_t nhi = (m_n >> COLPASS_LO_BITS) + 1;
+        const std::complex<T>* t = m_tw_fs.data();
+        simd::fft_colpass(in, tmp, n1, n2, ldt, t, t + nhi, COLPASS_LO_BITS, t + nhi + (std::size_t{1} << COLPASS_LO_BITS), is_inverse);
+      }
+    }
+    for (std::size_t c0 = 0; !m_fs_colpass && c0 < n2; c0 += K)
     {
       const std::size_t kc = std::min(K, n2 - c0);
-      for (std::size_t r = 0; r < n1; ++r)
+      // Gather kc columns into the block, one column per ld1 values.
+      if constexpr (simd_moves)
       {
-        const std::complex<T>* row = in + c0 + n2 * r;
-        for (std::size_t j = 0; j < kc; ++j)
+        simd::fs_transpose(in + c0, n2, blk, ld1, n1, kc);
+      }
+      else
+      {
+        for (std::size_t r = 0; r < n1; ++r)
         {
-          blk[j * ld1 + r] = row[j];
+          const std::complex<T>* row = in + c0 + n2 * r;
+          for (std::size_t j = 0; j < kc; ++j)
+          {
+            blk[j * ld1 + r] = row[j];
+          }
         }
       }
       for (std::size_t j = 0; j < kc; ++j)
@@ -1186,39 +1264,41 @@ private:
         // first.
         std::complex<T>* col = blk + j * ld1;
         (void)p1.execute({col, n1}, {colbuf, n1}, {sub, sub_len}, is_inverse, fft_norm_e::none);
-        // col[a LOW + b] *= w_N^(c a LOW) w_N^(c b), conjugated for the
-        // inverse, in real arithmetic (std::complex's operator* keeps a
-        // library call for NaN results).
+        // col[a LOW + b] = colbuf[a LOW + b] w_N^(c a LOW) w_N^(c b),
+        // conjugated for the inverse.
         const std::complex<T>* ht = hi_tw + (c0 + j) * high;
         const std::complex<T>* lt = lo_tw + (c0 + j) * LOW;
-        const T* u = reinterpret_cast<const T*>(colbuf);
-        T* v = reinterpret_cast<T*>(col);
-        for (std::size_t a = 0; a < high; ++a)
+        if constexpr (simd_moves)
         {
-          const T ar = ht[a].real();
-          const T ai = sgn * ht[a].imag();
-          const std::size_t b_end = std::min(LOW, n1 - a * LOW);
-          for (std::size_t b = 0; b < b_end; ++b)
+          simd::fs_twiddle(colbuf, col, ht, lt, n1, LOW, is_inverse);
+        }
+        else
+        {
+          for (std::size_t a = 0; a < high; ++a)
           {
-            const T br = lt[b].real();
-            const T bi = sgn * lt[b].imag();
-            const T wr = ar * br - ai * bi;
-            const T wi = ar * bi + ai * br;
-            const T* y = u + 2 * (a * LOW + b);
-            T* x = v + 2 * (a * LOW + b);
-            const T xr = y[0];
-            const T xi = y[1];
-            x[0] = xr * wr - xi * wi;
-            x[1] = xr * wi + xi * wr;
+            const std::size_t b_end = std::min(LOW, n1 - a * LOW);
+            for (std::size_t b = 0; b < b_end; ++b)
+            {
+              const std::complex<T> w = tw_mul(ht[a], lt[b], false);
+              col[a * LOW + b] = tw_mul(colbuf[a * LOW + b], w, is_inverse);
+            }
           }
         }
       }
-      for (std::size_t k1 = 0; k1 < n1; ++k1)
+      // The block back as rows k1 of tmp, columns c0 .. c0 + kc - 1.
+      if constexpr (simd_moves)
       {
-        std::complex<T>* row = tmp + k1 * n2 + c0;
-        for (std::size_t j = 0; j < kc; ++j)
+        simd::fs_transpose(blk, ld1, tmp + c0, n2, kc, n1);
+      }
+      else
+      {
+        for (std::size_t k1 = 0; k1 < n1; ++k1)
         {
-          row[j] = blk[j * ld1 + k1];
+          std::complex<T>* row = tmp + k1 * n2 + c0;
+          for (std::size_t j = 0; j < kc; ++j)
+          {
+            row[j] = blk[j * ld1 + k1];
+          }
         }
       }
     }
@@ -1228,14 +1308,22 @@ private:
       const std::size_t kc = std::min(K, n1 - k0);
       for (std::size_t j = 0; j < kc; ++j)
       {
-        (void)p2.execute({tmp + (k0 + j) * n2, n2}, {blk + j * ld2, n2}, {sub, sub_len}, is_inverse, fft_norm_e::none);
+        (void)p2.execute({tmp + (k0 + j) * ldt, n2}, {blk + j * ld2, n2}, {sub, sub_len}, is_inverse, fft_norm_e::none);
       }
-      for (std::size_t k2 = 0; k2 < n2; ++k2)
+      // out[k0 + j + n1 k2] = blk[j ld2 + k2].
+      if constexpr (simd_moves)
       {
-        std::complex<T>* dst = out + k0 + n1 * k2;
-        for (std::size_t j = 0; j < kc; ++j)
+        simd::fs_transpose(blk, ld2, out + k0, n1, kc, n2);
+      }
+      else
+      {
+        for (std::size_t k2 = 0; k2 < n2; ++k2)
         {
-          dst[j] = blk[j * ld2 + k2];
+          std::complex<T>* dst = out + k0 + n1 * k2;
+          for (std::size_t j = 0; j < kc; ++j)
+          {
+            dst[j] = blk[j * ld2 + k2];
+          }
         }
       }
     }
@@ -1666,6 +1754,9 @@ private:
   std::unique_ptr<fft_plan_t<T>> m_sub_fft2;
   aligned_buffer_t<std::complex<T>> m_tw_fs;
   mode_e m_fs_fallback = mode_e::dit;
+  // The four-step route's column pass runs codelets across columns
+  // (simd::fft_colpass) rather than a plan call per column.
+  bool m_fs_colpass = false;
   aligned_buffer_t<std::complex<T>> m_chirp;
   aligned_buffer_t<std::complex<T>> m_chirp_fft;
 

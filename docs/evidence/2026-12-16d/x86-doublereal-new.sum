@@ -1,0 +1,2 @@
+f64 real forward: 223 lengths, 71 more than 3% behind FFTW, worst 0.674 at 358400
+f64 real inverse: 223 lengths, 58 more than 3% behind FFTW, worst 0.578 at 8

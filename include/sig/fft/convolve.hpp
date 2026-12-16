@@ -201,9 +201,10 @@ public:
       }
       else
       {
+        // Spelled out: std::complex's operator* calls __muldc3.
         for (std::size_t i = 0; i < m_fft_len; ++i)
         {
-          m_freq_block[i] *= m_filter_spec[i];
+          m_freq_block[i] = sig::detail::fft_dit::tw_mul(m_freq_block[i], m_filter_spec[i], false);
         }
       }
       (void)m_fft.inverse(m_freq_block.span(), m_time_block.span(), fft_norm_e::none);
@@ -260,7 +261,15 @@ private:
       {
         const std::size_t w = overlap + i - j;
         const SampleT x = w < overlap ? m_history[w] : in[w - overlap];
-        acc += m_taps[j] * x;
+        if constexpr (complex_sample_c<SampleT>)
+        {
+          // Spelled out: std::complex's operator* calls __mulsc3 / __muldc3.
+          acc += sig::detail::fft_dit::tw_mul(m_taps[j], x, false);
+        }
+        else
+        {
+          acc += m_taps[j] * x;
+        }
       }
       out[i] = acc;
     }
@@ -358,9 +367,10 @@ template <sample_c SampleT>
   }
   else
   {
+    // Spelled out: std::complex's operator* calls __muldc3.
     for (std::size_t i = 0; i < n_fft; ++i)
     {
-      fa[i] *= fb[i];
+      fa[i] = sig::detail::fft_dit::tw_mul(fa[i], fb[i], false);
     }
   }
 

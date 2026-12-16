@@ -93,7 +93,9 @@ auto stockham_stage_scalar(
       {
         const std::complex<T> v = src[(q + j * m) * l + k];
         const std::complex<T> w = (l == 1) ? std::complex<T>{T{1}, T{0}} : tw[(j - 1) * l + k];
-        x[j] = inverse ? v * std::conj(w) : v * w;
+        // Spelled out (fft_dit::tw_mul): std::complex's operator* calls
+        // __mulsc3 / __muldc3 for its NaN and infinity handling.
+        x[j] = sig::detail::fft_dit::tw_mul(v, w, inverse);
       }
       if constexpr (R == 0)
       {

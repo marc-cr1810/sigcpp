@@ -1330,6 +1330,139 @@ auto xcorr_cost(bool is_double, bool is_complex) noexcept -> xcorr_cost_t
   }
 }
 
+auto fft_colpass(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    std::size_t n1,
+    std::size_t n2,
+    std::size_t ld,
+    const std::complex<float>* hi,
+    const std::complex<float>* lo,
+    unsigned lo_bits,
+    const std::complex<float>* wl,
+    bool inverse) noexcept -> void
+{
+  active_table().fft_colpass_cf32(in, out, n1, n2, ld, hi, lo, lo_bits, wl, inverse);
+}
+
+auto fft_colpass(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    std::size_t n1,
+    std::size_t n2,
+    std::size_t ld,
+    const std::complex<double>* hi,
+    const std::complex<double>* lo,
+    unsigned lo_bits,
+    const std::complex<double>* wl,
+    bool inverse) noexcept -> void
+{
+  f64_table().fft_colpass_cf64(in, out, n1, n2, ld, hi, lo, lo_bits, wl, inverse);
+}
+
+auto fft_colpass_split(std::size_t /*n*/, float) noexcept -> std::size_t
+{
+  return 0;
+}
+
+// AVX2 (and AVX-512, which runs the AVX2 FFT kernels) in double, from 240000
+// points: there the whole-array passes of the decimation-in-time and Stockham
+// routes spill the 2 MB L2, and against them the column pass plus contiguous
+// rows ran 1.07-1.35x as fast at 18 of the 19 lengths of the sweep from
+// 248832 to 1M with n2 a multiple of 8 (Core Ultra 7 155H; 233280 0.98x,
+// 181440 1.02x, below that slower), and 1.12-1.29x at 337500, 405000, 595350
+// and 675000 once the last group could overlap. The column length is the
+// first of 16, 12, 18, 15, 8, 10, 9, 14, 6 that divides n: at each length of
+// that sweep within 11% of the best codelet length (the planner's split and
+// the forced ones were timed separately, a few percent apart even for one
+// split; docs/evidence/2026-12-16d). SSE4.1 gained nothing (0.4-0.6x of FFTW
+// either way), the Cortex-A53 has its own four-step thresholds, and float is
+// not measured.
+auto fft_colpass_split(std::size_t n, double) noexcept -> std::size_t
+{
+  const arch_e a = f64_table().arch;
+  if ((a != arch_e::avx2 && a != arch_e::avx512) || n < 240000)
+  {
+    return 0;
+  }
+  for (const std::size_t n1 : {16, 12, 18, 15, 8, 10, 9, 14, 6})
+  {
+    if (n % n1 == 0)
+    {
+      return n1;
+    }
+  }
+  return 0;
+}
+
+auto fs_transpose(
+    const std::complex<float>* src,
+    std::size_t src_stride,
+    std::complex<float>* dst,
+    std::size_t dst_stride,
+    std::size_t rows,
+    std::size_t cols) noexcept -> void
+{
+  active_table().fs_transpose_cf32(src, src_stride, dst, dst_stride, rows, cols);
+}
+
+auto fs_twiddle(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    const std::complex<float>* hi,
+    const std::complex<float>* lo,
+    std::size_t n,
+    std::size_t low,
+    bool inverse) noexcept -> void
+{
+  active_table().fs_twiddle_cf32(in, out, hi, lo, n, low, inverse);
+}
+
+auto fs_transpose(
+    const std::complex<double>* src,
+    std::size_t src_stride,
+    std::complex<double>* dst,
+    std::size_t dst_stride,
+    std::size_t rows,
+    std::size_t cols) noexcept -> void
+{
+  f64_table().fs_transpose_cf64(src, src_stride, dst, dst_stride, rows, cols);
+}
+
+auto fs_twiddle(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    const std::complex<double>* hi,
+    const std::complex<double>* lo,
+    std::size_t n,
+    std::size_t low,
+    bool inverse) noexcept -> void
+{
+  f64_table().fs_twiddle_cf64(in, out, hi, lo, n, low, inverse);
+}
+
+auto rfft_twist(
+    const std::complex<float>* in,
+    const std::complex<float>* tw,
+    std::complex<float>* out,
+    std::size_t m,
+    std::size_t k_end,
+    bool inverse) noexcept -> void
+{
+  active_table().rfft_twist_cf32(in, tw, out, m, k_end, inverse);
+}
+
+auto rfft_twist(
+    const std::complex<double>* in,
+    const std::complex<double>* tw,
+    std::complex<double>* out,
+    std::size_t m,
+    std::size_t k_end,
+    bool inverse) noexcept -> void
+{
+  f64_table().rfft_twist_cf64(in, tw, out, m, k_end, inverse);
+}
+
 auto xcorr_direct_shape(bool is_double, bool is_complex) noexcept -> xcorr_direct_shape_t
 {
   const auto& t = is_double ? f64_table() : active_table();

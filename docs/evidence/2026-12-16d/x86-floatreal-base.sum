@@ -1,0 +1,2 @@
+f32 real forward: 223 lengths, 35 more than 3% behind FFTW, worst 0.756 at 80
+f32 real inverse: 223 lengths, 21 more than 3% behind FFTW, worst 0.607 at 12

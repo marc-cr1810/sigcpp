@@ -453,6 +453,94 @@ struct xcorr_direct_shape_t
   std::size_t edge_pad;
 };
 
+// The column pass of a long FFT n1 x n2 whose n1 has a codelet
+// (src/simd/fft_colpass_simd.hpp): out[k1 n2 + c] = w_N^(c k1) times the
+// n1-point DFT of in[j1 n2 + c] over j1 (out's rows `ld` apart), conjugated
+// when inverse. `hi` and
+// `lo` give w_N^e = hi[e >> lo_bits] lo[e mod 2^lo_bits]; `wl` holds, for
+// each k1, the (cos, cos) then (sin, sin) of w_N^(l k1) for l < 8. Does
+// nothing unless n1 has a codelet and n2 is at least 8; `out` must not
+// overlap `in`.
+auto fft_colpass(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    std::size_t n1,
+    std::size_t n2,
+    std::size_t ld,
+    const std::complex<float>* hi,
+    const std::complex<float>* lo,
+    unsigned lo_bits,
+    const std::complex<float>* wl,
+    bool inverse) noexcept -> void;
+auto fft_colpass(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    std::size_t n1,
+    std::size_t n2,
+    std::size_t ld,
+    const std::complex<double>* hi,
+    const std::complex<double>* lo,
+    unsigned lo_bits,
+    const std::complex<double>* wl,
+    bool inverse) noexcept -> void;
+// The column length n1 the long-FFT column pass takes at length n on this
+// target, or 0 where the planner should not take that route.
+[[nodiscard]] auto fft_colpass_split(std::size_t n, float) noexcept -> std::size_t;
+[[nodiscard]] auto fft_colpass_split(std::size_t n, double) noexcept -> std::size_t;
+
+// Four-step FFT data movement (fft_plan_t; src/simd/fourstep_kernels.hpp):
+// dst[c * dst_stride + r] = src[r * src_stride + c] for r < rows, c < cols;
+// and out[a low + b] = in[a low + b] hi[a] lo[b] (conjugated when inverse)
+// for n values, `out` may be `in`.
+auto fs_transpose(
+    const std::complex<float>* src,
+    std::size_t src_stride,
+    std::complex<float>* dst,
+    std::size_t dst_stride,
+    std::size_t rows,
+    std::size_t cols) noexcept -> void;
+auto fs_twiddle(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    const std::complex<float>* hi,
+    const std::complex<float>* lo,
+    std::size_t n,
+    std::size_t low,
+    bool inverse) noexcept -> void;
+auto fs_transpose(
+    const std::complex<double>* src,
+    std::size_t src_stride,
+    std::complex<double>* dst,
+    std::size_t dst_stride,
+    std::size_t rows,
+    std::size_t cols) noexcept -> void;
+auto fs_twiddle(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    const std::complex<double>* hi,
+    const std::complex<double>* lo,
+    std::size_t n,
+    std::size_t low,
+    bool inverse) noexcept -> void;
+
+// The real FFT's twist between the half-length complex FFT and the half
+// spectrum, bins 1 .. k_end - 1 of m (rfft_plan_t; src/simd/rfft_kernels.hpp).
+// `out` may be `in`.
+auto rfft_twist(
+    const std::complex<float>* in,
+    const std::complex<float>* tw,
+    std::complex<float>* out,
+    std::size_t m,
+    std::size_t k_end,
+    bool inverse) noexcept -> void;
+auto rfft_twist(
+    const std::complex<double>* in,
+    const std::complex<double>* tw,
+    std::complex<double>* out,
+    std::size_t m,
+    std::size_t k_end,
+    bool inverse) noexcept -> void;
+
 [[nodiscard]] auto xcorr_direct_shape(bool is_double, bool is_complex) noexcept -> xcorr_direct_shape_t;
 
 [[nodiscard]] auto xcorr_cost(bool is_double, bool is_complex) noexcept -> xcorr_cost_t;

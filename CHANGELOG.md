@@ -501,6 +501,24 @@ is a compile error at the old call site, not a silent change of meaning.
   [docs/performance_evidence.md](docs/performance_evidence.md).
   `tools/xcorr_vs_ref.cpp` (`sigcpp-xcorr-vs-ref`), `tools/xcorr_fit.py`,
   `tools/xcorr_scipy.py` and `tools/xcorr_report.py` reproduce it.
+- FFT core, double precision and real transforms (every `fft_plan_t` and
+  `rfft_plan_t` user; same results to rounding):
+  - Long double transforms on AVX2 and AVX-512 (from 240000 points) take a
+    column pass of codelets across adjacent columns, then contiguous rows:
+    1.35x faster from 240000 points on x86 (geomean, 1.00-1.65x); 1M
+    points went from 0.67x to 0.77x of FFTW in the full sweep.
+  - The real FFT's twist between the half-length transform and the spectrum
+    is a SIMD kernel per target (planar on NEON in float): x86 real float
+    1.12-1.44x and real double 1.01-1.15x by length range; A53 real float
+    inverse 1.15-1.31x.
+  - The four-step route's transposes and twiddles are vectorised: A53
+    complex float 1.14-1.19x at 18750, 524288 and 1M points.
+  - No `__muldc3`/`__mulsc3` calls remain: the scalar Stockham stages and
+    `convolve.hpp` spell their complex products out.
+  - `sigcpp-fft-vs-fftw --real` times real transforms against FFTW's r2c and
+    c2r. Measurements and what remains behind FFTW (double still is, at 64
+    complex lengths on x86):
+    [docs/performance_evidence.md](docs/performance_evidence.md).
 - The reference-vector tests read `SIGCPP_VECTORS_DIR` when it is set, so a
   cross-built test binary can run on a board that has no source tree.
 - [docs/stability.md](docs/stability.md): what is tested where, what is

@@ -1,0 +1,12 @@
+f64 real forward: 18 lengths, 8 more than 3% behind FFTW, worst 0.742 at 64
+f64 real inverse: 18 lengths, 8 more than 3% behind FFTW, worst 0.750 at 64
+f64 real forward: 18 lengths, 7 more than 3% behind FFTW, worst 0.687 at 64
+f64 real inverse: 18 lengths, 8 more than 3% behind FFTW, worst 0.765 at 64
+f32 real forward: 18 lengths, 2 more than 3% behind FFTW, worst 0.750 at 16
+f32 real inverse: 18 lengths, 2 more than 3% behind FFTW, worst 0.744 at 16
+f32 real forward: 18 lengths, 2 more than 3% behind FFTW, worst 0.742 at 16
+f32 real inverse: 18 lengths, 2 more than 3% behind FFTW, worst 0.725 at 16
+f64: 17 lengths, 2 more than 3% behind FFTW, worst 0.848 at 6075
+f64: 17 lengths, 2 more than 3% behind FFTW, worst 0.675 at 6075
+f32: 17 lengths, 1 more than 3% behind FFTW, worst 0.928 at 18750
+f32: 17 lengths, 1 more than 3% behind FFTW, worst 0.954 at 1215

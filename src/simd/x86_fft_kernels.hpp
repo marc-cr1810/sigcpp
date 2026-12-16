@@ -53,6 +53,17 @@ struct avx2_fft_ops
   using v = __m256;
   static constexpr std::size_t K = 4;
 
+  // Complex conjugate of each value, and the K values in reverse order (the
+  // real FFT's k / m - k pairing, rfft_kernels.hpp).
+  SIG_ALWAYS_INLINE static auto conj(__m256 x) noexcept -> __m256
+  {
+    return _mm256_xor_ps(x, _mm256_setr_ps(0.0F, -0.0F, 0.0F, -0.0F, 0.0F, -0.0F, 0.0F, -0.0F));
+  }
+  SIG_ALWAYS_INLINE static auto reverse(__m256 x) noexcept -> __m256
+  {
+    return _mm256_permute_ps(_mm256_permute2f128_ps(x, x, 0x01), 0x4E);
+  }
+
   SIG_ALWAYS_INLINE static auto load(const std::complex<float>* p) noexcept -> v
   {
     return _mm256_loadu_ps(reinterpret_cast<const float*>(p));
@@ -141,6 +152,17 @@ struct avx2_fft_ops_f64
   using T = double;
   using v = __m256d;
   static constexpr std::size_t K = 2;
+
+  // Complex conjugate of each value, and the K values in reverse order (the
+  // real FFT's k / m - k pairing, rfft_kernels.hpp).
+  SIG_ALWAYS_INLINE static auto conj(__m256d x) noexcept -> __m256d
+  {
+    return _mm256_xor_pd(x, _mm256_setr_pd(0.0, -0.0, 0.0, -0.0));
+  }
+  SIG_ALWAYS_INLINE static auto reverse(__m256d x) noexcept -> __m256d
+  {
+    return _mm256_permute2f128_pd(x, x, 0x01);
+  }
 
   SIG_ALWAYS_INLINE static auto load(const std::complex<double>* p) noexcept -> v
   {

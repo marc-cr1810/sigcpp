@@ -139,22 +139,33 @@ public:
 
       const std::size_t half_m = m / 2;
       const std::size_t k_end = ((m & 1U) == 0U) ? half_m : (half_m + 1);
-      for (std::size_t k = 1; k < k_end; ++k)
+      // Bins 1 .. k_end - 1 from k and m - k: a dispatched SIMD kernel
+      // (src/simd/rfft_kernels.hpp), here inline up to TWIST_INLINE_M, where
+      // the call cost more than the kernel saved (x86, 16 points: 13.5 ns
+      // inline, 17.6 through the kernel).
+      if (m <= TWIST_INLINE_M)
       {
-        const T z1r = w_ptr[k].real();
-        const T z1i = w_ptr[k].imag();
-        const T z2r = w_ptr[m - k].real();
-        const T z2i = -w_ptr[m - k].imag();
-        const T er = T{0.5} * (z1r + z2r);
-        const T ei = T{0.5} * (z1i + z2i);
-        const T odr = T{0.5} * (z1i - z2i);
-        const T odi = T{0.5} * (z2r - z1r);
-        const T twr = tw_ptr[k].real();
-        const T twi = tw_ptr[k].imag();
-        const T tr = odr * twr - odi * twi;
-        const T ti = odr * twi + odi * twr;
-        out_ptr[k] = {er + tr, ei + ti};
-        out_ptr[m - k] = {er - tr, -(ei - ti)};
+        for (std::size_t k = 1; k < k_end; ++k)
+        {
+          const T z1r = w_ptr[k].real();
+          const T z1i = w_ptr[k].imag();
+          const T z2r = w_ptr[m - k].real();
+          const T z2i = -w_ptr[m - k].imag();
+          const T er = T{0.5} * (z1r + z2r);
+          const T ei = T{0.5} * (z1i + z2i);
+          const T odr = T{0.5} * (z1i - z2i);
+          const T odi = T{0.5} * (z2r - z1r);
+          const T twr = tw_ptr[k].real();
+          const T twi = tw_ptr[k].imag();
+          const T tr = odr * twr - odi * twi;
+          const T ti = odr * twi + odi * twr;
+          out_ptr[k] = {er + tr, ei + ti};
+          out_ptr[m - k] = {er - tr, -(ei - ti)};
+        }
+      }
+      else
+      {
+        simd::rfft_twist(w_ptr, tw_ptr, out_ptr, m, k_end, false);
       }
       if ((m & 1U) == 0U)
       {
@@ -212,18 +223,26 @@ public:
 
       const std::size_t half_m = m / 2;
       const std::size_t k_end = ((m & 1U) == 0U) ? half_m : (half_m + 1);
-      for (std::size_t k = 1; k < k_end; ++k)
+      // Bins 1 .. k_end - 1 from k and m - k, as in forward().
+      if (m <= TWIST_INLINE_M)
       {
-        const auto a = in[k];
-        const auto b = std::conj(in[m - k]);
-        const auto even2 = a + b;
-        const auto t2 = a - b;
-        const auto tw = m_unpack_tw[k];
-        const std::complex<T> odd2{t2.real() * tw.real() + t2.imag() * tw.imag(),
-                                   t2.imag() * tw.real() - t2.real() * tw.imag()};
-        const std::complex<T> j_odd2{-odd2.imag(), odd2.real()};
-        m_work[k] = even2 + j_odd2;
-        m_work[m - k] = std::conj(even2 - j_odd2);
+        for (std::size_t k = 1; k < k_end; ++k)
+        {
+          const auto a = in[k];
+          const auto b = std::conj(in[m - k]);
+          const auto even2 = a + b;
+          const auto t2 = a - b;
+          const auto tw = m_unpack_tw[k];
+          const std::complex<T> odd2{t2.real() * tw.real() + t2.imag() * tw.imag(),
+                                     t2.imag() * tw.real() - t2.real() * tw.imag()};
+          const std::complex<T> j_odd2{-odd2.imag(), odd2.real()};
+          m_work[k] = even2 + j_odd2;
+          m_work[m - k] = std::conj(even2 - j_odd2);
+        }
+      }
+      else
+      {
+        simd::rfft_twist(in.data(), m_unpack_tw.data(), m_work.data(), m, k_end, true);
       }
       if ((m & 1U) == 0U)
       {
@@ -278,6 +297,8 @@ public:
   }
 
 private:
+  // Half-lengths up to which the twist runs inline (see forward()).
+  static constexpr std::size_t TWIST_INLINE_M = 16;
   std::size_t m_n = 0;
   std::size_t m_bins = 0;
   bool m_even_packed = false;

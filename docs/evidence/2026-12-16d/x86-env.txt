@@ -1,0 +1,1 @@
+Core Ultra 7 155H, Linux 7.0.0-48-generic, g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0, pinned to cpu 2 (taskset -c 2), governor powersave; FFTW 3.3.10 MEASURE plans; both tools compiled -O3 -DNDEBUG -std=c++23 -ffp-contract=off; started Wed Dec 16 11:02:58 AM UTC 2026

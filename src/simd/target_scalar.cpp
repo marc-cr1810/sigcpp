@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "sig/fft/fft_dit.hpp"
+#include "simd/fft_colpass_simd.hpp"
 #include "simd/polar_kernels.hpp"
 #include "simd/target_table.hpp"
 #include "simd/fft_stockham_simd.hpp"
@@ -706,6 +707,74 @@ auto scalar_xcorr_direct_f64(
   xcorr_direct_real<xcorr_scalar_ops<double>, 4>(x, nx, y, ny, lo, count, out);
 }
 
+auto scalar_fs_transpose_cf32(
+    const std::complex<float>* src,
+    std::size_t src_stride,
+    std::complex<float>* dst,
+    std::size_t dst_stride,
+    std::size_t rows,
+    std::size_t cols) noexcept -> void
+{
+  fs_transpose_scalar(src, src_stride, dst, dst_stride, rows, cols);
+}
+
+auto scalar_fs_twiddle_cf32(
+    const std::complex<float>* in,
+    std::complex<float>* out,
+    const std::complex<float>* hi,
+    const std::complex<float>* lo,
+    std::size_t n,
+    std::size_t low,
+    bool inverse) noexcept -> void
+{
+  fs_twiddle_scalar(in, out, hi, lo, n, low, inverse);
+}
+
+auto scalar_fs_transpose_cf64(
+    const std::complex<double>* src,
+    std::size_t src_stride,
+    std::complex<double>* dst,
+    std::size_t dst_stride,
+    std::size_t rows,
+    std::size_t cols) noexcept -> void
+{
+  fs_transpose_scalar(src, src_stride, dst, dst_stride, rows, cols);
+}
+
+auto scalar_fs_twiddle_cf64(
+    const std::complex<double>* in,
+    std::complex<double>* out,
+    const std::complex<double>* hi,
+    const std::complex<double>* lo,
+    std::size_t n,
+    std::size_t low,
+    bool inverse) noexcept -> void
+{
+  fs_twiddle_scalar(in, out, hi, lo, n, low, inverse);
+}
+
+auto scalar_rfft_twist_cf32(
+    const std::complex<float>* in,
+    const std::complex<float>* tw,
+    std::complex<float>* out,
+    std::size_t m,
+    std::size_t k_end,
+    bool inverse) noexcept -> void
+{
+  inverse ? rfft_twist_scalar<true>(in, tw, out, m, k_end) : rfft_twist_scalar<false>(in, tw, out, m, k_end);
+}
+
+auto scalar_rfft_twist_cf64(
+    const std::complex<double>* in,
+    const std::complex<double>* tw,
+    std::complex<double>* out,
+    std::size_t m,
+    std::size_t k_end,
+    bool inverse) noexcept -> void
+{
+  inverse ? rfft_twist_scalar<true>(in, tw, out, m, k_end) : rfft_twist_scalar<false>(in, tw, out, m, k_end);
+}
+
 auto scalar_xcorr_direct_cf64(
     const std::complex<double>* x,
     std::size_t nx,
@@ -857,6 +926,14 @@ const target_table_t SCALAR_TABLE = {
     .xcorr_direct_cf32 = scalar_xcorr_direct_cf32,
     .xcorr_direct_f64 = scalar_xcorr_direct_f64,
     .xcorr_direct_cf64 = scalar_xcorr_direct_cf64,
+    .rfft_twist_cf32 = scalar_rfft_twist_cf32,
+    .rfft_twist_cf64 = scalar_rfft_twist_cf64,
+    .fs_transpose_cf32 = scalar_fs_transpose_cf32,
+    .fs_transpose_cf64 = scalar_fs_transpose_cf64,
+    .fs_twiddle_cf32 = scalar_fs_twiddle_cf32,
+    .fs_twiddle_cf64 = scalar_fs_twiddle_cf64,
+    .fft_colpass_cf32 = fft_colpass_scalar<float>,
+    .fft_colpass_cf64 = fft_colpass_scalar<double>,
     .resamp_arb_block_cf32 = scalar_resamp_arb_block_cf32,
     .fm_discriminate_cf32 = scalar_fm_discriminate_cf32,
     .fm_modulate_cf32 = scalar_fm_modulate_cf32,

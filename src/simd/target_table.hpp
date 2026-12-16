@@ -18,6 +18,8 @@
 #include "sig/simd/kernels.hpp"
 #include "simd/fir_kernels.hpp"
 #include "simd/xcorr_kernels.hpp"
+#include "simd/rfft_kernels.hpp"
+#include "simd/fourstep_kernels.hpp"
 #include "simd/fm_kernels.hpp"
 #include "simd/resamp_kernels.hpp"
 
@@ -40,6 +42,10 @@ namespace sig::simd::detail
   return (m >= 4 && m <= 19) || m == 23;
 }
 inline constexpr std::size_t TWOPASS_MAX_M = 23;
+
+// The column pass of the long transforms (fft_colpass_simd.hpp) builds its
+// twiddles per group of this many columns; n2 must be at least this.
+inline constexpr std::size_t COLPASS_G = 8;
 
 // Whether the NEON target runs its double-precision Stockham stages with real
 // and imaginary parts in separate registers rather than interleaved. Chosen
@@ -195,6 +201,19 @@ struct target_table_t
   void (*xcorr_direct_cf32)(const std::complex<float>* x, std::size_t nx, const std::complex<float>* y, std::size_t ny, std::ptrdiff_t lo, std::size_t count, std::complex<float>* out) noexcept;
   void (*xcorr_direct_f64)(const double* x, std::size_t nx, const double* y, std::size_t ny, std::ptrdiff_t lo, std::size_t count, double* out) noexcept;
   void (*xcorr_direct_cf64)(const std::complex<double>* x, std::size_t nx, const std::complex<double>* y, std::size_t ny, std::ptrdiff_t lo, std::size_t count, std::complex<double>* out) noexcept;
+  // The real FFT's twist, bins 1 .. k_end - 1 (rfft_kernels.hpp).
+  void (*rfft_twist_cf32)(const std::complex<float>* in, const std::complex<float>* tw, std::complex<float>* out, std::size_t m, std::size_t k_end, bool inverse) noexcept;
+  void (*rfft_twist_cf64)(const std::complex<double>* in, const std::complex<double>* tw, std::complex<double>* out, std::size_t m, std::size_t k_end, bool inverse) noexcept;
+  // Four-step data movement (fourstep_kernels.hpp): a strided block transpose
+  // and the twiddle multiply between the column and row transforms.
+  void (*fs_transpose_cf32)(const std::complex<float>* src, std::size_t src_stride, std::complex<float>* dst, std::size_t dst_stride, std::size_t rows, std::size_t cols) noexcept;
+  void (*fs_transpose_cf64)(const std::complex<double>* src, std::size_t src_stride, std::complex<double>* dst, std::size_t dst_stride, std::size_t rows, std::size_t cols) noexcept;
+  void (*fs_twiddle_cf32)(const std::complex<float>* in, std::complex<float>* out, const std::complex<float>* hi, const std::complex<float>* lo, std::size_t n, std::size_t low, bool inverse) noexcept;
+  void (*fs_twiddle_cf64)(const std::complex<double>* in, std::complex<double>* out, const std::complex<double>* hi, const std::complex<double>* lo, std::size_t n, std::size_t low, bool inverse) noexcept;
+  // The column pass of a long transform whose column length has a codelet
+  // (fft_colpass_simd.hpp).
+  void (*fft_colpass_cf32)(const std::complex<float>* in, std::complex<float>* out, std::size_t n1, std::size_t n2, std::size_t ld, const std::complex<float>* hi, const std::complex<float>* lo, unsigned lo_bits, const std::complex<float>* wl, bool inverse) noexcept;
+  void (*fft_colpass_cf64)(const std::complex<double>* in, std::complex<double>* out, std::size_t n1, std::size_t n2, std::size_t ld, const std::complex<double>* hi, const std::complex<double>* lo, unsigned lo_bits, const std::complex<double>* wl, bool inverse) noexcept;
 
   void (*resamp_arb_block_cf32)(const std::complex<float>* in, const float* bank_rev, const float* diff_rev, const uint32_t* pos, const uint32_t* arm, const float* frac, std::size_t count, std::size_t taps, bool interpolated, std::complex<float>* out) noexcept;
   void (*fm_discriminate_cf32)(const std::complex<float>* in, std::complex<float> prev, float gain, float* out, std::size_t n) noexcept;

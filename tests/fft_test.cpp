@@ -526,6 +526,72 @@ TEST_CASE("rfft_plan_t matches full complex FFT half-spectrum and round-trips ev
   }
 }
 
+TEMPLATE_TEST_CASE("rfft_plan_t matches a double reference at every even length and round-trips", "[fft][rfft]", float,
+                   double)
+{
+  // The twist pairs bin k with m - k, K at a time from both ends of the
+  // vector (src/simd/rfft_kernels.hpp): every even length to 96 covers odd
+  // and even m, blocks that meet in the middle and the scalar remainder on
+  // every target; the longer ones the steady state.
+  using T = TestType;
+  std::vector<std::size_t> lengths;
+  for (std::size_t n = 2; n <= 96; n += 2)
+  {
+    lengths.push_back(n);
+  }
+  for (const std::size_t n : {126U, 130U, 250U, 254U, 510U, 1000U, 1022U, 4098U, 8190U, 65536U})
+  {
+    lengths.push_back(n);
+  }
+  const double tol = std::is_same_v<T, float> ? 4e-6 : 1e-14;
+  std::mt19937 rng(4242);
+  std::normal_distribution<double> dist(0.0, 1.0);
+  for (const std::size_t n : lengths)
+  {
+    INFO("n = " << n);
+    rfft_plan_t<T> plan(n);
+    REQUIRE(plan.valid());
+    const std::size_t bins = n / 2 + 1;
+    aligned_buffer_t<T> x(n);
+    aligned_buffer_t<T> back(n);
+    aligned_buffer_t<std::complex<T>> spec(bins);
+    aligned_buffer_t<std::complex<double>> xc(n);
+    aligned_buffer_t<std::complex<double>> want(n);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      x[i] = static_cast<T>(dist(rng));
+      xc[i] = {static_cast<double>(x[i]), 0.0};
+    }
+    fft_plan_t<double> ref(n);
+    REQUIRE(ref.forward(xc.span(), want.span(), fft_norm_e::none));
+
+    REQUIRE(plan.forward(x.span(), spec.span(), fft_norm_e::none));
+    double peak = 0.0;
+    double err = 0.0;
+    for (std::size_t k = 0; k < bins; ++k)
+    {
+      peak = std::max(peak, std::abs(want[k]));
+      err = std::max(err, std::abs(std::complex<double>(spec[k]) - want[k]));
+    }
+    CHECK(err / peak < tol);
+
+    // Inverse of the reference spectrum, scaled 1/n: x again.
+    for (std::size_t k = 0; k < bins; ++k)
+    {
+      spec[k] = std::complex<T>(want[k]);
+    }
+    REQUIRE(plan.inverse(spec.span(), back.span(), fft_norm_e::backward));
+    double xpk = 0.0;
+    double xerr = 0.0;
+    for (std::size_t i = 0; i < n; ++i)
+    {
+      xpk = std::max(xpk, std::abs(static_cast<double>(x[i])));
+      xerr = std::max(xerr, std::abs(static_cast<double>(back[i]) - static_cast<double>(x[i])));
+    }
+    CHECK(xerr / xpk < tol * 4);
+  }
+}
+
 TEST_CASE("fft_shift, ifft_shift, and next_fast_fft_size handle even and odd sizes", "[fft][util]")
 {
   STATIC_REQUIRE(next_fast_fft_size(1025) == 1080); // 2^3 * 3^3 * 5 = 1080 < 2048!
@@ -1069,7 +1135,7 @@ struct fft_plan_probe<fft_plan_t<T>>
   {
     return fft_plan_t<T>::fourstep_split(n);
   }
-  static auto force_fourstep(fft_plan_t<T>& p, std::size_t n1, std::size_t n2) -> bool
+  static auto force_fourstep(fft_plan_t<T>& p, std::size_t n1, std::size_t n2, bool colpass = false) -> bool
   {
     if (!p.configure(n1 * n2))
     {
@@ -1080,7 +1146,12 @@ struct fft_plan_probe<fft_plan_t<T>>
     p.m_small_kernel = nullptr;
     p.m_scratch_needed = 0;
     p.m_stage_len = 0;
-    return p.init_fourstep(n1, n2).has_value() && p.m_mode == fft_plan_t<T>::mode_e::fourstep;
+    return p.init_fourstep(n1, n2, colpass).has_value() && p.m_mode == fft_plan_t<T>::mode_e::fourstep &&
+           p.m_fs_colpass == colpass;
+  }
+  static auto colpass(const fft_plan_t<T>& p) -> bool
+  {
+    return p.m_mode == fft_plan_t<T>::mode_e::fourstep && p.m_fs_colpass;
   }
 };
 } // namespace sig::detail
@@ -1094,20 +1165,30 @@ TEMPLATE_TEST_CASE("Four-step plans of any split match an independent reference"
   // Splits the planner takes (n1 = 0) and fixed ones whose sides K = 8 does
   // not divide, so the last block of each pass is short. Fallbacks: DIT for
   // the multiples of four, Stockham for the rest.
+  // The colpass cases run the column pass across columns
+  // (simd::fft_colpass): a codelet length n1 of each size class, n2 a
+  // multiple of its group of 8 or not (the last group overlapping), both
+  // routes for the rows.
   struct case_t
   {
     std::size_t n;
     std::size_t n1;
+    bool colpass = false;
   };
   for (const case_t c : {case_t{13122, 0}, case_t{18750, 0}, case_t{9375, 0}, case_t{42525, 0}, case_t{61440, 0},
                          case_t{12288, 0}, case_t{4096, 0}, case_t{3 * 5 * 7 * 11 * 13, 0}, case_t{6075, 45},
-                         case_t{6075, 135}, case_t{2310, 21}, case_t{4100, 41}})
+                         case_t{6075, 135}, case_t{2310, 21}, case_t{4100, 41}, case_t{16 * 4096, 16, true},
+                         case_t{23 * 64, 23, true}, case_t{5 * 1000, 5, true}, case_t{7 * 2048, 7, true},
+                         case_t{11 * 8, 11, true}, case_t{19 * 120, 19, true}, case_t{4 * 32, 4, true},
+                         case_t{13 * 6000, 13, true}, case_t{8 * 9000, 8, true}, case_t{12 * 1536, 12, true},
+                         case_t{5 * 9, 5, true}, case_t{16 * 13, 16, true}, case_t{12 * 1875, 12, true},
+                         case_t{7 * 1001, 7, true}})
   {
     const std::size_t n1 = c.n1 != 0 ? c.n1 : probe::split(c.n);
-    INFO("n=" << c.n << " n1=" << n1);
+    INFO("n=" << c.n << " n1=" << n1 << " colpass=" << c.colpass);
     REQUIRE(n1 != 0);
     sig::fft_plan_t<T> plan;
-    REQUIRE(probe::force_fourstep(plan, n1, c.n / n1));
+    REQUIRE(probe::force_fourstep(plan, n1, c.n / n1, c.colpass));
     REQUIRE(plan.valid());
 
     std::mt19937 rng(static_cast<unsigned>(c.n));
@@ -1149,6 +1230,41 @@ TEMPLATE_TEST_CASE("Four-step plans of any split match an independent reference"
       REQUIRE((inverse ? plan.inverse(io.span(), io.span(), sig::fft_norm_e::none)
                        : plan.forward(io.span(), io.span(), sig::fft_norm_e::none)));
       CHECK(std::memcmp(io.data(), own.data(), c.n * sizeof(cx)) == 0);
+    }
+  }
+}
+
+// Lengths where the planner takes the column pass on AVX2 in double
+// (simd::fft_colpass_split), one per column length the rule can pick first;
+// on other targets the same lengths check whichever route they take.
+TEST_CASE("Long double plans match an independent reference on the planner's route", "[fft][plan][fourstep]")
+{
+  using cx = std::complex<double>;
+  using probe = sig::detail::fft_plan_probe<sig::fft_plan_t<double>>;
+  for (const std::size_t n : {262144, 489888, 810000, 405000, 279936, 716800, 337500})
+  {
+    const std::size_t n1 = sig::simd::fft_colpass_split(n, 0.0);
+    INFO("n=" << n << " colpass n1=" << n1);
+    sig::fft_plan_t<double> plan(n);
+    REQUIRE(plan.valid());
+    CHECK(probe::colpass(plan) == (n1 != 0));
+    std::mt19937 rng(static_cast<unsigned>(n));
+    std::uniform_real_distribution<double> dist(-1.0, 1.0);
+    std::vector<cx> src(n);
+    for (auto& x : src)
+    {
+      x = {dist(rng), dist(rng)};
+    }
+    sig::aligned_buffer_t<cx> in(n);
+    std::copy(src.begin(), src.end(), in.data());
+    for (const bool inverse : {false, true})
+    {
+      INFO("inverse=" << inverse);
+      const auto ref = ref_dft_any(src, inverse);
+      sig::aligned_buffer_t<cx> got(n);
+      REQUIRE((inverse ? plan.inverse(in.span(), got.span(), sig::fft_norm_e::none)
+                       : plan.forward(in.span(), got.span(), sig::fft_norm_e::none)));
+      CHECK(rel_rms_error(got.data(), ref) < 1e-14);
     }
   }
 }
