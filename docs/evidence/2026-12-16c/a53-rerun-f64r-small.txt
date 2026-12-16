@@ -1,0 +1,25 @@
+Three reruns on the UNO Q, quiet mode, taskset -c 2, sigcpp-xcorr-vs-ref --type f64r --ms 20 (quick set).
+kind,nx,ny,sig_method,sig_fft,sig_ns,fftw_ns,fftw_how
+full,8,8,direct,0,471.9,548.6,one16
+full,32,32,direct,0,2172.0,2478.8,one64
+full,128,128,one,256,10717.4,10372.5,one256
+auto,8,8,direct,0,466.8,390.7,one16
+auto,32,32,one,64,1948.4,1662.9,one64
+auto,128,128,one,256,6741.5,6801.2,one256
+
+full,8,8,direct,0,472.4,547.9,one16
+full,32,32,direct,0,2172.5,2476.1,one64
+full,128,128,one,256,9899.8,10528.5,one256
+auto,8,8,direct,0,466.8,393.2,one16
+auto,32,32,one,64,1947.2,1650.6,one64
+auto,128,128,one,256,6962.5,6818.2,one256
+
+full,8,8,direct,0,472.1,549.4,one16
+full,32,32,direct,0,2172.2,2476.7,one64
+full,128,128,one,256,9780.5,10365.4,one256
+auto,8,8,direct,0,466.9,393.1,one16
+auto,32,32,one,64,1947.4,1650.3,one64
+auto,128,128,one,256,6756.9,6925.1,one256
+
+
+[exited with code 0]

@@ -17,6 +17,7 @@ The version is in `include/sig/core/version.hpp` (`sig::VERSION`, `SIG_VERSION_M
 | core types, buffers, errors, `create` | stable | changes only with a changelog entry |
 | math, windows, NCO | stable | |
 | FFT, RFFT, fast convolution | stable | |
+| correlation and delay estimation (`sig/fft/correlate.hpp`) | evolving | new in 0.2; the planner's time model is refitted as targets are measured |
 | spectral analysis | stable | |
 | filters and multirate | stable | |
 | modems and synchronization | stable | |

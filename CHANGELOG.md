@@ -487,6 +487,20 @@ is a compile error at the old call site, not a silent change of meaning.
     output and window energy in one inline pass rather than a dispatched call
     per sample. CMA, 11 taps: A53 1.72x, x86 1.57x. For finite values the
     update is the same arithmetic.
+- Cross-correlation (`<sig/fft/correlate.hpp>`, in `<sig/fft.hpp>`):
+  `xcorr_plan_t` (reusable, no allocation per call, with a cached reference
+  spectrum for repeated searches), `xcorr` and `autocorr`, with SciPy's
+  `full`, `same` and `valid` lags or any lag window, and `none`, `biased`,
+  `unbiased`, `coeff` and `local` (normalised cross-correlation) scaling.
+  The plan picks direct sums (one SIMD kernel call, vectorised across lags),
+  one FFT product sized to the lags asked for, or overlap-save blocks, from
+  a time model fitted per target on x86 and the Cortex-A53. Also
+  `xcorr_peak` (sub-sample peak and phase), `gcc_phat_t` (time difference
+  of arrival) and `matched_filter_t` (streaming). Against FFTW, pocketfft,
+  liquid-dsp, SciPy and NumPy: see
+  [docs/performance_evidence.md](docs/performance_evidence.md).
+  `tools/xcorr_vs_ref.cpp` (`sigcpp-xcorr-vs-ref`), `tools/xcorr_fit.py`,
+  `tools/xcorr_scipy.py` and `tools/xcorr_report.py` reproduce it.
 - The reference-vector tests read `SIGCPP_VECTORS_DIR` when it is set, so a
   cross-built test binary can run on a board that has no source tree.
 - [docs/stability.md](docs/stability.md): what is tested where, what is

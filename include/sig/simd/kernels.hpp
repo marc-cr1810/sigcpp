@@ -426,6 +426,74 @@ auto fir_block_f32(
     std::size_t out_stride,
     float* out) noexcept -> void;
 
+// The time model sig::xcorr_plan_t plans with, measured per target: the
+// direct sums cost mac_ns per lane multiply-add the kernel runs (whole blocks
+// of lags, see xcorr_direct_shape), edge_ns per product it sums one by one,
+// lag_ns per lag and call_ns per call; a transform of nc complex points
+// (nc = n / 2 for a real one) costs fft_ns * nc log2 nc + point_ns * nc +
+// transform_ns, with fft_big_ns added to fft_ns past big_bytes of data.
+struct xcorr_cost_t
+{
+  double mac_ns;
+  double lag_ns;
+  double call_ns;
+  double fft_ns;
+  double point_ns;
+  double transform_ns;
+  double edge_ns;     // per product summed one by one at the ends of a long y
+  double fft_big_ns;  // added to fft_ns once a transform's data passes big_bytes
+  double big_bytes;
+};
+
+// How the direct kernel lays out its work on the active target: lags per
+// block, and the longest y whose end blocks it pads to stay vectorized.
+struct xcorr_direct_shape_t
+{
+  std::size_t block_lags;
+  std::size_t edge_pad;
+};
+
+[[nodiscard]] auto xcorr_direct_shape(bool is_double, bool is_complex) noexcept -> xcorr_direct_shape_t;
+
+[[nodiscard]] auto xcorr_cost(bool is_double, bool is_complex) noexcept -> xcorr_cost_t;
+
+// Direct cross-correlation r[k] = sum_n x[n + k] * conj(y[n]) for `count` lags
+// from `lo`, each summed over the n where x and y are both defined; lags with
+// no overlap give 0. One dispatched call for every lag: see
+// src/simd/xcorr_kernels.hpp.
+auto xcorr_direct(
+    const float* x,
+    std::size_t nx,
+    const float* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    float* out) noexcept -> void;
+auto xcorr_direct(
+    const std::complex<float>* x,
+    std::size_t nx,
+    const std::complex<float>* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    std::complex<float>* out) noexcept -> void;
+auto xcorr_direct(
+    const double* x,
+    std::size_t nx,
+    const double* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    double* out) noexcept -> void;
+auto xcorr_direct(
+    const std::complex<double>* x,
+    std::size_t nx,
+    const std::complex<double>* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    std::complex<double>* out) noexcept -> void;
+
 // Block FIR over windows that are each contiguous but scattered: output j is
 // the dot of `bank_dup + j * arm_stride` against `windows[j]`. For the
 // polyphase channelizer, whose per-branch delay lines cannot be reached as a

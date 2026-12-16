@@ -670,6 +670,54 @@ auto scalar_fir_block_f32(
   fir_block_f32_generic(in, taps, n_taps, count, in_stride, out_stride, out);
 }
 
+auto scalar_xcorr_direct_f32(
+    const float* x,
+    std::size_t nx,
+    const float* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    float* out) noexcept -> void
+{
+  xcorr_direct_real<xcorr_scalar_ops<float>, 4>(x, nx, y, ny, lo, count, out);
+}
+
+auto scalar_xcorr_direct_cf32(
+    const std::complex<float>* x,
+    std::size_t nx,
+    const std::complex<float>* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    std::complex<float>* out) noexcept -> void
+{
+  xcorr_direct_complex<xcorr_scalar_ops<float>, 4>(x, nx, y, ny, lo, count, out);
+}
+
+auto scalar_xcorr_direct_f64(
+    const double* x,
+    std::size_t nx,
+    const double* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    double* out) noexcept -> void
+{
+  xcorr_direct_real<xcorr_scalar_ops<double>, 4>(x, nx, y, ny, lo, count, out);
+}
+
+auto scalar_xcorr_direct_cf64(
+    const std::complex<double>* x,
+    std::size_t nx,
+    const std::complex<double>* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    std::complex<double>* out) noexcept -> void
+{
+  xcorr_direct_complex<xcorr_scalar_ops<double>, 4>(x, nx, y, ny, lo, count, out);
+}
+
 auto scalar_resamp_arb_block_cf32(
     const std::complex<float>* in,
     const float* bank_rev,
@@ -803,6 +851,12 @@ const target_table_t SCALAR_TABLE = {
     .fir_block_cf32 = scalar_fir_block_cf32,
     .fir_block_gather_cf32 = scalar_fir_block_gather_cf32,
     .fir_block_f32 = scalar_fir_block_f32,
+    .xcorr_block_lags = {xcorr_block_lags<xcorr_scalar_ops<float>, 4, false>(), xcorr_block_lags<xcorr_scalar_ops<float>, 4, true>(),
+                         xcorr_block_lags<xcorr_scalar_ops<double>, 4, false>(), xcorr_block_lags<xcorr_scalar_ops<double>, 4, true>()},
+    .xcorr_direct_f32 = scalar_xcorr_direct_f32,
+    .xcorr_direct_cf32 = scalar_xcorr_direct_cf32,
+    .xcorr_direct_f64 = scalar_xcorr_direct_f64,
+    .xcorr_direct_cf64 = scalar_xcorr_direct_cf64,
     .resamp_arb_block_cf32 = scalar_resamp_arb_block_cf32,
     .fm_discriminate_cf32 = scalar_fm_discriminate_cf32,
     .fm_modulate_cf32 = scalar_fm_modulate_cf32,

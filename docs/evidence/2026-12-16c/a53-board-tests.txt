@@ -1,0 +1,4 @@
+tests-dit.log: All tests passed (43925 assertions in 20 test cases)
+tests-scalar-arch.log: All tests passed (43925 assertions in 20 test cases)
+tests-scalar.log: All tests passed (43925 assertions in 20 test cases)
+tests-vector.log: All tests passed (43925 assertions in 20 test cases)

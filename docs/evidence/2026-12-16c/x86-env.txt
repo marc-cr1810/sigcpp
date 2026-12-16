@@ -1,0 +1,1 @@
+Core Ultra 7 155H, Linux 7.0.0-48-generic, g++ 15.2.0, pinned to cpu 2 (taskset -c 2), governor as left by the desktop; FFTW 3 MEASURE plans; SciPy 1.16.3, NumPy 2.3.5, Python 3.14.4

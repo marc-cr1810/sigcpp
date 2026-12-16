@@ -1024,6 +1024,77 @@ auto avx2_fir_block_f32(
   fir_block_f32_generic(in, taps, n_taps, count, in_stride, out_stride, out);
 }
 
+struct avx2_xcorr_f32_ops
+{
+  using V = __m256;
+  static constexpr std::size_t W = 8;
+  static SIG_ALWAYS_INLINE auto zero() noexcept -> V { return _mm256_setzero_ps(); }
+  static SIG_ALWAYS_INLINE auto set1(float v) noexcept -> V { return _mm256_set1_ps(v); }
+  static SIG_ALWAYS_INLINE auto loadu(const float* p) noexcept -> V { return _mm256_loadu_ps(p); }
+  static SIG_ALWAYS_INLINE auto store(float* p, V v) noexcept -> void { _mm256_storeu_ps(p, v); }
+  static SIG_ALWAYS_INLINE auto fma(V a, V b, V c) noexcept -> V { return _mm256_fmadd_ps(a, b, c); }
+  static SIG_ALWAYS_INLINE auto add_swapneg(V p, V q) noexcept -> V { return _mm256_add_ps(p, _mm256_xor_ps(_mm256_permute_ps(q, 0xB1), _mm256_set_ps(-0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f))); }
+};
+struct avx2_xcorr_f64_ops
+{
+  using V = __m256d;
+  static constexpr std::size_t W = 4;
+  static SIG_ALWAYS_INLINE auto zero() noexcept -> V { return _mm256_setzero_pd(); }
+  static SIG_ALWAYS_INLINE auto set1(double v) noexcept -> V { return _mm256_set1_pd(v); }
+  static SIG_ALWAYS_INLINE auto loadu(const double* p) noexcept -> V { return _mm256_loadu_pd(p); }
+  static SIG_ALWAYS_INLINE auto store(double* p, V v) noexcept -> void { _mm256_storeu_pd(p, v); }
+  static SIG_ALWAYS_INLINE auto fma(V a, V b, V c) noexcept -> V { return _mm256_fmadd_pd(a, b, c); }
+  static SIG_ALWAYS_INLINE auto add_swapneg(V p, V q) noexcept -> V { return _mm256_add_pd(p, _mm256_xor_pd(_mm256_permute_pd(q, 0x5), _mm256_set_pd(-0.0, 0.0, -0.0, 0.0))); }
+};
+
+auto avx2_xcorr_direct_f32(
+    const float* x,
+    std::size_t nx,
+    const float* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    float* out) noexcept -> void
+{
+  xcorr_direct_real<avx2_xcorr_f32_ops, 4>(x, nx, y, ny, lo, count, out);
+}
+
+auto avx2_xcorr_direct_cf32(
+    const std::complex<float>* x,
+    std::size_t nx,
+    const std::complex<float>* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    std::complex<float>* out) noexcept -> void
+{
+  xcorr_direct_complex<avx2_xcorr_f32_ops, 4>(x, nx, y, ny, lo, count, out);
+}
+
+auto avx2_xcorr_direct_f64(
+    const double* x,
+    std::size_t nx,
+    const double* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    double* out) noexcept -> void
+{
+  xcorr_direct_real<avx2_xcorr_f64_ops, 4>(x, nx, y, ny, lo, count, out);
+}
+
+auto avx2_xcorr_direct_cf64(
+    const std::complex<double>* x,
+    std::size_t nx,
+    const std::complex<double>* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    std::complex<double>* out) noexcept -> void
+{
+  xcorr_direct_complex<avx2_xcorr_f64_ops, 4>(x, nx, y, ny, lo, count, out);
+}
+
 // Resampler outputs two at a time, as on NEON: the generic loop compiles to
 // one output at a time with a reduction through the stack, about 20 cycles a
 // 16-tap output here. Two outputs with two accumulators each keep four
@@ -1309,6 +1380,12 @@ const target_table_t AVX2_TABLE = {
     .fir_block_cf32 = avx2_fir_block_cf32,
     .fir_block_gather_cf32 = avx2_fir_block_gather_cf32,
     .fir_block_f32 = avx2_fir_block_f32,
+    .xcorr_block_lags = {xcorr_block_lags<avx2_xcorr_f32_ops, 4, false>(), xcorr_block_lags<avx2_xcorr_f32_ops, 4, true>(),
+                         xcorr_block_lags<avx2_xcorr_f64_ops, 4, false>(), xcorr_block_lags<avx2_xcorr_f64_ops, 4, true>()},
+    .xcorr_direct_f32 = avx2_xcorr_direct_f32,
+    .xcorr_direct_cf32 = avx2_xcorr_direct_cf32,
+    .xcorr_direct_f64 = avx2_xcorr_direct_f64,
+    .xcorr_direct_cf64 = avx2_xcorr_direct_cf64,
     .resamp_arb_block_cf32 = avx2_resamp_arb_block_cf32,
     .fm_discriminate_cf32 = avx2_fm_discriminate_cf32,
     .fm_modulate_cf32 = avx2_fm_modulate_cf32,

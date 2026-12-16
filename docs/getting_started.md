@@ -77,7 +77,7 @@ You can include the entire library or only the subsystem you need:
 | :--- | :--- |
 | `<sig/sig.hpp>` | Umbrella header including all available `sigcpp` modules |
 | `<sig/core.hpp>` | Sample concepts, fixed-point/IQ/LLR types, buffers, math, windows, `nco_t`, and `sig::simd` |
-| `<sig/fft.hpp>` | `static_fft_t`, `fft_plan_t`, `rfft_plan_t`, `fast_convolver_t`, `convolve_fft`, `fft_shift` |
+| `<sig/fft.hpp>` | `static_fft_t`, `fft_plan_t`, `rfft_plan_t`, `fast_convolver_t`, `convolve_fft`, `fft_shift`, `xcorr_plan_t`, `xcorr`, `autocorr`, `xcorr_peak`, `gcc_phat_t`, `matched_filter_t` |
 | `<sig/spectral.hpp>` | `welch_psd_t`, `stft_t`, `istft_t`, `hilbert_t`, `goertzel_t` |
 | `<sig/filter.hpp>` | FIR/IIR designers (Kaiser, RRC, Remez, Butterworth, Chebyshev), `fir_t`, resamplers, CIC, PFB channelizer |
 | `<sig/modem.hpp>` | Gray `psk_modem_t`, `qam_modem_t` (up to 4096-QAM, soft LLR/`llr8_t`), `dpsk_modem_t`, `gfsk_modulator_t`/`demodulator_t`, `ofdm_transceiver_t` |

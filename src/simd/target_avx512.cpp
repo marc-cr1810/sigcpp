@@ -885,6 +885,77 @@ auto avx512_fir_block_f32(
   fir_block_f32_generic(in, taps, n_taps, count, in_stride, out_stride, out);
 }
 
+struct avx512_xcorr_f32_ops
+{
+  using V = __m512;
+  static constexpr std::size_t W = 16;
+  static SIG_ALWAYS_INLINE auto zero() noexcept -> V { return _mm512_setzero_ps(); }
+  static SIG_ALWAYS_INLINE auto set1(float v) noexcept -> V { return _mm512_set1_ps(v); }
+  static SIG_ALWAYS_INLINE auto loadu(const float* p) noexcept -> V { return _mm512_loadu_ps(p); }
+  static SIG_ALWAYS_INLINE auto store(float* p, V v) noexcept -> void { _mm512_storeu_ps(p, v); }
+  static SIG_ALWAYS_INLINE auto fma(V a, V b, V c) noexcept -> V { return _mm512_fmadd_ps(a, b, c); }
+  static SIG_ALWAYS_INLINE auto add_swapneg(V p, V q) noexcept -> V { return _mm512_add_ps(p, _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(_mm512_permute_ps(q, 0xB1)), _mm512_set1_epi64(static_cast<long long>(0x8000000000000000ULL))))); }
+};
+struct avx512_xcorr_f64_ops
+{
+  using V = __m512d;
+  static constexpr std::size_t W = 8;
+  static SIG_ALWAYS_INLINE auto zero() noexcept -> V { return _mm512_setzero_pd(); }
+  static SIG_ALWAYS_INLINE auto set1(double v) noexcept -> V { return _mm512_set1_pd(v); }
+  static SIG_ALWAYS_INLINE auto loadu(const double* p) noexcept -> V { return _mm512_loadu_pd(p); }
+  static SIG_ALWAYS_INLINE auto store(double* p, V v) noexcept -> void { _mm512_storeu_pd(p, v); }
+  static SIG_ALWAYS_INLINE auto fma(V a, V b, V c) noexcept -> V { return _mm512_fmadd_pd(a, b, c); }
+  static SIG_ALWAYS_INLINE auto add_swapneg(V p, V q) noexcept -> V { return _mm512_add_pd(p, _mm512_castsi512_pd(_mm512_xor_si512(_mm512_castpd_si512(_mm512_permute_pd(q, 0x55)), _mm512_set_epi64(static_cast<long long>(0x8000000000000000ULL), 0, static_cast<long long>(0x8000000000000000ULL), 0, static_cast<long long>(0x8000000000000000ULL), 0, static_cast<long long>(0x8000000000000000ULL), 0)))); }
+};
+
+auto avx512_xcorr_direct_f32(
+    const float* x,
+    std::size_t nx,
+    const float* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    float* out) noexcept -> void
+{
+  xcorr_direct_real<avx512_xcorr_f32_ops, 4>(x, nx, y, ny, lo, count, out);
+}
+
+auto avx512_xcorr_direct_cf32(
+    const std::complex<float>* x,
+    std::size_t nx,
+    const std::complex<float>* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    std::complex<float>* out) noexcept -> void
+{
+  xcorr_direct_complex<avx512_xcorr_f32_ops, 4>(x, nx, y, ny, lo, count, out);
+}
+
+auto avx512_xcorr_direct_f64(
+    const double* x,
+    std::size_t nx,
+    const double* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    double* out) noexcept -> void
+{
+  xcorr_direct_real<avx512_xcorr_f64_ops, 4>(x, nx, y, ny, lo, count, out);
+}
+
+auto avx512_xcorr_direct_cf64(
+    const std::complex<double>* x,
+    std::size_t nx,
+    const std::complex<double>* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    std::complex<double>* out) noexcept -> void
+{
+  xcorr_direct_complex<avx512_xcorr_f64_ops, 4>(x, nx, y, ny, lo, count, out);
+}
+
 auto avx512_resamp_arb_block_cf32(
     const std::complex<float>* in,
     const float* bank_rev,
@@ -1022,6 +1093,12 @@ const target_table_t AVX512_TABLE = {
     .fir_block_cf32 = avx512_fir_block_cf32,
     .fir_block_gather_cf32 = avx512_fir_block_gather_cf32,
     .fir_block_f32 = avx512_fir_block_f32,
+    .xcorr_block_lags = {xcorr_block_lags<avx512_xcorr_f32_ops, 4, false>(), xcorr_block_lags<avx512_xcorr_f32_ops, 4, true>(),
+                         xcorr_block_lags<avx512_xcorr_f64_ops, 4, false>(), xcorr_block_lags<avx512_xcorr_f64_ops, 4, true>()},
+    .xcorr_direct_f32 = avx512_xcorr_direct_f32,
+    .xcorr_direct_cf32 = avx512_xcorr_direct_cf32,
+    .xcorr_direct_f64 = avx512_xcorr_direct_f64,
+    .xcorr_direct_cf64 = avx512_xcorr_direct_cf64,
     .resamp_arb_block_cf32 = avx512_resamp_arb_block_cf32,
     .fm_discriminate_cf32 = avx512_fm_discriminate_cf32,
     .fm_modulate_cf32 = avx512_fm_modulate_cf32,

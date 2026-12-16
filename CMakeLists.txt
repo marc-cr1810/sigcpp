@@ -303,6 +303,27 @@ if(SIGCPP_BENCH_REFERENCE)
     list(APPEND SIGCPP_REF_MISSING "liquid (libliquid-dev)")
   endif()
 
+  # Cross-correlation against FFTW, pocketfft (SciPy's FFT) and liquid-dsp.
+  if(TARGET sigcpp-fft-vs-fftw)
+    add_executable(sigcpp-xcorr-vs-ref tools/xcorr_vs_ref.cpp)
+    target_link_libraries(sigcpp-xcorr-vs-ref PRIVATE sigcpp "${FFTW3F_LIBRARY}" "${FFTW3_LIBRARY}")
+    target_include_directories(sigcpp-xcorr-vs-ref SYSTEM PRIVATE "${FFTW3_INCLUDE_DIR}")
+    if(POCKETFFT_INCLUDE_DIR)
+      target_include_directories(sigcpp-xcorr-vs-ref SYSTEM PRIVATE "${POCKETFFT_INCLUDE_DIR}")
+      target_compile_definitions(sigcpp-xcorr-vs-ref PRIVATE SIGCPP_HAVE_POCKETFFT=1)
+    else()
+      target_compile_definitions(sigcpp-xcorr-vs-ref PRIVATE SIGCPP_HAVE_POCKETFFT=0)
+    endif()
+    if(LIQUID_INCLUDE_DIR AND LIQUID_LIBRARY)
+      target_include_directories(sigcpp-xcorr-vs-ref SYSTEM PRIVATE "${LIQUID_INCLUDE_DIR}")
+      target_link_libraries(sigcpp-xcorr-vs-ref PRIVATE "${LIQUID_LIBRARY}")
+      target_compile_definitions(sigcpp-xcorr-vs-ref PRIVATE SIGCPP_HAVE_LIQUID=1)
+    else()
+      target_compile_definitions(sigcpp-xcorr-vs-ref PRIVATE SIGCPP_HAVE_LIQUID=0)
+    endif()
+    list(APPEND SIGCPP_WARNING_TARGETS sigcpp-xcorr-vs-ref)
+  endif()
+
   if(SIGCPP_REF_FOUND)
     message(STATUS "sigcpp reference bench: found ${SIGCPP_REF_FOUND}")
   endif()
@@ -359,6 +380,7 @@ if(SIGCPP_BUILD_TESTS)
     tests/nco_test.cpp
     tests/simd_kernels_test.cpp
     tests/fft_test.cpp
+    tests/correlate_test.cpp
     tests/spectral_test.cpp
     tests/filter_test.cpp
     tests/multirate_test.cpp

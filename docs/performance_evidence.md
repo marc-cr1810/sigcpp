@@ -739,6 +739,192 @@ and 101 0.58-0.62x) and 28 from 200 to 16383 (251 0.79x, 300 0.76x, 686
 two-pass, direct and short kernels, which still hold one complex value per
 register.
 
+## Eighth round: cross-correlation against FFTW, pocketfft, liquid-dsp, SciPy and NumPy (2026-12-16)
+
+`<sig/fft/correlate.hpp>` is new in this round (see
+[FFT, fast convolution & correlation](fft_and_transforms.md)). It was measured
+with `sigcpp-xcorr-vs-ref` (`tools/xcorr_vs_ref.cpp`) against:
+
+- **FFTW 3.3.10**, MEASURE plans, the faster of two layouts for each case:
+  one transform of a fast length (5-smooth and power of two tried) or
+  overlap-save blocks of every power of two from 2 ny; plans made outside the
+  timing, as a user who keeps them would.
+- **pocketfft** (SciPy's FFT engine, header-only, C++): SciPy's method, a
+  full correlation of `next_fast_len(nx + ny - 1)` cut to the lags asked for.
+- **liquid-dsp 1.7.0** `dotprod`, one call per lag, where every lag has the
+  same length (`valid`, float only).
+- **SciPy 1.16.3 / NumPy 2.3.5** on x86 only (`tools/xcorr_scipy.py`): the
+  fastest of `scipy.signal.correlate` with `method="auto"` and `"fft"`, and
+  `numpy.correlate`. Their times include Python's call overhead, a few µs,
+  which is part of using them; the board has no Python.
+
+Cases (100 per sample type, 400 in all): `full` and autocorrelation from 8 to
+524288 samples; `maxlag`, ±16 and ±256 lags of 4096, 65536 and 1M-sample
+inputs; `valid` and `ref` (y's spectrum kept between calls), x of 4096, 65536
+and 1M samples against y of 4 to 2048. Each is the best of five batches of
+10 ms, sigcpp and the references alternating; every output is checked against
+FFTW in double before it is timed. One core: `taskset -c 2`; the A53 in
+`sigcpp-bench-mode` (performance governor, 2.016 GHz).
+
+### Choosing the method
+
+The plan predicts the time of direct sums, one transform and overlap-save
+blocks from a model with eight constants per sample type and target, fitted
+(`tools/xcorr_fit.py`) to `sigcpp-xcorr-vs-ref --tune`, which times every
+method at 105 cases a type. Against the faster of the two methods measured
+at each case, the fitted choice's worst cost (`*-tune.csv`):
+
+| target | f32 | cf32 | f64 | cf64 | before fitting |
+|---|---:|---:|---:|---:|---:|
+| x86 AVX2 | 1.01 | 1.09 | 1.04 | 1.17 | 1.28-1.87 |
+| x86 SSE4.1 | 1.28 | 1.08 | 1.17 | 1.10 | 1.24-2.42 |
+| x86 scalar | 1.03 | 1.10 | 1.28 | 1.10 | 1.27-3.51 |
+| Cortex-A53 | 1.15 | 1.18 | 1.08 | 1.13 | 1.65-1.89 |
+
+The worst picks are autocorrelations of 12 to 48 samples (under 4 µs on the
+A53) and ±32 lags of 16384 samples, where the two methods are within a few
+percent of each other. AVX-512 could not be measured here and uses the AVX2
+constants.
+
+### x86 (Core Ultra 7 155H)
+
+Speedup is the fastest reference's time over sigcpp's (`x86-report.md`, from
+`x86-cmp.csv` and `x86-scipy.csv`):
+
+| type | kind | cases | speedup vs best C/C++ ref: geomean | min | max | vs best of SciPy/NumPy: geomean | min |
+|---|---|---|---|---|---|---|---|
+| f32r | full | 17 | 1.28x | 1.00x | 2.75x | 6.3x | 3.2x |
+| f32r | auto | 17 | 1.15x | 0.98x | 1.98x | 8.3x | 4.7x |
+| f32r | maxlag | 6 | 1.96x | 1.06x | 4.00x | 12.0x | 6.2x |
+| f32r | valid | 30 | 2.04x | 1.04x | 11.92x | 8.0x | 4.5x |
+| f32r | ref | 30 | 2.03x | 1.03x | 11.88x | 8.7x | 4.6x |
+| f32c | full | 17 | 1.32x | 1.17x | 2.11x | 9.3x | 3.4x |
+| f32c | auto | 17 | 1.25x | 1.06x | 2.10x | 13.9x | 5.2x |
+| f32c | maxlag | 6 | 1.79x | 0.98x | 3.55x | 14.9x | 8.1x |
+| f32c | valid | 30 | 1.71x | 1.16x | 4.89x | 14.9x | 8.2x |
+| f32c | ref | 30 | 1.68x | 1.13x | 4.68x | 16.3x | 8.4x |
+| f64r | full | 17 | 1.10x | 0.81x | 2.25x | 4.7x | 2.1x |
+| f64r | auto | 17 | 1.01x | 0.77x | 1.58x | 6.5x | 3.1x |
+| f64r | maxlag | 6 | 1.60x | 0.82x | 3.90x | 9.9x | 5.0x |
+| f64r | valid | 30 | 1.55x | 0.89x | 6.37x | 5.1x | 2.1x |
+| f64r | ref | 30 | 1.54x | 0.88x | 6.37x | 5.3x | 2.1x |
+| f64c | full | 17 | 1.07x | 0.83x | 1.31x | 4.2x | 1.6x |
+| f64c | auto | 17 | 1.09x | 0.91x | 1.29x | 6.6x | 2.6x |
+| f64c | maxlag | 6 | 1.61x | 0.90x | 5.03x | 7.6x | 3.9x |
+| f64c | valid | 30 | 1.43x | 1.04x | 3.10x | 5.8x | 3.4x |
+| f64c | ref | 30 | 1.44x | 1.00x | 3.19x | 6.2x | 3.5x |
+
+sigcpp is behind the fastest reference in 52 of 400 cases: two float cases at
+0.98x (real autocorrelation of 524288 samples, complex ±256 lags of 1M), and
+50 in double, all on the FFT path, at 0.77-0.99x (real autocorrelation and
+full correlation from 256 samples up, overlap-save of 65536 and 1M samples).
+Examples:
+
+| case | sigcpp | FFTW | pocketfft | liquid | SciPy/NumPy |
+|---|---:|---:|---:|---:|---:|
+| f32 valid, 1M x 8 | 0.31 ms direct | 1.92 ms | 18.4 ms | 3.67 ms | 1.39 ms |
+| f32 valid, 1M x 512 | 2.12 ms blocks 8192 | 2.39 ms | 18.6 ms | 201 ms | 29.5 ms |
+| cf32 valid, 65536 x 128 | 115 µs blocks 1024 | 177 µs | 1.22 ms | 8.20 ms | 1.75 ms |
+| f32 ±16 lags, 1M x 1M | 2.02 ms direct | 7.95 ms | 39.6 ms | | 54.9 ms |
+| cf32 full, 65536 | 854 µs | 1003 µs | 4.68 ms | | |
+| f64 full, 524288 | 16.9 ms | **13.7 ms** | 25.6 ms | | 35.8 ms |
+
+### Cortex-A53 (UNO Q)
+
+Speedup over the fastest reference (`a53-report.md`, from `a53-cmp.csv`; no
+SciPy on the board):
+
+| type | kind | cases | speedup vs best C/C++ ref: geomean | min | max |
+|---|---|---|---|---|---|
+| f32r | full | 17 | 2.04x | 1.35x | 3.27x |
+| f32r | auto | 17 | 2.01x | 1.02x | 3.87x |
+| f32r | maxlag | 6 | 2.75x | 1.20x | 11.51x |
+| f32r | valid | 30 | 2.30x | 1.32x | 6.39x |
+| f32r | ref | 30 | 2.30x | 1.34x | 6.44x |
+| f32c | full | 17 | 2.19x | 1.51x | 3.47x |
+| f32c | auto | 17 | 2.17x | 1.42x | 3.52x |
+| f32c | maxlag | 6 | 2.92x | 1.60x | 8.76x |
+| f32c | valid | 30 | 2.26x | 1.39x | 4.86x |
+| f32c | ref | 30 | 2.26x | 1.42x | 4.73x |
+| f64r | full | 17 | 1.59x | 0.78x | 3.53x |
+| f64r | auto | 17 | 1.46x | 0.57x | 3.83x |
+| f64r | maxlag | 6 | 2.56x | 1.26x | 8.75x |
+| f64r | valid | 30 | 1.45x | 0.93x | 4.95x |
+| f64r | ref | 30 | 1.45x | 0.91x | 4.75x |
+| f64c | full | 17 | 1.70x | 1.14x | 2.79x |
+| f64c | auto | 17 | 1.65x | 0.83x | 3.07x |
+| f64c | maxlag | 6 | 2.28x | 1.27x | 5.28x |
+| f64c | valid | 30 | 1.32x | 0.86x | 2.69x |
+| f64c | ref | 30 | 1.35x | 0.97x | 2.82x |
+
+Examples, at 2.016 GHz:
+
+| case | sigcpp | FFTW | pocketfft | liquid |
+|---|---:|---:|---:|---:|
+| f32 valid, 1M x 8 | 6.27 ms direct | 34.6 ms | 451 ms | 27.6 ms |
+| f32 valid, 1M x 512 | 41.6 ms blocks 4096 | 57.8 ms | 447 ms | 463 ms |
+| cf32 valid, 65536 x 128 | 3.15 ms blocks 1024 | 5.82 ms | 35.3 ms | 23.7 ms |
+| f32 ±16 lags, 1M x 1M | 37.9 ms direct | 436 ms | 1245 ms | |
+| cf32 full, 65536 | 31.7 ms | 118 ms | 85.1 ms | |
+| f64 full, 524288 | 253 ms | 892 ms | 1077 ms | |
+| cf64 valid, 4096 x 512 | 0.707 ms | **0.605 ms** | 0.907 ms | |
+
+sigcpp is behind the fastest reference, always FFTW, in 27 of 400 cases, all
+double (19 real, 8 complex), down from 38 in the first run. Every float case
+is ahead (1.02-11.5x). Of the 27:
+
+- 21 are overlap-save or single-transform cases of 4096 samples and up at
+  0.86-1.00x, most 0.93-0.97x, nearly all in FFTW's own layout, so the
+  transform. The exception and the worst of them, complex 4096 x 512 at
+  0.86x, takes one 4096-point transform where FFTW's blocks of 1024 win.
+- 6 are correlations of 8 to 128 samples (0.57-0.99x). The A53's short
+  double FFTs are behind FFTW (sixth and seventh rounds), and direct sums of
+  8 samples take 470-610 ns against FFTW's 400-540.
+
+The worst, a 32-sample real autocorrelation at 0.57x (2917 ns against
+1656), did not repeat: three reruns of the real double cases, in quiet mode
+the same way, gave 1947-1948 ns for it against FFTW's 1650-1663
+(`a53-rerun-f64r-small.txt`), 0.85x, close to the 1974 ns of the first
+comparison. At a few microseconds a single case moves by that much between
+runs; the table above keeps the run as measured.
+
+### What changed during the round
+
+The first full comparison (`*-cmp-before-fixes.csv`) found two things in
+sigcpp's own code, fixed before the runs above:
+
+- **Float error over long sums.** A direct lag summed its products in one
+  running float total, so ±16 lags of 1M-sample inputs were 2.0e-5 of the
+  peak off (FFTW: 3.2e-7). The kernel now sums 512 products at a time and
+  adds the chunks: 1.0e-6 for real, 1.1e-6 for complex, at 0-13% more time
+  on the longest sums (complex ±16 lags of 1M samples 4.07 to 4.59 ms, still
+  3.1x the fastest reference). A test fails without the chunks.
+- **Double spectra multiplied through `__muldc3`.** `std::complex<double>`'s
+  operator* calls the library's NaN-handling routine unless a user builds with
+  `-ffast-math`; the double cross-spectrum, reference product and GCC-PHAT
+  loops now spell the product out. x86 double cases behind FFTW: 74 to 50.
+
+### What remains: real double FFTs
+
+The double cases still behind take the same transform lengths and layouts as
+FFTW (`fftw_how` in the CSV), so the difference is the transform.
+`rfft_double_vs_fftw.cpp` times sigcpp's real double FFT against FFTW's
+MEASURE r2c and c2r plans, and the half-length complex FFT inside it
+(`x86-rfft-double-split.csv`):
+
+- forward 0.74-0.97x and inverse 0.71-1.02x of FFTW from 256 points up;
+- from 131072 points up the half-length complex FFT alone takes as long as
+  sigcpp's whole real transform, and longer than FFTW's: the long double
+  complex FFT gap listed in the fifth round;
+- from 512 to 4096 points the separate pass that unpacks the half-length
+  result is 20-30% of the time; FFTW folds it into its last butterflies.
+
+A first run of this split showed a much larger unpacking cost in the inverse
+at 32768 points and up; the rerun on an idle core did not, so that is not
+claimed. The scalar odd-radix Stockham stages (radix 3 to 13) also still
+call `__muldc3` in double. These are FFT-core work, for every user of
+`rfft_plan_t<double>`, and are left for their own round.
+
 ## Method
 
 - **One harness, three libraries.** `tools/evidence/evidence.cpp` is compiled

@@ -1255,6 +1255,148 @@ auto fir_block_f32(
   }
 }
 
+// xcorr_plan_t's time model, fitted by tools/xcorr_fit.py to
+// `sigcpp-xcorr-vs-ref --tune` (docs/evidence/2026-12-16c/): x86 on a Core
+// Ultra 7 155H, one core, each target forced in turn; NEON on the Uno Q's
+// Cortex-A53 at 2.016 GHz. AVX-512 was not available to measure and uses the
+// AVX2 figures; other NEON cores use the A53's. Order: f32, cf32, f64, cf64.
+namespace
+{
+
+using xc = xcorr_cost_t;
+
+constexpr xc XCORR_COST_AVX2[4] = {
+    {.mac_ns = 0.02936, .lag_ns = 0.0467, .call_ns = 28.26, .fft_ns = 0.07431, .point_ns = 0.8498,
+     .transform_ns = 16.63, .edge_ns = 0.2909, .fft_big_ns = 0.05903, .big_bytes = 131072},
+    {.mac_ns = 0.07753, .lag_ns = 0.1462, .call_ns = 37.33, .fft_ns = 0.08333, .point_ns = 0, .transform_ns = 11.14,
+     .edge_ns = 0.6263, .fft_big_ns = 0.07753, .big_bytes = 262144},
+    {.mac_ns = 0.0573, .lag_ns = 0.09509, .call_ns = 27.98, .fft_ns = 0.2132, .point_ns = 0.5015,
+     .transform_ns = 15.56, .edge_ns = 0.5563, .fft_big_ns = 0.1691, .big_bytes = 262144},
+    {.mac_ns = 0.1423, .lag_ns = 0.3518, .call_ns = 36.18, .fft_ns = 0.194, .point_ns = 0, .transform_ns = 14.5,
+     .edge_ns = 1.179, .fft_big_ns = 0.2499, .big_bytes = 524288},
+};
+
+constexpr xc XCORR_COST_SSE41[4] = {
+    {.mac_ns = 0.05097, .lag_ns = 0.08286, .call_ns = 35.58, .fft_ns = 0.148, .point_ns = 0.6993,
+     .transform_ns = 14.44, .edge_ns = 0.05097, .fft_big_ns = 0.08903, .big_bytes = 131072},
+    {.mac_ns = 0.1857, .lag_ns = 0.3207, .call_ns = 24.48, .fft_ns = 0.1455, .point_ns = 0, .transform_ns = 10.79,
+     .edge_ns = 0.1857, .fft_big_ns = 0.06418, .big_bytes = 32768},
+    {.mac_ns = 0.08774, .lag_ns = 0.2783, .call_ns = 26.07, .fft_ns = 0.3537, .point_ns = 0.2964,
+     .transform_ns = 13.58, .edge_ns = 0.08774, .fft_big_ns = 0.2243, .big_bytes = 262144},
+    {.mac_ns = 0.333, .lag_ns = 0.7422, .call_ns = 29.01, .fft_ns = 0.3129, .point_ns = 0, .transform_ns = 6.014,
+     .edge_ns = 0.333, .fft_big_ns = 0.3492, .big_bytes = 524288},
+};
+
+constexpr xc XCORR_COST_SCALAR[4] = {
+    {.mac_ns = 0.2204, .lag_ns = 0.121, .call_ns = 25.04, .fft_ns = 0.4638, .point_ns = 0.6024, .transform_ns = 12.1,
+     .edge_ns = 1.314, .fft_big_ns = 0.1391, .big_bytes = 131072},
+    {.mac_ns = 0.9426, .lag_ns = 0.4399, .call_ns = 28.03, .fft_ns = 0.4535, .point_ns = 0, .transform_ns = 4.561,
+     .edge_ns = 7.696, .fft_big_ns = 0.1758, .big_bytes = 262144},
+    {.mac_ns = 0.1313, .lag_ns = 0.2723, .call_ns = 28.47, .fft_ns = 0.578, .point_ns = 0.0745, .transform_ns = 9.705,
+     .edge_ns = 0.1313, .fft_big_ns = 0.184, .big_bytes = 262144},
+    {.mac_ns = 0.7321, .lag_ns = 0.6141, .call_ns = 31.88, .fft_ns = 0.5094, .point_ns = 0, .transform_ns = 0,
+     .edge_ns = 0.7321, .fft_big_ns = 0.2973, .big_bytes = 524288},
+};
+
+constexpr xc XCORR_COST_A53[4] = {
+    {.mac_ns = 0.6539, .lag_ns = 0.7, .call_ns = 285.4, .fft_ns = 2.243, .point_ns = 0, .transform_ns = 164.2,
+     .edge_ns = 2.41, .fft_big_ns = 4.13, .big_bytes = 131072},
+    {.mac_ns = 1.492, .lag_ns = 2.852, .call_ns = 205.3, .fft_ns = 1.626, .point_ns = 0, .transform_ns = 71.56,
+     .edge_ns = 1.492, .fft_big_ns = 4.341, .big_bytes = 262144},
+    {.mac_ns = 1.241, .lag_ns = 1.481, .call_ns = 223.9, .fft_ns = 3.741, .point_ns = 2.469, .transform_ns = 132.7,
+     .edge_ns = 1.241, .fft_big_ns = 3.898, .big_bytes = 65536},
+    {.mac_ns = 2.999, .lag_ns = 5.086, .call_ns = 199.7, .fft_ns = 3.25, .point_ns = 0, .transform_ns = 63.82,
+     .edge_ns = 2.999, .fft_big_ns = 4.884, .big_bytes = 131072},
+};
+
+} // namespace
+
+auto xcorr_cost(bool is_double, bool is_complex) noexcept -> xcorr_cost_t
+{
+  const std::size_t i = (is_double ? 2U : 0U) + (is_complex ? 1U : 0U);
+  if (active_arch() == arch_e::neon64)
+  {
+    return XCORR_COST_A53[i];
+  }
+  switch ((is_double ? f64_table() : active_table()).arch)
+  {
+  case arch_e::avx512:
+  case arch_e::avx2:
+    return XCORR_COST_AVX2[i];
+  case arch_e::sse41:
+    return XCORR_COST_SSE41[i];
+  default:
+    return XCORR_COST_SCALAR[i];
+  }
+}
+
+auto xcorr_direct_shape(bool is_double, bool is_complex) noexcept -> xcorr_direct_shape_t
+{
+  const auto& t = is_double ? f64_table() : active_table();
+  const std::size_t i = (is_double ? 2U : 0U) + (is_complex ? 1U : 0U);
+  return {.block_lags = t.xcorr_block_lags[i], .edge_pad = static_cast<std::size_t>(detail::XCORR_EDGE_PAD)};
+}
+
+auto xcorr_direct(
+    const float* x,
+    std::size_t nx,
+    const float* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    float* out) noexcept -> void
+{
+  if (count > 0)
+  {
+    active_table().xcorr_direct_f32(x, nx, y, ny, lo, count, out);
+  }
+}
+
+auto xcorr_direct(
+    const std::complex<float>* x,
+    std::size_t nx,
+    const std::complex<float>* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    std::complex<float>* out) noexcept -> void
+{
+  if (count > 0)
+  {
+    active_table().xcorr_direct_cf32(x, nx, y, ny, lo, count, out);
+  }
+}
+
+auto xcorr_direct(
+    const double* x,
+    std::size_t nx,
+    const double* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    double* out) noexcept -> void
+{
+  if (count > 0)
+  {
+    f64_table().xcorr_direct_f64(x, nx, y, ny, lo, count, out);
+  }
+}
+
+auto xcorr_direct(
+    const std::complex<double>* x,
+    std::size_t nx,
+    const std::complex<double>* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    std::complex<double>* out) noexcept -> void
+{
+  if (count > 0)
+  {
+    f64_table().xcorr_direct_cf64(x, nx, y, ny, lo, count, out);
+  }
+}
+
 auto resamp_arb_block(
     const std::complex<float>* in,
     const float* bank_rev,

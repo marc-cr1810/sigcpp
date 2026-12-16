@@ -2251,6 +2251,77 @@ auto neon64_fir_block_f32(
   }
 }
 
+struct neon64_xcorr_f32_ops
+{
+  using V = float32x4_t;
+  static constexpr std::size_t W = 4;
+  static SIG_ALWAYS_INLINE auto zero() noexcept -> V { return vdupq_n_f32(0.0f); }
+  static SIG_ALWAYS_INLINE auto set1(float v) noexcept -> V { return vdupq_n_f32(v); }
+  static SIG_ALWAYS_INLINE auto loadu(const float* p) noexcept -> V { return vld1q_f32(p); }
+  static SIG_ALWAYS_INLINE auto store(float* p, V v) noexcept -> void { vst1q_f32(p, v); }
+  static SIG_ALWAYS_INLINE auto fma(V a, V b, V c) noexcept -> V { return vfmaq_f32(c, a, b); }
+  static SIG_ALWAYS_INLINE auto add_swapneg(V p, V q) noexcept -> V { return vaddq_f32(p, vreinterpretq_f32_u64(veorq_u64(vreinterpretq_u64_f32(vrev64q_f32(q)), vdupq_n_u64(0x8000000000000000ULL)))); }
+};
+struct neon64_xcorr_f64_ops
+{
+  using V = float64x2_t;
+  static constexpr std::size_t W = 2;
+  static SIG_ALWAYS_INLINE auto zero() noexcept -> V { return vdupq_n_f64(0.0); }
+  static SIG_ALWAYS_INLINE auto set1(double v) noexcept -> V { return vdupq_n_f64(v); }
+  static SIG_ALWAYS_INLINE auto loadu(const double* p) noexcept -> V { return vld1q_f64(p); }
+  static SIG_ALWAYS_INLINE auto store(double* p, V v) noexcept -> void { vst1q_f64(p, v); }
+  static SIG_ALWAYS_INLINE auto fma(V a, V b, V c) noexcept -> V { return vfmaq_f64(c, a, b); }
+  static SIG_ALWAYS_INLINE auto add_swapneg(V p, V q) noexcept -> V { return vaddq_f64(p, vreinterpretq_f64_u64(veorq_u64(vreinterpretq_u64_f64(vextq_f64(q, q, 1)), vcombine_u64(vdup_n_u64(0), vdup_n_u64(0x8000000000000000ULL))))); }
+};
+
+auto neon64_xcorr_direct_f32(
+    const float* x,
+    std::size_t nx,
+    const float* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    float* out) noexcept -> void
+{
+  xcorr_direct_real<neon64_xcorr_f32_ops, 4>(x, nx, y, ny, lo, count, out);
+}
+
+auto neon64_xcorr_direct_cf32(
+    const std::complex<float>* x,
+    std::size_t nx,
+    const std::complex<float>* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    std::complex<float>* out) noexcept -> void
+{
+  xcorr_direct_complex<neon64_xcorr_f32_ops, 4>(x, nx, y, ny, lo, count, out);
+}
+
+auto neon64_xcorr_direct_f64(
+    const double* x,
+    std::size_t nx,
+    const double* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    double* out) noexcept -> void
+{
+  xcorr_direct_real<neon64_xcorr_f64_ops, 4>(x, nx, y, ny, lo, count, out);
+}
+
+auto neon64_xcorr_direct_cf64(
+    const std::complex<double>* x,
+    std::size_t nx,
+    const std::complex<double>* y,
+    std::size_t ny,
+    std::ptrdiff_t lo,
+    std::size_t count,
+    std::complex<double>* out) noexcept -> void
+{
+  xcorr_direct_complex<neon64_xcorr_f64_ops, 4>(x, nx, y, ny, lo, count, out);
+}
+
 // Resampler outputs two at a time. The generic loop compiled to one output at
 // a time, fmul then fadd into two accumulators, and a reduction through the
 // stack: about 136 cycles a 16-tap output on the A53, where the loads alone
@@ -2879,6 +2950,12 @@ const target_table_t NEON64_TABLE = {
     .fir_block_cf32 = neon64_fir_block_cf32,
     .fir_block_gather_cf32 = neon64_fir_block_gather_cf32,
     .fir_block_f32 = neon64_fir_block_f32,
+    .xcorr_block_lags = {xcorr_block_lags<neon64_xcorr_f32_ops, 4, false>(), xcorr_block_lags<neon64_xcorr_f32_ops, 4, true>(),
+                         xcorr_block_lags<neon64_xcorr_f64_ops, 4, false>(), xcorr_block_lags<neon64_xcorr_f64_ops, 4, true>()},
+    .xcorr_direct_f32 = neon64_xcorr_direct_f32,
+    .xcorr_direct_cf32 = neon64_xcorr_direct_cf32,
+    .xcorr_direct_f64 = neon64_xcorr_direct_f64,
+    .xcorr_direct_cf64 = neon64_xcorr_direct_cf64,
     .resamp_arb_block_cf32 = neon64_resamp_arb_block_cf32,
     .fm_discriminate_cf32 = neon64_fm_discriminate_cf32,
     .fm_modulate_cf32 = neon64_fm_modulate_cf32,

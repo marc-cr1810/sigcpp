@@ -17,6 +17,7 @@
 #include "sig/simd/dispatch.hpp"
 #include "sig/simd/kernels.hpp"
 #include "simd/fir_kernels.hpp"
+#include "simd/xcorr_kernels.hpp"
 #include "simd/fm_kernels.hpp"
 #include "simd/resamp_kernels.hpp"
 
@@ -189,6 +190,11 @@ struct target_table_t
   void (*fir_block_cf32)(const std::complex<float>* in, const float* taps_dup, std::size_t n_taps, std::size_t count, std::size_t in_stride, std::size_t out_stride, std::complex<float>* out) noexcept;
   void (*fir_block_gather_cf32)(const std::complex<float>* const* windows, const float* bank_dup, std::size_t n_taps, std::size_t count, std::size_t arm_stride, std::complex<float>* out) noexcept;
   void (*fir_block_f32)(const float* in, const float* taps, std::size_t n_taps, std::size_t count, std::size_t in_stride, std::size_t out_stride, float* out) noexcept;
+  uint16_t xcorr_block_lags[4]; // f32, cf32, f64, cf64
+  void (*xcorr_direct_f32)(const float* x, std::size_t nx, const float* y, std::size_t ny, std::ptrdiff_t lo, std::size_t count, float* out) noexcept;
+  void (*xcorr_direct_cf32)(const std::complex<float>* x, std::size_t nx, const std::complex<float>* y, std::size_t ny, std::ptrdiff_t lo, std::size_t count, std::complex<float>* out) noexcept;
+  void (*xcorr_direct_f64)(const double* x, std::size_t nx, const double* y, std::size_t ny, std::ptrdiff_t lo, std::size_t count, double* out) noexcept;
+  void (*xcorr_direct_cf64)(const std::complex<double>* x, std::size_t nx, const std::complex<double>* y, std::size_t ny, std::ptrdiff_t lo, std::size_t count, std::complex<double>* out) noexcept;
 
   void (*resamp_arb_block_cf32)(const std::complex<float>* in, const float* bank_rev, const float* diff_rev, const uint32_t* pos, const uint32_t* arm, const float* frac, std::size_t count, std::size_t taps, bool interpolated, std::complex<float>* out) noexcept;
   void (*fm_discriminate_cf32)(const std::complex<float>* in, std::complex<float> prev, float gain, float* out, std::size_t n) noexcept;

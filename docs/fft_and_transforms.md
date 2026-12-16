@@ -1,4 +1,4 @@
-# FFT & fast convolution
+# FFT, fast convolution & correlation
 
 Header: `<sig/fft.hpp>` (or individual headers under `<sig/fft/...>`).
 
@@ -123,3 +123,52 @@ conv.process(rx_chunk_in, filtered_chunk_out);
 It keeps `fir_t`'s streaming contract -- `process()` returns the count, `group_delay()` and `input_position()` match -- so the two are interchangeable, in a pipe or out of it. A call too short to be worth an FFT frame (about $2 N_{\text{fft}} \log_2 N_{\text{fft}} / M$ samples or fewer) is summed directly instead, so feeding it small chunks costs no more than a time-domain FIR.
 
 For one-shot offline full linear convolution of length `a.size() + b.size() - 1`, use `sig::convolve_fft(a, b, out)`.
+
+---
+
+## Cross-correlation and autocorrelation (`sig::xcorr_plan_t<SampleT>`)
+
+`<sig/fft/correlate.hpp>` (included by `<sig/fft.hpp>`) computes
+
+$$r[k] = \sum_n x[n+k]\,\overline{y[n]}$$
+
+the convention of NumPy, SciPy and MATLAB: a peak at lag $k > 0$ means x is y delayed by $k$ samples. Lags run from $-(n_y-1)$ to $n_x-1$; a lag outside that range is zero. Real and complex samples, float and double.
+
+```cpp
+#include <sig/fft.hpp>
+
+// One-shot, like scipy.signal.correlate(x, y, mode): plans and allocates per call.
+std::vector<float> r(sig::xcorr_lags(x.size(), y.size(), sig::xcorr_mode_e::full).count);
+auto n = sig::xcorr<float>(x, y, r, sig::xcorr_mode_e::full);
+
+// Reusable: configure once, then correlate() never allocates.
+sig::xcorr_plan_t<std::complex<float>> plan(rx.size(), preamble.size(), sig::xcorr_mode_e::valid);
+plan.set_reference(preamble);                 // transform y once
+plan.correlate_ref(rx, out);                  // each block of received samples
+auto peak = sig::xcorr_peak<std::complex<float>>(out, plan.lags().first);
+// peak.lag, peak.delay (sub-sample), peak.magnitude, peak.value (its phase)
+```
+
+* **Lags.** `xcorr_mode_e::full` (every lag with overlap, $n_x+n_y-1$), `same` ($n_x$ outputs centred, as SciPy's `mode="same"`), `valid` (the shorter input wholly inside the longer: $|n_x-n_y|+1$), or any run of lags as `xcorr_lags_t{first, count}`; `xcorr_lags_within(L)` gives $-L \dots L$, as MATLAB's `xcorr(x, y, L)`.
+* **Scaling** (`xcorr_scale_e`): `none`; `biased` ($1/\max(n_x,n_y)$); `unbiased` ($1/(\max(n_x,n_y)-|k|)$, as MATLAB); `coeff` ($1/\sqrt{E_x E_y}$, so an autocorrelation is 1 at lag 0); `local` (each lag divided by the root of the energies of x and y where they overlap at that lag: normalised cross-correlation, $|r| \le 1$, for template matching).
+* **Autocorrelation.** `sig::autocorr(x, out, lags)`, or a plan from `configure_autocorr(n, lags)` called as `correlate(x, x, out)`: the FFT method then needs one transform fewer, and the planner knows it.
+* **Method.** The plan predicts the time of three ways and takes the fastest: direct sums (one SIMD kernel call that computes every lag, vectorised across lags), one FFT product of the smallest length that holds every requested lag without wrap-around (for `valid` lags that is about $n_x$, not $n_x+n_y$), or overlap-save blocks when x is much longer than y. The time model is fitted per target (AVX2, SSE4.1, scalar, Cortex-A53) by `sigcpp-xcorr-vs-ref --tune` and `tools/xcorr_fit.py`; `method()`, `fft_size()`, `uses_blocks()` and `cost_terms()` show what it chose. `xcorr_method_e::direct` or `fft` forces one.
+* **Accuracy.** The direct sums are exact to rounding at every lag. The FFT method's rounding is relative to the whole signals, about $\epsilon\sqrt{E_x E_y}$ at every lag; scalings that divide some lags by a small number (`unbiased` at the far lags, `local` where the overlap is short or quiet) enlarge it there by the same factor. Force the direct method, or keep to the valid lags, where those must be exact.
+
+### Delay estimation (`sig::xcorr_peak`, `sig::gcc_phat_t<SampleT>`)
+
+`xcorr_peak(r, first_lag)` returns the lag of the largest $|r|$, refined between samples by a parabola through its neighbours, with the magnitude and the complex value there (its phase is the carrier phase offset).
+
+`gcc_phat_t` is the generalised cross-correlation with phase transform, for the time difference of arrival between two recordings of one source: every cross-spectrum bin is divided by its magnitude, so a coloured or reverberant source still gives one sharp peak.
+
+```cpp
+sig::gcc_phat_t<float> gcc(n, n, /*max_lag=*/200);
+auto d = gcc.estimate(mic_a, mic_b);   // d->delay: samples by which mic_a lags mic_b
+```
+
+### Streaming matched filter (`sig::matched_filter_t<SampleT>`)
+
+A `fast_convolver_t` with the reference reversed and conjugated: output $n$ is the correlation of the reference with the input samples ending at $n$, so a copy of the reference arriving at sample $s$ peaks at output $s + $ `latency()`. It streams with no allocation, like `fir_t`. For normalised preamble detection with a threshold, see `frame_correlator_t` in [Modems & sync](modems_and_sync.md).
+
+Performance against FFTW, pocketfft (SciPy's FFT), SciPy, NumPy and liquid-dsp on both targets is in [Performance evidence](performance_evidence.md).
+
